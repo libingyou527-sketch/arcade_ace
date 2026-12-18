@@ -33,7 +33,26 @@ _DIGIT_FIX = {'O': '0', 'o': '0', 'l': '1', 'I': '1', '|': '1', 'S': '5', 'B': '
 
 
 def _to_int(text: str) -> int | None:
-    digits = ''.join(ch if ch.isdigit() else _DIGIT_FIX.get(ch, '') for ch in text)
+    """把 OCR 词转成整数：只接受包含真实数字的词，避免 'Depth'/'Score' 被误映射成 0/50。
+
+    能量格式如 '044/076' 取斜杠前的当前能量 44。
+    """
+    raw = text.strip()
+    if not any(ch.isdigit() for ch in raw):
+        return None
+    tokens = raw.replace(':', ' ').replace('：', ' ').split()
+    cand = ''
+    for tok in tokens:
+        if any(ch.isdigit() for ch in tok):
+            cand = tok
+            break
+    if not cand:
+        return None
+    first_digit = next(i for i, ch in enumerate(cand) if ch.isdigit())
+    cand = cand[first_digit:]
+    if '/' in cand:
+        cand = cand.split('/', 1)[0]
+    digits = ''.join(ch if ch.isdigit() else _DIGIT_FIX.get(ch, '') for ch in cand)
     if not digits or len(digits) > 9:
         return None
     return int(digits)
@@ -43,30 +62,103 @@ def parse_hounds_hud(words: list[tuple[str, float, float]]) -> HoundsHud:
     """把 HUD 区域 OCR 词表解析成能量/生命/深度/分数。
 
     words: [(text, cx, cy)]；不依赖第三方库，便于单测。
+    游戏 HUD 常把标签与数值拆成上下两个词（如 'Depth' 下一行 '00156'），
+    因此标签词自身没数字时按「同列、正下方最近数字词」配对。
     """
     hud = HoundsHud()
-    for text, _cx, _cy in words:
+    entries: list[tuple[str, float, float, int | None]] = []
+    for text, cx, cy in words:
         t = text.strip()
         if not t:
             continue
-        val = _to_int(t)
-        if val is None:
+        entries.append((t, float(cx), float(cy), _to_int(t)))
+    used: set[int] = set()
+
+    def _assign_label(idx: int, field_name: str, fn) -> None:
+        t, _cx, _cy, val = entries[idx]
+        if val is not None:
+            fn(val)
+            used.add(idx)
+            return
+        # 找同列正下方最近且尚未使用的数字词
+        best_j = -1
+        best_d = 1e18
+        for j, (t2, cx2, cy2, val2) in enumerate(entries):
+            if j == idx or j in used or val2 is None:
+                continue
+            dx = abs(cx2 - _cx)
+            dy = cy2 - _cy
+            if dx <= 150 and -25 <= dy <= 160:
+                d = dx * 0.6 + abs(dy)
+                if d < best_d:
+                    best_d = d
+                    best_j = j
+        if best_j >= 0:
+            fn(entries[best_j][3])  # type: ignore[arg-type]
+            used.add(best_j)
+            used.add(idx)
+
+    # 先处理带标签的词（Depth/Score/Energy/生命/能量）
+    for i, (t, _cx, _cy, val) in enumerate(entries):
+        if i in used:
+            continue
+        low = t.lower()
+        if 'depth' in low or '深度' in t:
+            _assign_label(i, 'depth', lambda v: setattr(hud, 'depth', v))
+        elif 'score' in low or '分数' in t or '得分' in t:
+            _assign_label(i, 'score', lambda v: setattr(hud, 'score', v))
+        elif '能量' in t or 'energy' in low:
+            _assign_label(i, 'energy', lambda v: setattr(hud, 'energy', float(v)) if 0 <= v <= 150 else None)
+
+    # 再处理自包含数字词
+    for i, (t, _cx, _cy, val) in enumerate(entries):
+        if i in used or val is None:
             continue
         low = t.lower()
         if 'depth' in low or '深度' in t:
             hud.depth = val
+            used.add(i)
         elif 'score' in low or '分数' in t or '得分' in t:
             hud.score = val
+            used.add(i)
         elif '能量' in t or 'energy' in low:
             if 0 <= val <= 150:
                 hud.energy = float(val)
+            used.add(i)
         elif ('命' in t or '×' in t or 'x' in low) and 1 <= val <= 9:
             hud.lives = val
-        elif val >= 1000:
-            if hud.score is None:
-                hud.score = val
-        elif 0 < val <= 120 and hud.energy is None:
+            used.add(i)
+
+    # 兜底：按右侧 HUD 自上而下顺序为 能量 -> 生命 -> 深度 -> 分数
+    for i in sorted(range(len(entries)), key=lambda idx: entries[idx][2]):
+        if i in used or entries[i][3] is None:
+            continue
+        val = entries[i][3]
+        if hud.energy is None and val is not None and 0 <= val <= 150:
             hud.energy = float(val)
+            used.add(i)
+            break
+    remaining = [entries[i] for i in range(len(entries)) if i not in used and entries[i][3] is not None]
+    remaining.sort(key=lambda e: e[2])
+    for i in range(len(entries)):
+        if i in used or entries[i][3] is None:
+            continue
+        val = entries[i][3]
+        if hud.lives is None and val is not None and 1 <= val <= 9:
+            hud.lives = val
+            used.add(i)
+            break
+    remaining = [entries[i] for i in range(len(entries)) if i not in used and entries[i][3] is not None]
+    remaining.sort(key=lambda e: e[2])
+    if remaining:
+        last_val = remaining[-1][3]
+        if hud.score is None and last_val is not None and last_val >= 1000:
+            hud.score = int(last_val)
+            remaining = remaining[:-1]
+        if hud.depth is None and remaining:
+            cands = [e[3] for e in remaining if e[3] is not None and 0 <= e[3] <= 5000]
+            if cands:
+                hud.depth = int(max(cands))
     return hud
 
 
@@ -100,6 +192,8 @@ class HoundsVision:
         self._frame_counter: int = 0
         self._geom_key: tuple[int, int] | None = None
         self._geom: _HoundsGeom | None = None
+        self._last_dog_pos: tuple[int, int] | None = None
+        self._dog_miss_frames: int = 0
 
     # ------------------------------------------------------------ 网格
     def _geom_for(self, frame_w: int, frame_h: int) -> _HoundsGeom | None:
@@ -148,6 +242,7 @@ class HoundsVision:
         red = cv2.bitwise_or(red_lo, red_hi)
         blue = in_hsv_range(hsv, palette.HOUNDS_BLUE_HSV)
         purple = in_hsv_range(hsv, palette.HOUNDS_PURPLE_HSV)
+        layer = in_hsv_range(hsv, palette.HOUNDS_LAYER_HSV)
         bg = in_hsv_range(hsv, palette.HOUNDS_BG_HSV)
         laser = in_hsv_range(hsv, palette.HOUNDS_LASER_HSV)
 
@@ -155,9 +250,11 @@ class HoundsVision:
         ii_red = cv2.integral(red)
         ii_blue = cv2.integral(blue)
         ii_purple = cv2.integral(purple)
+        ii_layer = cv2.integral(layer)
         ii_bg = cv2.integral(bg)
 
         flat = [int(HoundCell.EMPTY)] * (self.rows * self.cols)
+        metrics: list[tuple[float, float]] = [(0.0, 0.0)] * (self.rows * self.cols)
         dog_idx = -1
         dog_score = 0.0
         for idx, (x1, y1, x2, y2) in enumerate(geom.boxes):
@@ -168,7 +265,9 @@ class HoundsVision:
             rf = _integral_frac(ii_red, x1, y1, x2, y2, area)
             bf = _integral_frac(ii_blue, x1, y1, x2, y2, area)
             pf = _integral_frac(ii_purple, x1, y1, x2, y2, area)
+            lf = _integral_frac(ii_layer, x1, y1, x2, y2, area)
             bgf = _integral_frac(ii_bg, x1, y1, x2, y2, area)
+            metrics[idx] = (wf, rf)
 
             # 噬魂犬：白色主体 + 红色耳/角，白色明显多于红色（区别于白块/红块/石榴/斯巴达）
             strict = (wf >= palette.HOUNDS_DOG_WHITE_MIN
@@ -200,11 +299,33 @@ class HoundsVision:
                   and wf >= palette.HOUNDS_POMEGRANATE_WHITE_MIN
                   and pf < 0.07 and wf < 0.15):
                 flat[idx] = int(HoundCell.POMEGRANATE)
+            elif lf >= palette.HOUNDS_LAYER_MIN_FRACTION:
+                # 距离层/石块（百米间隔的暗蓝花纹横排）：可攻击一次解锁，优先于空格判定
+                flat[idx] = int(HoundCell.LAYER)
             elif bgf >= palette.HOUNDS_EMPTY_BG_MIN:
                 flat[idx] = int(HoundCell.EMPTY)
             else:
-                # 未知占格按硬块处理，避免策略误判为可落入的空格
+                # 未知占格按硬块（花纹/砖块/尖刺）处理，避免策略误判为可落入的空格
                 flat[idx] = int(HoundCell.HARD)
+
+        # 狗在转头/下落动画中单帧占比会短暂跌破阈值：沿用上一帧狗格并做低阈值校验，抑制 no_dog 抖动
+        if dog_idx < 0 and self._last_dog_pos is not None:
+            lr, lc = self._last_dog_pos
+            if 0 <= lr < self.rows and 0 <= lc < self.cols:
+                lidx = lr * self.cols + lc
+                wf, rf = metrics[lidx]
+                if (wf >= palette.HOUNDS_DOG_FALLBACK_WHITE_MIN
+                        and rf >= palette.HOUNDS_DOG_FALLBACK_RED_MIN
+                        and wf >= rf * 0.8):
+                    dog_idx = lidx
+                    self._dog_miss_frames = 0
+                else:
+                    self._dog_miss_frames += 1
+        if dog_idx >= 0:
+            self._last_dog_pos = (dog_idx // self.cols, dog_idx % self.cols)
+            self._dog_miss_frames = 0
+        elif self._dog_miss_frames >= 3:
+            self._last_dog_pos = None
 
         dog_pos: tuple[int, int] | None = None
         if dog_idx >= 0:

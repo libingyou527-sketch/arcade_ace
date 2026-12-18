@@ -13,7 +13,7 @@ from .. import const
 from ..core.frame_reader import save_debug_frame
 from ..vision.hounds_vision import HoundsRawFrame, HoundsVision, parse_hounds_hud
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .hounds_brain import Facing, HoundsAction, HoundsBrain, HoundsState
+from .hounds_brain import Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -22,6 +22,14 @@ END_WORDS: tuple[str, ...] = ('点击空白处', '本局成绩', '最佳成绩',
 # HUD 右侧栏归一化 ROI（能量/生命/深度/分数所在的右侧信息栏，避开最右按键区）
 _HUD_ROI = (0.69, 0.05, 0.88, 0.96)
 _HUD_INTERVAL_S = 3.0
+# 操作节奏：方向/攻击 async 排队（每次按住 40ms），连续挖块/五连击间隔 110ms（约 7~9 次/秒），
+# 下落时每 120ms 补点一次「下」加速下落并触发下落攻击；横移失败才重试/反向，不再乱跳。
+HOUNDS_TAP_TIME_S = 0.04
+HOUNDS_DIG_RETRY_S = 0.11
+HOUNDS_DROP_TAP_S = 0.12
+HOUNDS_MOVE_THROTTLE_S = 0.18
+HOUNDS_OTHER_THROTTLE_S = 0.35
+HOUNDS_MIN_CMD_GAP_S = 0.085   # 任意两次出招最小间隔：两键(80ms)不会在后台 FIFO 队列里堆积
 
 
 class SoulHoundsOp(BaseArcadeGameOp):
@@ -53,6 +61,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_hud_at: float = -1e9
         self._last_action_key: str = ''
         self._last_action_at: float = 0.0
+        self._last_cmd_at: float = 0.0
         self._last_action_grid: list[list[int]] | None = None
         self._stuck_count: int = 0
         self._board_lost_since: float = 0.0
@@ -201,29 +210,65 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._prev_dog = dog
 
     # ------------------------------------------------------------ 动作执行
+    def _tap_dir_async(self, direction: str, press_time: float = HOUNDS_TAP_TIME_S) -> None:
+        key = self.key_map().get(direction)
+        if key:
+            self.driver.tap_async(key, press_time)
+
     def _maybe_execute(self, action: HoundsAction, state: HoundsState,
                        grid: list[list[int]], now: float) -> None:
         same_grid = self._last_action_grid is not None and grid == self._last_action_grid
         same_action = action.kind == self._last_action_key
-        if same_grid and same_action and now - self._last_action_at < 0.35:
-            return  # 同盘面同动作节流
+        kind = action.kind
+        if now - self._last_cmd_at < HOUNDS_MIN_CMD_GAP_S:
+            return
 
+        if kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
+            # 连续挖/五连击：同目标同动作按 110ms 快速连发，不再被 0.35s 节流拖慢
+            if same_grid and same_action and now - self._last_action_at < HOUNDS_DIG_RETRY_S:
+                return
+            self._execute_action(action, state)
+            self._mark_executed(action, grid, now)
+            self._stuck_count = 0
+            return
+
+        if kind == 'drop':
+            # 自然下落：周期点按「下」加速下落（高度足够时触发下落攻击消下方 3 格）
+            if same_grid and same_action and now - self._last_action_at < HOUNDS_DROP_TAP_S:
+                return
+            self._execute_action(action, state)
+            self._mark_executed(action, grid, now)
+            self._stuck_count = 0
+            return
+
+        interval = HOUNDS_MOVE_THROTTLE_S if kind in ('move_left', 'move_right') else HOUNDS_OTHER_THROTTLE_S
+        if same_grid and same_action and now - self._last_action_at < interval:
+            return
         if same_grid and same_action:
             self._stuck_count += 1
-            if self._stuck_count >= 6:
-                # 连续 6 次同动作无效：尝试跳跃/换向脱困
+            if kind in ('move_left', 'move_right') and self._stuck_count >= 3:
+                opp = 'right' if kind == 'move_left' else 'left'
+                log.warning('噬魂犬3：%s 连续 %d 次未改变盘面，反向尝试 %s', kind, self._stuck_count, opp)
+                self._tap_dir_async(opp)
                 self._stuck_count = 0
-                log.warning('噬魂犬3：动作 %s 连续未生效，尝试跳跃脱困', action.kind)
-                self.driver.tap(str(getattr(self.config, 'key_jump', 'k') or 'k'))
-                self._last_action_at = now
+                self._mark_executed(action, grid, now)
                 return
-        elif not same_action:
+            if self._stuck_count >= 4:
+                self._stuck_count = 0
+                self._execute_action(action, state)
+                self._mark_executed(action, grid, now)
+                return
+        else:
             self._stuck_count = 0
 
         self._execute_action(action, state)
+        self._mark_executed(action, grid, now)
+
+    def _mark_executed(self, action: HoundsAction, grid: list[list[int]], now: float) -> None:
         self._last_action_key = action.kind
         self._last_action_at = now
-        self._last_action_grid = grid
+        self._last_cmd_at = now
+        self._last_action_grid = [row[:] for row in grid]
 
     def _execute_action(self, action: HoundsAction, state: HoundsState) -> None:
         kind = action.kind
@@ -234,9 +279,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
         jump_key = str(getattr(self.config, 'key_jump', 'k') or 'k')
 
         if kind == 'move_left':
-            self.tap_dir('left')
+            self._tap_dir_async('left')
         elif kind == 'move_right':
-            self.tap_dir('right')
+            self._tap_dir_async('right')
         elif kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
             direction, target = {
                 'dig_down': ('down', (r + 1, c)),
@@ -244,16 +289,23 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 'dig_right': ('right', (r, c + 1)),
                 'dig_up': ('up', (r - 1, c)),
             }[kind]
-            self.tap_dir(direction)
-            time.sleep(0.02)
-            self.driver.tap(attack_key)
-            self.brain.note_dig_executed(target[0], target[1])
+            # 异步 FIFO 顺序发送：先按住方向转朝向/锁定目标，再按攻击键（绝不阻塞取帧）
+            self._tap_dir_async(direction, HOUNDS_TAP_TIME_S)
+            self.driver.tap_async(attack_key, HOUNDS_TAP_TIME_S)
+            tr, tc = target
+            cell_type = int(HoundCell.HARD)
+            if 0 <= tr < state.rows and 0 <= tc < state.cols:
+                cell_type = int(state.grid[tr][tc])
+            self.brain.note_dig_executed(tr, tc, cell_type)
         elif kind == 'jump':
-            self.driver.tap(jump_key)
+            self.driver.tap_async(jump_key, HOUNDS_TAP_TIME_S)
         elif kind == 'crouch':
-            # S 下蹲：点一下保持短时下蹲即可
-            self.tap_dir('down')
-        # drop / wait：不按键（自然下落）
+            # 激光下蹲：按住方向键下蹲片刻（异步，不阻塞）
+            self._tap_dir_async('down', 0.12)
+        elif kind == 'drop':
+            # 下落加速/踏入空格
+            self._tap_dir_async('down', 0.03)
+        # wait：不按键
 
     # ------------------------------------------------------------ 终局
     def _on_visual_lost(self, screen: Any, now: float) -> OperationRoundResult:
@@ -279,7 +331,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
 
 
 _HOUNDS_CHAR = {
-    0: '.', 1: 'R', 2: 'B', 3: 'P', 4: 'W', 5: 'S', 6: 'H', 7: 'O', 8: 'D', 9: '?',
+    0: '.', 1: 'R', 2: 'B', 3: 'P', 4: 'W', 5: 'S', 6: 'H', 7: 'O', 8: 'D', 9: '?', 10: 'L',
 }
 
 

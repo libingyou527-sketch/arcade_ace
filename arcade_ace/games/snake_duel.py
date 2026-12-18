@@ -41,6 +41,7 @@ TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（等画面�
 SAME_CELL_TURN_COOLDOWN_S = 0.16  # 同一格内重复发送转向的最小间隔
 TURN_PHASE_MIN = -0.32         # 蛇头沿当前方向越过格中心前 0.32 格后才允许转向（刚进格先等待）
 TURN_PHASE_MAX = 0.38          # 距离开本格不足约 0.12 格时不再发键，避免输入延迟造成下一格才转向
+TURN_PHASE_MAX_BOOST = 0.20    # 加速态格间时间约减半：必须在距格尾 0.30 格前提前转向
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
@@ -87,6 +88,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_frame_at: float = 0.0
         self._frame_dt_ema: float = 0.0
         self._analyze_ms_ema: float = 0.0
+        self._cell_dt_ema: float = 0.0
+        self._last_head_cell: tuple[int, int] | None = None
+        self._last_head_at: float = 0.0
+        self._invincible_on: bool = False
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -175,6 +180,16 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._prev_state = state
 
         head = state.player_body[0]
+        if self._last_head_cell is None:
+            self._last_head_cell = head
+            self._last_head_at = now
+        elif head != self._last_head_cell:
+            cell_dt = now - self._last_head_at
+            if 0.02 < cell_dt < 1.5:
+                self._cell_dt_ema = cell_dt if self._cell_dt_ema <= 0 else (self._cell_dt_ema * 0.7 + cell_dt * 0.3)
+            self._last_head_cell = head
+            self._last_head_at = now
+
         if not self._moving:
             moved_cell = head != self._start_cell
             moved_pos = self._pos_distance(state.head_pos, self._start_pos) >= 0.35
@@ -237,6 +252,12 @@ class SnakeDuelOp(BaseArcadeGameOp):
                              DIR_NAMES[cur_dir].upper(), self._start_tap_count - 1, now - self._play_started_at)
             return
 
+        if bool(state.invincible) != self._invincible_on:
+            self._invincible_on = bool(state.invincible)
+            log.info('蛇对蛇：%s彩色无敌蛇身识别（蛇头=%s 长度=%d）',
+                     '进入' if self._invincible_on else '退出', _fmt_cell((head_r, head_c)),
+                     len(state.player_body))
+
         action: SnakeAction = self.brain.decide(state)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
         self._apply_boost(bool(action.boost))
@@ -255,14 +276,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
         head_pos = state.head_pos or (float(head_c), float(head_r))
         cur_dr, cur_dc = DIR_VEC[cur_dir]
         phase = (head_pos[0] - head_c) * cur_dc + (head_pos[1] - head_r) * cur_dr
-        if phase < TURN_PHASE_MIN or phase > TURN_PHASE_MAX:
+        phase_max = TURN_PHASE_MAX
+        if self._boost_down and 0 < self._cell_dt_ema < 0.22:
+            phase_max = TURN_PHASE_MAX_BOOST
+        if phase < TURN_PHASE_MIN or phase > phase_max:
             return
 
         self._send_direction(desired, head_r, head_c, now)
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f）',
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
-                 len(state.player_body), phase)
+                 len(state.player_body), phase, '加速中' if self._boost_down else '常速')
 
     def _send_direction(self, direction: int, head_r: int, head_c: int, now: float) -> None:
         # 异步按住 50ms：后台线程发送，不阻塞取帧/视觉/决策循环（旧版同步 sleep 50ms 会直接拖慢下一帧）
@@ -279,9 +303,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
             if boost and not self._boost_down:
                 self.driver.key_down(attack_key)
                 self._boost_down = True
+                if self._moving:
+                    log.info('蛇对蛇：加速 ON（直行净空）')
             elif not boost and self._boost_down:
                 self.driver.key_up(attack_key)
                 self._boost_down = False
+                if self._moving:
+                    log.info('蛇对蛇：加速 OFF（减速待转/靠近障碍或无敌阶段）')
         except Exception:
             log.error('蛇对蛇：切换加速键失败', exc_info=True)
 

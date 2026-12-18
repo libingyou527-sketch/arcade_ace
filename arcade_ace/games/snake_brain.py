@@ -326,17 +326,26 @@ class SnakeBrain:
         if best_dir is None:
             return SnakeAction(reason='no_legal_move', boost=False)
 
-        # 加速策略：只在开阔且本步安全时按住；高速撞障碍/贴脸时立即松开
+        # 加速策略：直行 + 本步安全 + 前方射线净空且远离边界；无敌彩色蛇身阶段关闭常规加速，
+# 避免高倍速 + 彩虹识别抖动导致转向窗口被压缩而撞墙。
+        # - balanced：空间充足（>=3L+8）且前方 4 格净空/离边界>=3 格才按 J；
+        # - high_score：仅直行追目标且空间>=2.5L+6、前方 3 格净空时短按加速；
+        # - boost_marathon：为成就持续保持加速，仅要求空间>=L+4 且前方 3 格净空（给 17fps 取帧留出反应余量）。
         boost = False
         safe_step = (not best_kill) and (not best_self_hit)
-        if self.profile == 'boost_marathon':
-            boost = best_space >= max(length + 4, 8) and safe_step
-        elif self.profile == 'high_score':
-            boost = (safe_step and best_dir == cur_dir and target is not None
-                     and best_space >= max(int(2.5 * length) + 6, 12))
-        elif self.profile == 'balanced':
-            boost = (safe_step and best_dir == cur_dir
-                     and best_space >= max(3 * length + 8, 14))
+        if best_dir == cur_dir:
+            if self.profile == 'boost_marathon':
+                boost = (safe_step and not state.invincible
+                         and best_space >= max(length + 4, 8)
+                         and self._boost_ray_clear(state, head, cur_dir, 3))
+            elif self.profile == 'high_score':
+                boost = (safe_step and not state.invincible and target is not None
+                         and best_space >= max(int(2.5 * length) + 6, 12)
+                         and self._boost_ray_clear(state, head, cur_dir, 3))
+            elif self.profile == 'balanced':
+                boost = (safe_step and not state.invincible
+                         and best_space >= max(3 * length + 8, 14)
+                         and self._boost_ray_clear(state, head, cur_dir, 4))
         return SnakeAction(
             turn_to=None if best_dir == cur_dir else best_dir,
             boost=boost,
@@ -345,6 +354,21 @@ class SnakeBrain:
         )
 
     # ------------------------------------------------------------ 危险预判 / 目标选择
+    @staticmethod
+    def _boost_ray_clear(state: SnakeState, head: tuple[int, int], direction: int, steps: int) -> bool:
+        """加速前检查前方射线：指定步数内不得有障碍/自身，且留出 1 格边界缓冲。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        dr, dc = DIR_VEC[int(direction)]
+        r, c = head
+        for _ in range(steps):
+            r += dr
+            c += dc
+            if not (1 <= r < rows - 1 and 1 <= c < cols - 1):
+                return False
+            if int(grid[r][c]) in (int(Cell.SOLID), int(Cell.PLAYER)):
+                return False
+        return True
+
     @staticmethod
     def _enemy_danger_cells(state: SnakeState) -> set[tuple[int, int]]:
         """敌方蛇头本体 + 沿其朝向 1~2 格预测位置。"""

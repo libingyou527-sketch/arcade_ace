@@ -108,6 +108,49 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action.kind, 'crouch')
         self.assertEqual(action.reason, 'laser')
 
+    def test_layer_unlocks_once_then_blacklists_after_two_attempts(self) -> None:
+        grid = make_grid(8, 7)
+        grid[4] = [int(HoundCell.LAYER)] * 7
+        grid[3][1] = int(HoundCell.BLOCK_RED)
+        grid[3][3] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        brain = HoundsBrain('depth')
+        act1 = brain.decide(state)
+        self.assertEqual(act1.kind, 'dig_down')
+        self.assertEqual(act1.reason, 'unlock_layer')
+        brain.note_dig_executed(4, 2, int(HoundCell.LAYER))
+        act2 = brain.decide(state)
+        self.assertEqual(act2.reason, 'unlock_layer')
+        brain.note_dig_executed(4, 2, int(HoundCell.LAYER))
+        act3 = brain.decide(state)
+        # 2 次未消失：不再攻击该层，换去下方可挖的列
+        self.assertNotEqual(act3.kind, 'dig_down')
+        self.assertIn(act3.kind, ('dig_left', 'dig_right'))
+        self.assertIn((4, 2), brain._blocked_layers)
+
+    def test_hard_below_all_blocked_never_attacks_hard(self) -> None:
+        grid = make_grid(5, 5)
+        grid[3] = [int(HoundCell.HARD)] * 5
+        grid[2][1] = int(HoundCell.BLOCK_RED)
+        grid[2][3] = int(HoundCell.BLOCK_RED)
+        grid[1][2] = int(HoundCell.BLOCK_BLUE)
+        state = HoundsState(rows=5, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        brain = HoundsBrain('depth')
+        for _ in range(3):
+            action = brain.decide(state)
+            self.assertNotEqual(action.kind, 'dig_down')
+            self.assertIn(action.kind, ('dig_left', 'dig_right', 'dig_up', 'move_left', 'move_right', 'jump', 'wait'))
+
+    def test_spartan_counter_ignores_layer_digs(self) -> None:
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True)
+        brain = HoundsBrain('depth')
+        brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        brain.note_dig_executed(2, 2, int(HoundCell.LAYER))
+        self.assertEqual(brain._spartan_hits, 1)
+        self.assertEqual(brain._layer_hits, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

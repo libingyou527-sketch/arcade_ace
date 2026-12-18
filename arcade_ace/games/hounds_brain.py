@@ -30,6 +30,7 @@ class HoundCell(IntEnum):
     POMEGRANATE = 7 # 艳色石榴
     DOG = 8
     OTHER = 9       # 其他道具/未知
+    LAYER = 10      # 距离层/石块（百米间隔）：攻击一次解锁/击碎
 
 
 class Facing(IntEnum):
@@ -41,14 +42,23 @@ class Facing(IntEnum):
 
 
 SOFT_BLOCKS = (HoundCell.BLOCK_RED, HoundCell.BLOCK_BLUE, HoundCell.BLOCK_PURPLE, HoundCell.BLOCK_WHITE)
-ALL_BLOCKS = SOFT_BLOCKS + (HoundCell.SPARTAN, HoundCell.HARD)
+ALL_BLOCKS = SOFT_BLOCKS + (HoundCell.SPARTAN, HoundCell.HARD, HoundCell.LAYER)
 
 PROFILES: tuple[str, ...] = ('depth', 'pomegranate', 'safe')
 SPARTAN_HITS_TO_BREAK = 5
+LAYER_MAX_ATTEMPTS = 2  # 距离层/暗蓝花纹块攻击尝试上限：2 次仍未消失视为不可破坏，绕路
 
 
 def is_soft(cell: int) -> bool:
     return cell in SOFT_BLOCKS
+
+
+def is_layer(cell: int) -> bool:
+    return int(cell) == int(HoundCell.LAYER)
+
+
+def is_diggable_once(cell: int) -> bool:
+    return is_soft(cell) or is_layer(cell)
 
 
 def is_block(cell: int) -> bool:
@@ -94,6 +104,13 @@ class HoundsBrain:
         # 斯巴达块连续吸取记账：位置 -> 已吸取次数
         self._spartan_pos: tuple[int, int] | None = None
         self._spartan_hits: int = 0
+        # 距离层/石块记账：同一格最多尝试 LAYER_MAX_ATTEMPTS 次，仍未消失则视为不可破坏
+        self._layer_pos: tuple[int, int] | None = None
+        self._layer_hits: int = 0
+        # 同一格最多尝试 LAYER_MAX_ATTEMPTS 次仍不消失 → 加入集合按不可破坏处理（跨列持久记忆）
+        self._blocked_layers: set[tuple[int, int]] = set()
+        # 横向换列方向记忆（-1 左 / +1 右），防止在相邻两列之间来回抖动
+        self._prev_move_dir: int = 0
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -112,77 +129,102 @@ class HoundsBrain:
             return HoundsAction('crouch', 'laser')
 
         below_type = self._cell_type(grid, rows, cols, r + 1, c)
-        # 悬空：自然下落（不按键）
-        if r + 1 < rows and is_walkable(below_type):
+        self._reset_stale_tracking(rows, cols, grid)
+
+        # 悬空/下方已挖空：自然下落；操作层会周期点「下」加速下落并触发下落攻击
+        if r + 1 < rows and is_walkable(int(below_type)):
+            self._prev_move_dir = 0
             return HoundsAction('drop', 'falling')
 
-        # 能量告急 / 刷石榴 profile：先找石榴
+        # 能量告急 / 刷石榴 profile：BFS 去最近石榴
         want_pomegranate = (self.profile == 'pomegranate') or (
             state.energy is not None and state.energy <= self.energy_warn_seconds
         )
         if want_pomegranate:
             step = self._plan_to_pomegranate(state, max_depth=12 if self.profile == 'pomegranate' else 8)
-            if step is not None:
+            if step is not None and step.kind != 'wait':
+                self._remember_lateral(step)
                 return step
 
         below_soft = is_soft(int(below_type))
         below_spartan = int(below_type) == int(HoundCell.SPARTAN)
-        below_blocked = (int(below_type) == int(HoundCell.HARD)) or (r + 1 >= rows)
-
+        below_layer = is_layer(int(below_type)) and (r + 1, c) not in self._blocked_layers
+        blocked_layer = is_layer(int(below_type)) and (r + 1, c) in self._blocked_layers
+        below_hard = (int(below_type) == int(HoundCell.HARD)) or (r + 1 >= rows) or blocked_layer
         hanging = self._has_hanging_block(grid, r, c)
 
-        # 紧急撤离：头顶有悬空块，且下方挖不动 / 到底 / 斯巴达尚未打碎
-        if hanging and (below_blocked or (below_spartan and self._spartan_hit_count(r + 1, c) < SPARTAN_HITS_TO_BREAK - 1)):
-            evac = self._evacuate(state)
-            if evac is not None:
-                return evac
-
-        # 顺路吃近处石榴：不开生命危险时拿额外分数/容错
-        if below_soft and not hanging and self.profile in ('depth', 'safe'):
-            near_pom = self._plan_to_pomegranate(state, max_depth=5 if self.profile == 'depth' else 4)
-            if near_pom is not None:
-                return HoundsAction(near_pom.kind, 'pomegranate_opportunist')
-
+        # 1) 普通灵魂块：默认一次挖穿；仅当「顺路近处石榴」或「侧边同色大块连锁明显更优」才绕一步
         if below_soft:
-            # 候选动作打分：挖下 vs 横移/侧挖（考虑同色连锁块、中央列、悬空风险、后续可下探）
-            ranked = self._rank_candidate_actions(state, allow_down=True)
-            if ranked:
-                best_score, best_action = ranked[0]
-                # 即使挖下略优，若已无下探空间且侧面有明确更好列，也先换列
-                if not self._can_descend(grid, rows, cols, r, c) and not hanging:
-                    side = self._move_to_better_column(state)
-                    if side is not None and self._side_clear_score(state, side) > 0.8:
-                        return side
-                if best_action.kind == 'dig_down' and best_score >= 2.0:
-                    return HoundsAction('dig_down', 'dig_soft')
-                if best_action.kind != 'dig_down':
-                    return best_action
-            # 兜底：继续向下挖
-            if not self._can_descend(grid, rows, cols, r, c) and not hanging:
-                side = self._move_to_better_column(state)
-                if side is not None:
-                    return side
+            if not hanging and self.profile in ('depth', 'safe'):
+                near_pom = self._plan_to_pomegranate(state, max_depth=4)
+                if near_pom is not None:
+                    self._remember_lateral(near_pom)
+                    return HoundsAction(near_pom.kind, 'pomegranate_opportunist')
+            below_cluster = self._cluster_size(grid, rows, cols, r + 1, c)
+            below_score = float(below_cluster) - (3.2 if hanging else 0.0)
+            best_side: tuple[float, HoundsAction] | None = None
+            for step, dig_name in ((-1, 'dig_left'), (1, 'dig_right')):
+                nc = c + step
+                if nc < 0 or nc >= cols:
+                    continue
+                if not is_soft(int(grid[r][nc])):
+                    continue
+                side_cluster = self._cluster_size(grid, rows, cols, r, nc)
+                side_hang = self._has_hanging_block(grid, r, nc)
+                side_score = float(side_cluster) - (1.6 if side_hang else 0.0)
+                if self._prev_move_dir == -step:
+                    side_score -= 0.8
+                if best_side is None or side_score > best_side[0]:
+                    best_side = (side_score, HoundsAction(dig_name, f'combo_col_{nc}'))
+            if best_side is not None and best_side[0] >= below_score + 1.0:
+                self._remember_lateral(best_side[1])
+                return best_side[1]
+            self._prev_move_dir = 0
             return HoundsAction('dig_down', 'dig_soft')
 
+        # 2) 斯巴达灵魂块（坚固块）：必须连续攻击 5 次；头顶有落石风险时先撤离
         if below_spartan:
             hits = self._spartan_hit_count(r + 1, c)
+            if hanging and hits < SPARTAN_HITS_TO_BREAK - 1:
+                evac = self._evacuate(state)
+                if evac is not None:
+                    self._remember_lateral(evac)
+                    return evac
+            self._prev_move_dir = 0
             if hits + 1 >= SPARTAN_HITS_TO_BREAK:
-                self._reset_spartan()
                 return HoundsAction('dig_down', 'break_spartan')
             return HoundsAction('dig_down', 'hit_spartan')
 
-        # 下方 HARD / 底部：优先顺路石榴，其次换到更优列
-        if self.profile in ('depth', 'safe', 'pomegranate'):
-            near_pom = self._plan_to_pomegranate(state, max_depth=6 if self.profile != 'pomegranate' else 10)
-            if near_pom is not None:
-                return HoundsAction(near_pom.kind, 'pomegranate_detour')
-        side = self._move_to_better_column(state)
-        if side is not None:
-            return side
-        # 无路可走：尝试跳或向上吸
-        if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
-            return HoundsAction('dig_up', 'eat_upward')
-        return HoundsAction('jump', 'stuck_jump')
+        # 3) 距离层/石块（暗蓝花纹横排）：攻击一次尝试解锁；连续 2 次不消失视为不可破坏并绕路
+        if below_layer:
+            layer_hits = self._layer_hit_count(r + 1, c)
+            if layer_hits >= LAYER_MAX_ATTEMPTS:
+                self._blocked_layers.add((r + 1, c))
+                below_hard = True
+            else:
+                self._prev_move_dir = 0
+                return HoundsAction('dig_down', 'unlock_layer')
+
+        # 4) 不可破坏（花纹方块/砖块/尖刺/边界）或已拉黑的伪距离层
+        if below_hard:
+            if hanging:
+                evac = self._evacuate(state)
+                if evac is not None:
+                    self._remember_lateral(evac)
+                    return evac
+            side = self._move_to_better_column(state)
+            if side is not None:
+                self._remember_lateral(side)
+                return side
+            if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
+                self._prev_move_dir = 0
+                return HoundsAction('dig_up', 'eat_upward')
+            self._prev_move_dir = 0
+            return HoundsAction('jump', 'stuck_jump')
+
+        # 兜底：未知占格按不可破坏处理，绝不主动攻击
+        self._prev_move_dir = 0
+        return HoundsAction('wait', 'blocked')
 
     # ------------------------------------------------------------ 候选动作评估
     def _rank_candidate_actions(self, state: HoundsState,
@@ -249,6 +291,25 @@ class HoundsBrain:
         return 0.0
 
     # ------------------------------------------------------------ 记账
+    def _reset_stale_tracking(self, rows: int, cols: int, grid: list[list[int]]) -> None:
+        if self._spartan_pos is not None and self._cell_type(grid, rows, cols, *self._spartan_pos) != int(HoundCell.SPARTAN):
+            self._reset_spartan()
+        if self._layer_pos is not None and self._cell_type(grid, rows, cols, *self._layer_pos) != int(HoundCell.LAYER):
+            self._reset_layer()
+        if self._blocked_layers:
+            self._blocked_layers = {
+                pos for pos in self._blocked_layers
+                if self._cell_type(grid, rows, cols, *pos) == int(HoundCell.LAYER)
+            }
+
+    def _remember_lateral(self, action: HoundsAction) -> None:
+        if action.kind in ('move_left', 'dig_left'):
+            self._prev_move_dir = -1
+        elif action.kind in ('move_right', 'dig_right'):
+            self._prev_move_dir = 1
+        elif action.kind in ('dig_down', 'dig_up', 'drop'):
+            self._prev_move_dir = 0
+
     def _spartan_hit_count(self, r: int, c: int) -> int:
         if self._spartan_pos == (r, c):
             return self._spartan_hits
@@ -260,13 +321,37 @@ class HoundsBrain:
         self._spartan_pos = None
         self._spartan_hits = 0
 
-    def note_dig_executed(self, r: int, c: int) -> None:
-        """操作层在「确实发出了一次 dig」后调用，用于累计斯巴达块连续吸取次数。"""
-        if self._spartan_pos == (r, c):
-            self._spartan_hits += 1
-        else:
-            self._spartan_pos = (r, c)
-            self._spartan_hits = 1
+    def _layer_hit_count(self, r: int, c: int) -> int:
+        if self._layer_pos == (r, c):
+            return self._layer_hits
+        self._layer_pos = (r, c)
+        self._layer_hits = 0
+        return 0
+
+    def _reset_layer(self) -> None:
+        self._layer_pos = None
+        self._layer_hits = 0
+
+    def note_dig_executed(self, r: int, c: int, cell_type: int | None = None) -> None:
+        """操作层在「确实发出了一次 dig」后调用，累计斯巴达块/距离层连续攻击次数。
+
+        cell_type 省略时按旧测试语义视为斯巴达块；操作层应传入目标格真实类型，
+        避免对普通软块/侧挖的计数污染斯巴达与距离层记账。
+        """
+        if cell_type is None:
+            cell_type = int(HoundCell.SPARTAN)
+        if int(cell_type) == int(HoundCell.SPARTAN):
+            if self._spartan_pos == (r, c):
+                self._spartan_hits += 1
+            else:
+                self._spartan_pos = (r, c)
+                self._spartan_hits = 1
+        elif int(cell_type) == int(HoundCell.LAYER):
+            if self._layer_pos == (r, c):
+                self._layer_hits += 1
+            else:
+                self._layer_pos = (r, c)
+                self._layer_hits = 1
 
     # ------------------------------------------------------------ 基础判定
     @staticmethod
@@ -277,19 +362,19 @@ class HoundsBrain:
 
     @staticmethod
     def _has_hanging_block(grid: list[list[int]], r: int, c: int) -> bool:
-        """同列上方（0..r-1）是否存在方块（被挖空支撑后会砸下来）。"""
-        for rr in range(0, r):
-            if is_block(int(grid[rr][c])):
+        """头顶 3 格内是否存在可下落砸伤狗的普通灵魂块（固定花纹/石块不会掉落）。"""
+        for rr in range(max(0, r - 3), r):
+            if is_soft(int(grid[rr][c])):
                 return True
         return False
 
     @staticmethod
     def _can_descend(grid: list[list[int]], rows: int, cols: int, r: int, c: int) -> bool:
-        """下方 3 格内至少 2 格是软块或空/石榴 → 视为还能继续下探。"""
+        """下方 3 格内至少 2 格是软块/距离层/空/石榴 → 视为还能继续下探。"""
         good = 0
         for rr in range(r + 1, min(rows, r + 4)):
             cell = int(grid[rr][c])
-            if is_soft(cell) or is_walkable(cell):
+            if is_soft(cell) or is_layer(cell) or is_walkable(cell):
                 good += 1
         return good >= min(2, max(1, min(rows - 1 - r, 3)))
 
@@ -315,11 +400,59 @@ class HoundsBrain:
 
     # ------------------------------------------------------------ 横移 / 撤离
     def _move_to_better_column(self, state: HoundsState) -> HoundsAction | None:
-        """向左右相邻列移动/挖掘一步：综合下方可挖、悬空、同色连通块、中央列偏好。"""
-        ranked = self._rank_candidate_actions(state, allow_down=False)
-        if not ranked:
+        """下方不可破坏时向左右换列：只走/挖软块与距离层，带方向惯性防止两列间抖动。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        r, c = state.dog_pos  # type: ignore[misc]
+        center = (cols - 1) / 2.0
+        options: list[tuple[float, HoundsAction]] = []
+        for step, move_name, dig_name in ((-1, 'move_left', 'dig_left'), (1, 'move_right', 'dig_right')):
+            nc = c + step
+            if nc < 0 or nc >= cols:
+                continue
+            cell = int(grid[r][nc])
+            if not (is_walkable(cell) or is_soft(cell)):
+                continue
+            below = self._cell_type(grid, rows, cols, r + 1, nc)
+            below_blocked = (r + 1, nc) in self._blocked_layers
+            below_progress = ((below == int(HoundCell.EMPTY) or is_walkable(int(below))
+                               or is_diggable_once(int(below))) and not below_blocked)
+            score: float
+            if is_walkable(cell):
+                # 走到空格：下方可继续下探，或这一列旁边还能横向挖到软块（底行/平台清理）
+                toward_soft = False
+                cc = nc + step
+                while 0 <= cc < cols:
+                    t = int(grid[r][cc])
+                    if is_soft(t):
+                        toward_soft = True
+                        break
+                    if not is_walkable(t):
+                        break
+                    cc += step
+                if not below_progress and not toward_soft:
+                    continue
+                score = 1.6 + (1.0 if below_progress else 0.4)
+                act = HoundsAction(move_name, f'switch_col_{nc}')
+            else:
+                score = 1.15
+                score += 0.15 * min(4, self._cluster_size(grid, rows, cols, r, nc))
+                if below_progress:
+                    score += 0.25
+                act = HoundsAction(dig_name, f'dig_col_{nc}')
+            if cell == int(HoundCell.POMEGRANATE):
+                score += 1.5
+            if self._has_hanging_block(grid, r, nc):
+                score -= 1.4
+            score += 0.25 * (1.0 - abs(nc - center) / max(1.0, cols / 2.0))
+            if self._prev_move_dir == step:
+                score += 0.45
+            elif self._prev_move_dir == -step:
+                score -= 1.3
+            options.append((score, act))
+        if not options:
             return None
-        return ranked[0][1]
+        options.sort(key=lambda item: item[0], reverse=True)
+        return options[0][1]
 
     def _evacuate(self, state: HoundsState) -> HoundsAction | None:
         """头顶悬块且无法继续向下：优先向左右空格撤离，其次挖侧向软块，最后向上吸。"""
@@ -335,16 +468,17 @@ class HoundsBrain:
             below = self._cell_type(grid, rows, cols, r + 1, nc)
             hanging = self._has_hanging_block(grid, r, nc)
             if is_walkable(cell):
-                sc = 3.0 if is_soft(below) else 2.0
+                sc = 3.0 if is_diggable_once(int(below)) else 2.0
                 if is_walkable(below):
                     sc += 0.5
                 if hanging:
                     sc -= 3.0
                 sc += 0.4 * (1.0 - abs(nc - center) / max(1.0, cols / 2.0))
                 options.append((sc, HoundsAction(name, 'evac_move')))
-            elif is_soft(cell):
+            elif is_diggable_once(cell):
                 sc = 2.5 if not hanging else 0.5
-                sc += 0.25 * min(6, self._cluster_size(grid, rows, cols, r, nc))
+                if is_soft(cell):
+                    sc += 0.25 * min(6, self._cluster_size(grid, rows, cols, r, nc))
                 options.append((sc, HoundsAction('dig_left' if step < 0 else 'dig_right', 'evac_dig')))
         if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
             options.append((1.5, HoundsAction('dig_up', 'evac_eat_up')))
@@ -372,19 +506,19 @@ class HoundsBrain:
                 cell = int(grid[r][c - 1])
                 if is_walkable(cell):
                     candidates.append((r, c - 1, 'move_left', 1))
-                elif is_soft(cell):
+                elif is_diggable_once(cell):
                     candidates.append((r, c - 1, 'dig_left', 2))
             if c + 1 < cols:
                 cell = int(grid[r][c + 1])
                 if is_walkable(cell):
                     candidates.append((r, c + 1, 'move_right', 1))
-                elif is_soft(cell):
+                elif is_diggable_once(cell):
                     candidates.append((r, c + 1, 'dig_right', 2))
             if r + 1 < rows:
                 cell = int(grid[r + 1][c])
                 if is_walkable(cell):
                     candidates.append((r + 1, c, 'drop', 1))
-                elif is_soft(cell) or int(cell) == int(HoundCell.SPARTAN):
+                elif is_diggable_once(cell):
                     candidates.append((r + 1, c, 'dig_down', 2))
             for nr, nc, act, cost in candidates:
                 if (nr, nc) in prev:

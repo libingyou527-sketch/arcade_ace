@@ -86,6 +86,20 @@ class TestSnakeBrain(unittest.TestCase):
         idle = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT)
         self.assertFalse(SnakeBrain('high_score').decide(idle).boost)
 
+    def test_boost_requires_clear_ray_ahead(self) -> None:
+        # 正前方 2 格有障碍：即使空间充足也要先减速准备转向，不得加速撞死
+        state = make_state(30, 30, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT,
+                           extra={(10, 8): int(Cell.SOLID)})
+        self.assertFalse(SnakeBrain('balanced').decide(state).boost)
+        self.assertFalse(SnakeBrain('boost_marathon').decide(state).boost)
+        near_wall = make_state(30, 30, [(10, 26), (10, 25), (10, 24)], Dir.RIGHT)
+        self.assertFalse(SnakeBrain('balanced').decide(near_wall).boost)
+
+    def test_invincible_phase_disables_boost(self) -> None:
+        state = make_state(40, 30, [(20, 10), (20, 9), (20, 8)], Dir.RIGHT, invincible=True)
+        self.assertFalse(SnakeBrain('boost_marathon').decide(state).boost)
+        self.assertFalse(SnakeBrain('balanced').decide(state).boost)
+
 
 if __name__ == '__main__':
     unittest.main()

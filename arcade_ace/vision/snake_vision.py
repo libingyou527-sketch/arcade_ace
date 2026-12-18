@@ -332,14 +332,19 @@ class SnakeVision:
                 row = _round_half_up(gy)
                 if not board.in_bounds(row, col):
                     continue
-                if labels[row][col] != 'PLAYER':
+                if labels[row][col] not in ('PLAYER', 'SOLID'):
                     continue
-                # 蛇头是蛇身路径端点；可排除浮字/光斑落在蛇身中段的误配
-                if _player_neighbor_count(labels, row, col) != 1:
+                head_label = labels[row][col]
+                include_solid = head_label == 'SOLID'
+                body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
+                if include_solid:
+                    if body_nbrs < 1:
+                        continue
+                elif body_nbrs != 1:
                     continue
                 # 双眼水平排列→朝上/下；垂直排列→朝左/右
                 allowed = (0, 2) if ux > uy else (1, 3)
-                direction = _direction_from_neck(labels, row, col, allowed, prev_state)
+                direction = _direction_from_neck(labels, row, col, allowed, prev_state, include_solid)
                 if direction is None:
                     continue
                 dr, dc = DIR_VEC[direction]
@@ -377,11 +382,17 @@ class SnakeVision:
             row = _round_half_up(gy)
             if not board.in_bounds(row, col):
                 continue
-            if labels[row][col] != 'PLAYER':
+            if labels[row][col] not in ('PLAYER', 'SOLID'):
                 continue
-            if _player_neighbor_count(labels, row, col) != 1:
+            head_label = labels[row][col]
+            include_solid = head_label == 'SOLID'
+            body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
+            if include_solid:
+                if body_nbrs < 1:
+                    continue
+            elif body_nbrs != 1:
                 continue
-            direction = _direction_from_neck(labels, row, col, (0, 1, 2, 3), prev_state)
+            direction = _direction_from_neck(labels, row, col, (0, 1, 2, 3), prev_state, include_solid)
             if direction is None:
                 continue
             score = area * 0.01
@@ -432,18 +443,39 @@ class SnakeVision:
         if not raw.ok or raw.board is None:
             return None
         board = raw.board
-        player_cells: set[tuple[int, int]] = set()
-        for r in range(board.rows):
-            for c in range(board.cols):
-                if raw.labels[r][c] == 'PLAYER':
-                    player_cells.add((r, c))
         prev_head = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
 
+        solid_nbrs = ((0, 1), (0, -1), (1, 0), (-1, 0))
+        generic_mode = False
         if raw.head_cell is not None and board.in_bounds(raw.head_cell[0], raw.head_cell[1]):
             head = raw.head_cell
-            # 眼睛已证明该格是蛇头；即使橙色采样临界漏判也补进蛇身
-            player_cells.add(head)
+            head_label = raw.labels[head[0]][head[1]]
+            if head_label == 'PLAYER':
+                player_cells: set[tuple[int, int]] = {
+                    (r, c) for r in range(board.rows) for c in range(board.cols)
+                    if raw.labels[r][c] == 'PLAYER'
+                }
+                player_cells.add(head)
+                # 无敌期间全身变彩虹色：橙色格会骤减而身体仍在（彩色块被归为 SOLID）
+                if prev_state is not None and prev_state.length >= 3 and len(player_cells) <= max(1, prev_state.length // 2 + 1):
+                    has_solid_neighbor = False
+                    for dr, dc in solid_nbrs:
+                        nr, nc = head[0] + dr, head[1] + dc
+                        if board.in_bounds(nr, nc) and raw.labels[nr][nc] == 'SOLID':
+                            has_solid_neighbor = True
+                            break
+                    if has_solid_neighbor:
+                        generic_mode = True
+            elif raw.eyes_detected or raw.head_dir is not None:
+                # 无敌彩色蛇身：蛇头格已不是橙色，但白眼仍能唯一确认蛇头
+                generic_mode = True
+            else:
+                player_cells = set()
         else:
+            player_cells = {
+                (r, c) for r in range(board.rows) for c in range(board.cols)
+                if raw.labels[r][c] == 'PLAYER'
+            }
             if not player_cells:
                 return None
             endpoints = [p for p in player_cells if self._neighbor_count(p, player_cells) <= 1]
@@ -451,9 +483,6 @@ class SnakeVision:
             if prev_head is None:
                 return None  # 无历史可参考时，必须由眼睛确认蛇头，避免把尾巴当蛇头反向撞死
             head = min(pool, key=lambda p: abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]))
-
-        if len(player_cells) < 2:
-            return None
 
         # 朝向：眼睛检测给出的朝向优先
         direction: int | None = raw.head_dir
@@ -474,38 +503,60 @@ class SnakeVision:
             if direction is None:
                 direction = int(prev_state.direction) if prev_state is not None else 0
 
-        # 蛇身顺序：从蛇头在玩家格内沿四邻接串下去（优先直行，避免相邻自贴时走岔）
+        # 蛇身顺序：从蛇头沿相邻蛇身格串下去（优先历史/直行，避免相邻自贴时走岔）
         body: list[tuple[int, int]] = [head]
         visited: set[tuple[int, int]] = {head}
         cur = head
         prev = None
-        while True:
+        if generic_mode:
+            trace_cells: set[tuple[int, int]] = {
+                (r, c) for r in range(board.rows) for c in range(board.cols)
+                if raw.labels[r][c] in ('PLAYER', 'SOLID')
+            }
+            trace_cells.add(head)
+            max_len = max(6, (len(prev_state.player_body) + 2) if prev_state is not None and prev_state.player_body else 8)
+        else:
+            trace_cells = set(player_cells)
+            max_len = board.rows * board.cols
+        step_idx = 0
+        while len(body) < max_len:
             candidates: list[tuple[int, int]] = []
             for d in range(4):
                 dr, dc = DIR_VEC[d]
                 nb = (cur[0] + dr, cur[1] + dc)
-                if nb in player_cells and nb not in visited:
+                if nb in trace_cells and nb not in visited:
                     candidates.append(nb)
             if not candidates:
                 break
-            if len(candidates) > 1 and prev is None:
+            pick: tuple[int, int] | None = None
+            if generic_mode and prev_state is not None and step_idx + 1 < len(prev_state.player_body):
+                prev_body_cell = prev_state.player_body[step_idx + 1]
+                if prev_body_cell in candidates:
+                    pick = prev_body_cell
+            if pick is None and len(candidates) > 1 and prev is None:
                 # 蛇头第一步必须沿「头-颈」方向走
                 dr, dc = DIR_VEC[int(direction)]
                 neck = (cur[0] - dr, cur[1] - dc)
                 pick = neck if neck in candidates else candidates[0]
-            elif len(candidates) > 1 and prev is not None:
+            elif pick is None and len(candidates) > 1 and prev is not None:
                 straight = (cur[0] - prev[0], cur[1] - prev[1])
                 pick = candidates[0]
                 for nb in candidates:
                     if (nb[0] - cur[0], nb[1] - cur[1]) == straight:
                         pick = nb
                         break
-            else:
+            elif pick is None:
                 pick = candidates[0]
             body.append(pick)
             visited.add(pick)
             prev = cur
             cur = pick
+            step_idx += 1
+
+        if not generic_mode and len(body) < 2 and not raw.eyes_detected and prev_state is None:
+            return None
+        player_cells = set(body)
+        invincible = bool(generic_mode)
 
         grid = [[CELL_EMPTY] * board.cols for _ in range(board.rows)]
         for r in range(board.rows):
@@ -517,7 +568,8 @@ class SnakeVision:
                     grid[r][c] = CELL_FOOD
                 elif label == 'POWER':
                     grid[r][c] = CELL_POWER
-                elif label in ('OCC', 'SOLID'):
+                elif label in ('OCC', 'SOLID', 'PLAYER'):
+                    # 非玩家蛇身的橙色段（可能来自橙色敌蛇）也按障碍处理
                     grid[r][c] = CELL_SOLID
                 else:
                     grid[r][c] = CELL_EMPTY
@@ -531,8 +583,8 @@ class SnakeVision:
             grid=grid,
             player_body=body,
             direction=int(direction),
-            invincible=False,  # 无敌状态后续按画面特征处理；这里保守按非无敌规划
-            length=max(1, len(player_cells)),
+            invincible=invincible,
+            length=max(1, len(body)),
             frame_id=raw.frame_id,
             head_pos=(float(head_pos[0]), float(head_pos[1])),
         )
@@ -570,16 +622,30 @@ def _player_neighbor_count(labels: list[list[str]], r: int, c: int) -> int:
     return cnt
 
 
+def _body_neighbor_count(labels: list[list[str]], r: int, c: int, include_solid: bool = True) -> int:
+    """蛇头邻接的蛇身格数：普通头只数 PLAYER，无敌/彩色头额外计入 SOLID 彩色蛇身格。"""
+    rows = len(labels)
+    cols = len(labels[0]) if rows else 0
+    kinds = ('PLAYER', 'SOLID') if include_solid else ('PLAYER',)
+    cnt = 0
+    for dr, dc in DIR_VEC:
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < rows and 0 <= nc < cols and labels[nr][nc] in kinds:
+            cnt += 1
+    return cnt
+
+
 def _direction_from_neck(labels: list[list[str]], r: int, c: int, allowed: tuple[int, ...],
-                         prev_state: SnakeState | None) -> int | None:
+                         prev_state: SnakeState | None, include_solid: bool = True) -> int | None:
     """由「邻接蛇身格（脖子）在蛇头反方向」推出蛇头朝向。"""
     rows = len(labels)
     cols = len(labels[0]) if rows else 0
+    kinds = ('PLAYER', 'SOLID') if include_solid else ('PLAYER',)
     cands: list[int] = []
     for d in allowed:
         dr, dc = DIR_VEC[d]
         nr, nc = r - dr, c - dc
-        if 0 <= nr < rows and 0 <= nc < cols and labels[nr][nc] == 'PLAYER':
+        if 0 <= nr < rows and 0 <= nc < cols and labels[nr][nc] in kinds:
             cands.append(d)
     if not cands:
         return None

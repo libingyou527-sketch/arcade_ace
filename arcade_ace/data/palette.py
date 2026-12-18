@@ -85,8 +85,11 @@ HOUNDS_DEFAULT_ROWS = 9
 # 棋盘真实网格区域归一化 ROI (x1, y1, x2, y2)：格区 x≈454..1266，y≈20..1070
 HOUNDS_BOARD_ROI = (0.2365, 0.0185, 0.6594, 0.9907)
 
-# 背景：深紫/深蓝，明度偏中低（用于判断空格；满格紫块明度更高）
-HOUNDS_BG_HSV: HSV = ((110, 40, 0), (170, 255, 170))
+# 背景：深紫/深蓝，高饱和（真机实测 S≈237~255）；收紧 S 下限避免把暗蓝色距离层/花纹块当空格
+HOUNDS_BG_HSV: HSV = ((110, 170, 0), (170, 255, 170))
+# 距离层/石块（百米间隔横排暗蓝花纹块）与花纹块：真机实测 H≈128,S≈122,V≈95~125
+HOUNDS_LAYER_HSV: HSV = ((114, 60, 55), (136, 170, 165))
+HOUNDS_LAYER_MIN_FRACTION = 0.35
 # 各元素像素掩码（HSV）
 HOUNDS_WHITE_HSV: HSV = ((0, 0, 185), (179, 85, 255))
 HOUNDS_RED_HSV: tuple[HSV, ...] = (
@@ -101,6 +104,9 @@ HOUNDS_DOG_WHITE_MIN = 0.15
 HOUNDS_DOG_RED_MIN = 0.02
 HOUNDS_DOG_RELAX_WHITE_MIN = 0.07
 HOUNDS_DOG_RELAX_RED_MIN = 0.012
+# 狗动画/转头瞬间漏检的上一帧位置兜底阈值（比宽松阈值更低，仅用于原位置续帧）
+HOUNDS_DOG_FALLBACK_WHITE_MIN = 0.045
+HOUNDS_DOG_FALLBACK_RED_MIN = 0.005
 HOUNDS_BLOCK_COLOR_MIN = 0.40
 HOUNDS_PURPLE_MIN = 0.45
 HOUNDS_SPARTAN_RED_MIN = 0.04
