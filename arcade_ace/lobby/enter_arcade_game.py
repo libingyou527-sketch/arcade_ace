@@ -68,18 +68,48 @@ class EnterArcadeGameOperation(ZOperation):
     @operation_node(name='选择街机模式')
     def choose_arcade_mode(self) -> OperationRoundResult:
         screen = self.screenshot()
+        words = ocr_words_with_pos(self.ctx, screen)
+        if not words:
+            return self.round_retry('电玩店界面 OCR 无结果', wait=1.0)
+
+        # 1) 第二层：模式列表区域内的「街机模式」
         area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_MODE_LIST)
-        if area is None:
-            return self.round_retry('未找到模式列表区域定义', wait=1.0)
-        roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-        words = ocr_words_with_pos(self.ctx, screen, roi)
-        hit = find_word_pos(words, ('街机模式', '街机'))
-        if hit is None:
-            return self.round_retry('未在模式列表中找到街机模式', wait=1.0)
-        log.info('点击模式列表中的「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
-        self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
-        time.sleep(2.0)
-        return self.round_success('已选择街机模式')
+        if area is not None:
+            roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
+            roi_words = ocr_words_with_pos(self.ctx, screen, roi)
+            hit = find_word_pos(roi_words, ('街机模式', '街机'))
+            if hit is not None:
+                log.info('点击模式列表中的「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
+                self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
+                time.sleep(2.0)
+                return self.round_success('已选择街机模式')
+
+        # 2) 兜底：整屏任意位置出现「街机模式」也可点击
+        hit = find_word_pos(words, ('街机模式',))
+        if hit is not None:
+            log.info('点击「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
+            self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
+            time.sleep(2.0)
+            return self.round_success('已选择街机模式')
+
+        # 3) 新版界面第一层：单人模式 / 联机模式 卡片页 → 先点「单人模式」
+        hit = find_word_pos(words, ('单人模式', '单人'))
+        if hit is not None:
+            log.info('点击「%s」(%d, %d)，进入模式列表', hit[0], int(hit[1]), int(hit[2]))
+            self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
+            time.sleep(1.8)
+            return self.round_retry(f'已点击: {hit[0]}', wait=0.4)
+
+        # 4) 已处于游戏选择界面（游戏名称区域可识别到已选游戏）→ 无需再选模式
+        name_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_GAME_NAME)
+        if name_area is not None:
+            name_roi = (name_area.rect.x1, name_area.rect.y1, name_area.rect.x2, name_area.rect.y2)
+            name_words = ocr_words_with_pos(self.ctx, screen, name_roi)
+            shown = ' '.join(t for t, _, _ in name_words).strip()
+            if shown and game_data.identify_game(shown) is not None:
+                return self.round_success(f'已在游戏选择界面: {shown}')
+
+        return self.round_retry('未找到单人模式/街机模式入口', wait=1.0)
 
     @node_from(from_name='选择街机模式')
     @operation_node(name='选择目标游戏')

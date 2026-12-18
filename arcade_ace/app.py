@@ -64,6 +64,7 @@ class ArcadeAceApp(ZApplication):
         self._remaining: dict[str, int] = {}
         self._active_game: str = ''
         self._need_transport: bool = True
+        self._in_arcade: bool = False
         self._force_finish: bool = False
         self._app_started_at: float = 0.0
         self._total_rounds: int = 0
@@ -76,6 +77,7 @@ class ArcadeAceApp(ZApplication):
         self._app_started_at = time.time()
         self._force_finish = False
         self._need_transport = True
+        self._in_arcade = False
         self._total_rounds = 0
         self._success_rounds = 0
         self._last_result = None
@@ -116,8 +118,10 @@ class ArcadeAceApp(ZApplication):
         res = op.execute()
         if res.success:
             self._need_transport = False
+            self._in_arcade = True
             return self.round_success(self.STATUS_ENTERED)
         log.warning('进入电玩店失败: %s', res.status)
+        self._in_arcade = False
         return self.round_fail(f'进入电玩店失败: {res.status}')
 
     @node_from(from_name='进入电玩店')
@@ -154,8 +158,10 @@ class ArcadeAceApp(ZApplication):
         res = op.execute()
         if res.success:
             log.info('已离开对局回到电玩店主菜单')
+            self._in_arcade = True
             return self.round_success(self.STATUS_LEFT_OK)
         log.warning('自动离开对局失败(%s)，将直接返回大世界', res.status)
+        self._in_arcade = False
         self._force_finish = True
         return self.round_success('离开对局失败')
 
@@ -166,6 +172,7 @@ class ArcadeAceApp(ZApplication):
         meta = game_data.game_meta(gid)
         log.warning('无法进入 %s，跳过该游戏剩余局数', meta.name)
         self._remaining[gid] = 0
+        self._in_arcade = False
         self._need_transport = True
         return self.round_success(self.STATUS_SKIPPED_GAME)
 
@@ -188,7 +195,8 @@ class ArcadeAceApp(ZApplication):
         for gid in self._queue:
             if self._remaining.get(gid, 0) > 0:
                 self._active_game = gid
-                self._need_transport = False
+                # 只有确认位于电玩店菜单内才免传送；否则重新传送到电玩店
+                self._need_transport = not self._in_arcade
                 return self.round_success(self.STATUS_NEXT_GAME)
         return self.round_success(self.STATUS_ALL_DONE)
 
