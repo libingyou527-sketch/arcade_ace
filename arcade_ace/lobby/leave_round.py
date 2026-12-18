@@ -22,6 +22,7 @@ from one_dragon.utils.log_utils import log
 from zzz_od.operation.zzz_operation import ZOperation
 
 from .. import const
+from ..core.input_driver import DEFAULT_ESC_PRESS_TIME, press_key_sustained
 from ..data import games as game_data
 from ..games.base import find_word_pos, ocr_words_with_pos
 from ..screens import ensure_screens
@@ -92,9 +93,10 @@ class LeaveRoundOperation(ZOperation):
         time.sleep(0.8)
         return self.round_retry('未识别到退出按钮，已按 ESC', wait=0.2)
 
-    def _tap_key(self, key: str) -> None:
+    def _tap_key(self, key: str, press_time: float = DEFAULT_ESC_PRESS_TIME) -> None:
+        """带按住时长发送按键：零间隔 tap 会被游戏帧轮询漏掉（此前 ESC 连按无效即此因）。"""
         try:
-            self.ctx.controller.btn_tap(key)
+            press_key_sustained(self.ctx.controller, key, press_time)
         except Exception:
             log.error('离开对局：发送按键 %r 失败', key, exc_info=True)
 

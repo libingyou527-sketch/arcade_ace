@@ -70,6 +70,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_input_at: float = -1e9
         self._last_input_cell: tuple[int, int] | None = None
         self._last_input_dir: int | None = None
+        self._start_tap_count: int = 0
         self._boost_down: bool = False
 
         # 丢帧/结算状态
@@ -129,6 +130,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_input_at = -1e9
         self._last_input_cell = None
         self._last_input_dir = None
+        self._start_tap_count = 0
         self._lost_since = 0.0
         self._last_status_log_at = now
         self._save_debug_once(screen, 'snake_board', force=False)
@@ -178,7 +180,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             end = self._check_end_screen(screen)
             if end is not None:
                 return end
-            log.warning('蛇对蛇：按键 %.1fs 后蛇仍未移动（朝向=%s），结束本局；请检查游戏窗口焦点与 WASD 键位配置',
+            log.warning('蛇对蛇：按键 %.1fs 后蛇仍未移动（朝向=%s，每次按住 50ms），结束本局；请检查游戏窗口焦点与 WASD 键位配置',
                         START_TIMEOUT_S, DIR_NAMES[state.direction])
             return self.finish(False, 'not_moving')
 
@@ -204,12 +206,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if not self._moving:
             if now - self._last_input_at >= START_TAP_INTERVAL_S:
                 first = self._last_input_at < 0
+                self._start_tap_count += 1
                 self._send_direction(cur_dir, head_r, head_c, now)
                 if first:
-                    log.info('蛇对蛇：按 %s 启动移动（蛇头 %s，朝向=%s）',
+                    log.info('蛇对蛇：按 %s 启动移动（蛇头 %s，朝向=%s，按住 50ms）',
                              DIR_NAMES[cur_dir].upper(), _fmt_cell((head_r, head_c)), DIR_NAMES[cur_dir])
-                else:
-                    log.debug('蛇对蛇：等待蛇移动，再次点按 %s', DIR_NAMES[cur_dir].upper())
+                elif self._start_tap_count % 4 == 1:
+                    log.info('蛇对蛇：等待蛇移动，已重发 %s %d 次（%.1fs）',
+                             DIR_NAMES[cur_dir].upper(), self._start_tap_count - 1, now - self._play_started_at)
             return
 
         action: SnakeAction = self.brain.decide(state)
@@ -241,7 +245,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
     def _send_direction(self, direction: int, head_r: int, head_c: int, now: float) -> None:
         self.tap_dir(DIR_NAMES[direction])
-        self._last_input_at = now
+        # tap 会阻塞按住时长（50ms），冷却从按键发送完成后开始计，避免连续帧重复转向
+        self._last_input_at = time.monotonic()
         self._last_input_cell = (head_r, head_c)
         self._last_input_dir = int(direction)
 

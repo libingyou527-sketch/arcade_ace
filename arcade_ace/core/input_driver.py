@@ -2,6 +2,9 @@
 
 职责：
 - 封装主程序 ``ctx.controller`` 的键盘按下/松开/点按，维护「当前按下集合」账本；
+- 点按采用带按住时长的真实按键（``keyboard_controller.press(key, press_time=…)``）：
+  主程序 ``btn_tap`` 底层是 pynput ``tap``（按下与松开几乎零间隔），游戏按帧轮询键盘时
+  会直接漏掉，表现为蛇不动、ESC 无反应；按住 50ms 可稳定跨过至少 1~2 帧；
 - 只发送边沿变化（按住不重复发），切换方向时先释放旧键再按新键；
 - 进入实时游玩前，如果主程序处于后台模式（虚拟手柄），临时切到前台键盘模式，
   并在 ``close()`` 时恢复，避免后台模式下 WASD 键名不被识别；
@@ -10,12 +13,33 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 from one_dragon.utils.log_utils import log
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
+
+DEFAULT_TAP_PRESS_TIME = 0.05   # 方向/确认键单次按住时长（秒），用于跨过游戏帧轮询
+DEFAULT_ESC_PRESS_TIME = 0.15   # ESC 菜单键按住时长（秒）
+
+
+def press_key_sustained(controller: Any, key: str | None,
+                        press_time: float = DEFAULT_TAP_PRESS_TIME) -> None:
+    """发送带按住时长的按键。
+
+    前台模式下直接使用主程序键盘控制器的 ``press(key, press_time)``（按下→保持→松开），
+    这是主程序内置电玩店操作验证过的发键方式；仅在后台模式/无键盘控制器时退回 ``btn_tap``。
+    """
+    if not key:
+        return
+    hold = max(0.02, float(press_time))
+    if not bool(getattr(controller, 'background_mode', False)):
+        kb = getattr(controller, 'keyboard_controller', None)
+        if kb is not None and hasattr(kb, 'press'):
+            kb.press(key, press_time=hold)
+            return
+    controller.btn_tap(key)
 
 
 class InputDriver:
@@ -88,12 +112,12 @@ class InputDriver:
             log.error('松开按键 %r 失败', key, exc_info=True)
         self._pressed.discard(key)
 
-    def tap(self, key: str | None) -> None:
-        """点按一次（主程序默认 key_press_time ≈ 0.02s）。"""
+    def tap(self, key: str | None, press_time: float = DEFAULT_TAP_PRESS_TIME) -> None:
+        """点按一次：按住 ``press_time`` 秒再松开（默认 50ms，避免零间隔 tap 被游戏漏读）。"""
         if not key:
             return
         try:
-            self.ctx.controller.btn_tap(key)
+            press_key_sustained(self.ctx.controller, key, press_time)
         except Exception:
             log.error('点按按键 %r 失败', key, exc_info=True)
 
