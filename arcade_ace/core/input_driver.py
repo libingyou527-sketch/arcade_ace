@@ -1,0 +1,124 @@
+"""低延迟输入驱动。
+
+职责：
+- 封装主程序 ``ctx.controller`` 的键盘按下/松开/点按，维护「当前按下集合」账本；
+- 只发送边沿变化（按住不重复发），切换方向时先释放旧键再按新键；
+- 进入实时游玩前，如果主程序处于后台模式（虚拟手柄），临时切到前台键盘模式，
+  并在 ``close()`` 时恢复，避免后台模式下 WASD 键名不被识别；
+- ``close()`` 可重复调用且不会抛异常（用于 after_operation_done / finally 兜底）。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Iterable
+
+from one_dragon.utils.log_utils import log
+
+if TYPE_CHECKING:
+    from zzz_od.context.zzz_context import ZContext
+
+
+class InputDriver:
+    """面向实时小游戏的键盘输入驱动。"""
+
+    def __init__(self, ctx: ZContext, force_foreground: bool = True) -> None:
+        self.ctx: ZContext = ctx
+        self.force_foreground: bool = bool(force_foreground)
+        self._pressed: set[str] = set()
+        self._opened: bool = False
+        self._closed: bool = False
+        self._switched_to_foreground: bool = False
+
+    # ------------------------------------------------------------ 生命周期
+    def open(self) -> None:
+        """进入实时游玩前调用：按需切换到前台键盘模式。"""
+        if self._opened:
+            return
+        self._opened = True
+        self._closed = False
+        ctrl = self.ctx.controller
+        if getattr(ctrl, 'background_mode', False):
+            if self.force_foreground:
+                try:
+                    ctrl.enable_foreground_mode()
+                    self._switched_to_foreground = True
+                    log.info('电玩店街机大师：检测到后台模式，已临时切换到前台键盘模式用于实时操控')
+                except Exception:
+                    log.error('切换前台键盘模式失败，实时操控可能无效', exc_info=True)
+            else:
+                log.warning('电玩店街机大师：当前为主程序后台模式（虚拟手柄），实时小游戏需要前台键盘模式；'
+                            '请开启 force_foreground_keyboard 配置或手动切换前台模式')
+
+    def close(self) -> None:
+        """退出时调用：释放全部按键并恢复原输入模式（可重复调用）。"""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.release_all()
+        except Exception:
+            log.error('释放按键失败', exc_info=True)
+        if self._switched_to_foreground:
+            try:
+                self.ctx.controller.enable_background_mode()
+                log.info('电玩店街机大师：已恢复后台输入模式')
+            except Exception:
+                log.warning('恢复后台输入模式失败，可稍后手动切换', exc_info=True)
+            self._switched_to_foreground = False
+
+    # ------------------------------------------------------------ 按键操作
+    def is_down(self, key: str) -> bool:
+        return key in self._pressed
+
+    def key_down(self, key: str | None) -> None:
+        if not key or key in self._pressed:
+            return
+        try:
+            self.ctx.controller.btn_press(key)
+            self._pressed.add(key)
+        except Exception:
+            log.error('按下按键 %r 失败', key, exc_info=True)
+
+    def key_up(self, key: str | None) -> None:
+        if not key:
+            return
+        try:
+            self.ctx.controller.btn_release(key)
+        except Exception:
+            log.error('松开按键 %r 失败', key, exc_info=True)
+        self._pressed.discard(key)
+
+    def tap(self, key: str | None) -> None:
+        """点按一次（主程序默认 key_press_time ≈ 0.02s）。"""
+        if not key:
+            return
+        try:
+            self.ctx.controller.btn_tap(key)
+        except Exception:
+            log.error('点按按键 %r 失败', key, exc_info=True)
+
+    def hold_keys(self, keys: Iterable[str]) -> None:
+        """只按住给定集合中的键，其余已按下的键全部松开（用于八向移动）。"""
+        target = {k for k in keys if k}
+        for k in list(self._pressed):
+            if k not in target:
+                self.key_up(k)
+        for k in target:
+            if k not in self._pressed:
+                self.key_down(k)
+
+    def release_all(self) -> None:
+        """松开所有由本驱动按下的键。"""
+        for k in list(self._pressed):
+            try:
+                self.ctx.controller.btn_release(k)
+            except Exception:
+                log.error('松开按键 %r 失败', k, exc_info=True)
+            self._pressed.discard(k)
+        # 再让主程序按键控制器重置一次，兜底清理异常路径残留
+        try:
+            btn = getattr(self.ctx.controller, 'btn_controller', None)
+            if btn is not None:
+                btn.reset()
+        except Exception:
+            pass

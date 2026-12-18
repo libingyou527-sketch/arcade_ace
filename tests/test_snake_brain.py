@@ -1,0 +1,76 @@
+"""蛇对蛇策略算法单元测试（纯标准库 unittest）。"""
+
+from __future__ import annotations
+
+import unittest
+
+from arcade_ace.games.snake_brain import Cell, Dir, SnakeBrain, SnakeState
+
+
+def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
+               extra: dict[tuple[int, int], int] | None = None,
+               invincible: bool = False) -> SnakeState:
+    grid = [[int(Cell.EMPTY)] * cols for _ in range(rows)]
+    for r, c in body:
+        grid[r][c] = int(Cell.PLAYER)
+    for (r, c), cell in (extra or {}).items():
+        grid[r][c] = int(cell)
+    return SnakeState(rows=rows, cols=cols, grid=grid, player_body=list(body),
+                      direction=int(direction), invincible=invincible)
+
+
+class TestSnakeBrain(unittest.TestCase):
+
+    def test_no_reverse(self) -> None:
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT)
+        action = SnakeBrain('balanced').decide(state)
+        self.assertNotEqual(action.turn_to, int(Dir.LEFT))
+        self.assertIn(action.turn_to, (None, int(Dir.UP), int(Dir.RIGHT), int(Dir.DOWN)))
+
+    def test_tail_cell_enterable(self) -> None:
+        # 2x2 棋盘蛇占满 4 格：头 (0,0) 朝左，唯一合法着法是进入即将腾出的尾格 (1,0)
+        state = make_state(2, 2, [(0, 0), (0, 1), (1, 1), (1, 0)], Dir.LEFT)
+        action = SnakeBrain('balanced').decide(state)
+        self.assertEqual(action.turn_to, int(Dir.DOWN))
+
+    def test_prefers_larger_space(self) -> None:
+        # 向上是 1 格口袋（四周被墙封死），向下是 10 格开阔区 → 必须向下
+        extra = {
+            (2, 1): int(Cell.SOLID), (2, 0): int(Cell.SOLID),
+            (0, 2): int(Cell.SOLID), (1, 1): int(Cell.SOLID), (1, 3): int(Cell.SOLID),
+        }
+        state = make_state(5, 5, [(2, 2), (2, 3), (2, 4)], Dir.LEFT, extra=extra)
+        action = SnakeBrain('balanced').decide(state)
+        self.assertEqual(action.turn_to, int(Dir.DOWN))
+
+    def test_chases_adjacent_food(self) -> None:
+        state = make_state(7, 7, [(3, 1), (4, 1), (5, 1)], Dir.UP,
+                           extra={(3, 2): int(Cell.FOOD)})
+        action = SnakeBrain('balanced').decide(state)
+        self.assertEqual(action.turn_to, int(Dir.RIGHT))
+
+    def test_short_life_heads_to_wall(self) -> None:
+        state = make_state(9, 9, [(4, 4), (4, 3), (4, 2)], Dir.RIGHT)
+        action = SnakeBrain('short_life').decide(state)
+        self.assertIn(action.reason, ('wall_crash', 'wall_edge'))
+        self.assertTrue(action.turn_to is None or action.turn_to in (0, 1, 2, 3))
+
+    def test_boost_marathon_boosts_in_open_space(self) -> None:
+        state = make_state(40, 30, [(20, 10), (20, 9), (20, 8)], Dir.RIGHT)
+        action = SnakeBrain('boost_marathon').decide(state)
+        self.assertTrue(action.boost)
+
+    def test_invincible_kills_adjacent_solid(self) -> None:
+        extra = {(3, 2): int(Cell.SOLID)}
+        state = make_state(7, 7, [(3, 3), (4, 3), (5, 3)], Dir.UP, extra=extra, invincible=True)
+        action = SnakeBrain('balanced').decide(state)
+        self.assertEqual(action.turn_to, int(Dir.LEFT))
+
+    def test_no_head_returns_none(self) -> None:
+        action = SnakeBrain('balanced').decide(SnakeState(rows=5, cols=5, grid=[[0] * 5 for _ in range(5)]))
+        self.assertIsNone(action.turn_to)
+        self.assertEqual(action.reason, 'no_head')
+
+
+if __name__ == '__main__':
+    unittest.main()
