@@ -91,7 +91,7 @@ class BaseArcadeGameOp(ZOperation):
         super().__init__(ctx=ctx, node_max_retry_times=3, op_name=op_name, need_check_game_win=False)
         self.config: Any = config
         self.game_id: str = game_id
-        self.tick_interval: float = max(0.01, float(tick_interval))
+        self.tick_interval: float = max(0.004, float(tick_interval))
         self.max_round_seconds: float = float(max_round_seconds)
         self.driver: InputDriver = InputDriver(ctx, bool(getattr(config, 'force_foreground_keyboard', True)))
         self.frame_reader: FrameReader = FrameReader(ctx)

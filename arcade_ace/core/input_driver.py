@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import queue
+import threading
 from typing import TYPE_CHECKING, Any, Iterable
 
 from one_dragon.utils.log_utils import log
@@ -52,6 +54,10 @@ class InputDriver:
         self._opened: bool = False
         self._closed: bool = False
         self._switched_to_foreground: bool = False
+        # 异步点按队列：实时对局中方向键按住 50ms 若同步 sleep 会阻塞取帧循环，改由后台线程顺序发送
+        self._tap_queue: queue.Queue[tuple[str, float] | None] = queue.Queue()
+        self._tap_thread: threading.Thread | None = None
+        self._tap_stop: threading.Event = threading.Event()
 
     # ------------------------------------------------------------ 生命周期
     def open(self) -> None:
@@ -60,6 +66,7 @@ class InputDriver:
             return
         self._opened = True
         self._closed = False
+        self._tap_stop.clear()
         ctrl = self.ctx.controller
         if getattr(ctrl, 'background_mode', False):
             if self.force_foreground:
@@ -78,6 +85,15 @@ class InputDriver:
         if self._closed:
             return
         self._closed = True
+        self._tap_stop.set()
+        try:
+            self._tap_queue.put_nowait(None)
+        except Exception:
+            pass
+        th = self._tap_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=0.4)
+        self._tap_thread = None
         try:
             self.release_all()
         except Exception:
@@ -120,6 +136,33 @@ class InputDriver:
             press_key_sustained(self.ctx.controller, key, press_time)
         except Exception:
             log.error('点按按键 %r 失败', key, exc_info=True)
+
+    def _tap_worker(self) -> None:
+        """后台顺序执行带按住时长的点按，避免 50ms sleep 拖慢实时循环。"""
+        while not self._tap_stop.is_set():
+            try:
+                item = self._tap_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None or self._tap_stop.is_set():
+                break
+            key, press_time = item
+            try:
+                press_key_sustained(self.ctx.controller, key, press_time)
+            except Exception:
+                log.error('异步点按按键 %r 失败', key, exc_info=True)
+
+    def tap_async(self, key: str | None, press_time: float = DEFAULT_TAP_PRESS_TIME) -> None:
+        """异步点按：立即返回，由后台线程按 FIFO 顺序按住 press_time 后松开（用于高频转向）。"""
+        if not key or self._closed:
+            return
+        self._tap_queue.put((key, float(press_time)))
+        th = self._tap_thread
+        if th is None or not th.is_alive():
+            self._tap_stop.clear()
+            th = threading.Thread(target=self._tap_worker, name='arcade-ace-tap', daemon=True)
+            self._tap_thread = th
+            th.start()
 
     def hold_keys(self, keys: Iterable[str]) -> None:
         """只按住给定集合中的键，其余已按下的键全部松开（用于八向移动）。"""

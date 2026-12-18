@@ -1,4 +1,9 @@
-"""噬魂犬3 视觉：棋盘网格定位 → 单元格分类（方块/石榴/犬/障碍）→ HoundsRawFrame。"""
+"""噬魂犬3 视觉：7×9 固定网格 → 颜色占比快速分类（方块/石榴/犬/障碍）→ HoundsRawFrame。
+
+真机实测（1920×1080）棋盘为 7 列 × 9 行、每格约 116px，格区位于 x≈454..1266、y≈20..1070。
+旧版本误用 9×9 网格且 ROI 纵向下移，狗永远落不到正确格子里，导致脑模块一直返回 wait(no_dog)。
+本实现按实测网格直接切格，并对整块棋盘只做一次 HSV 转换 + 各颜色 inRange + 积分图 O(1) 占比。
+"""
 
 from __future__ import annotations
 
@@ -10,7 +15,7 @@ from cv2.typing import MatLike
 
 from ..data import palette
 from ..games.hounds_brain import HoundCell
-from .color_utils import find_blobs, hsv_matches, in_hsv_range, median_hsv_in_box, to_hsv
+from .color_utils import in_hsv_range, to_hsv
 from .grid_board import GridBoard
 
 
@@ -80,147 +85,160 @@ class HoundsRawFrame:
         return self.board is not None and bool(self.grid)
 
 
+@dataclass(frozen=True)
+class _HoundsGeom:
+    board: GridBoard
+    boxes: tuple[tuple[int, int, int, int], ...]
+
+
 class HoundsVision:
-    """噬魂犬画面解析器。"""
+    """噬魂犬画面解析器（固定 7×9 网格，单帧只处理棋盘裁剪区）。"""
 
     def __init__(self, cols: int = palette.HOUNDS_DEFAULT_COLS, rows: int = palette.HOUNDS_DEFAULT_ROWS) -> None:
         self.cols: int = max(4, int(cols or palette.HOUNDS_DEFAULT_COLS))
         self.rows: int = max(4, int(rows or palette.HOUNDS_DEFAULT_ROWS))
         self._frame_counter: int = 0
+        self._geom_key: tuple[int, int] | None = None
+        self._geom: _HoundsGeom | None = None
 
-    # ------------------------------------------------------------ 棋盘定位
-    def _locate_board(self, rgb: MatLike, hsv: MatLike) -> GridBoard | None:
-        h, w = rgb.shape[:2]
-        # 1) 默认布局 ROI
-        rx1 = int(w * palette.HOUNDS_BOARD_ROI[0])
-        ry1 = int(h * palette.HOUNDS_BOARD_ROI[1])
-        rx2 = int(w * palette.HOUNDS_BOARD_ROI[2])
-        ry2 = int(h * palette.HOUNDS_BOARD_ROI[3])
-        if rx2 - rx1 < 80 or ry2 - ry1 < 80:
+    # ------------------------------------------------------------ 网格
+    def _geom_for(self, frame_w: int, frame_h: int) -> _HoundsGeom | None:
+        key = (frame_w, frame_h)
+        if self._geom_key == key and self._geom is not None:
+            return self._geom
+        rx1r, ry1r, rx2r, ry2r = palette.HOUNDS_BOARD_ROI
+        x1 = max(0, min(frame_w, int(round(frame_w * rx1r))))
+        y1 = max(0, min(frame_h, int(round(frame_h * ry1r))))
+        x2 = max(0, min(frame_w, int(round(frame_w * rx2r))))
+        y2 = max(0, min(frame_h, int(round(frame_h * ry2r))))
+        if x2 - x1 < 60 or y2 - y1 < 60:
             return None
-
-        # 2) 用方块连通域细化格距（方块是亮且高饱和的方形斑块）
-        blocks_mask = in_hsv_range(hsv, ((0, 70, 150), (179, 255, 255)))
-        # 只取 ROI 内部
-        sub = blocks_mask[ry1:ry2, rx1:rx2]
-        blobs = find_blobs(sub, min_area=int(h * w * palette.HOUNDS_BLOB_MIN_AREA_RATIO))
-        widths = [b.w for b in blobs if 0.6 <= (b.w / max(1, b.h)) <= 1.6]
-        pitch: float | None = None
-        if len(widths) >= 3:
-            widths.sort()
-            med = float(widths[len(widths) // 2])
-            expected_w = (rx2 - rx1) / self.cols
-            if expected_w > 0 and abs(med - expected_w) / expected_w <= palette.HOUNDS_PITCH_MAX_RATIO:
-                pitch = med
-
-        if pitch is None:
-            return GridBoard(rx1, ry1, rx2, ry2, rows=self.rows, cols=self.cols)
-
-        # 有可信格距：保持 ROI 的底部与水平中心不变，按方形格重建
-        cx = (rx1 + rx2) / 2.0
-        bw = pitch * self.cols
-        x1 = int(round(cx - bw / 2.0))
-        x2 = int(round(cx + bw / 2.0))
-        bh = pitch * self.rows
-        y1 = int(round(ry2 - bh))
-        y2 = ry2
-        # 越界修正
-        y1 = max(0, y1)
-        x1 = max(0, x1)
-        x2 = min(w, x2)
-        return GridBoard(x1, y1, x2, y2, rows=self.rows, cols=self.cols)
+        board = GridBoard(x1, y1, x2, y2, rows=self.rows, cols=self.cols)
+        boxes: list[tuple[int, int, int, int]] = []
+        bw, bh = x2 - x1, y2 - y1
+        for r in range(self.rows):
+            for c in range(self.cols):
+                ax1, ay1, ax2, ay2 = board.cell_rect(r, c, margin=0.05)
+                ax1 = max(0, min(bw, ax1 - x1))
+                ax2 = max(0, min(bw, ax2 - x1))
+                ay1 = max(0, min(bh, ay1 - y1))
+                ay2 = max(0, min(bh, ay2 - y1))
+                boxes.append((ax1, ay1, ax2, ay2))
+        geom = _HoundsGeom(board=board, boxes=tuple(boxes))
+        self._geom_key = key
+        self._geom = geom
+        return geom
 
     # ------------------------------------------------------------ 采样
     def analyze(self, rgb: MatLike) -> HoundsRawFrame:
         self._frame_counter += 1
-        hsv = to_hsv(rgb)
-        board = self._locate_board(rgb, hsv)
-        if board is None:
+        if rgb is None or getattr(rgb, 'ndim', 0) != 3 or rgb.shape[2] < 3:
             return HoundsRawFrame(None, [], None, (), self._frame_counter)
+        frame_h, frame_w = rgb.shape[:2]
+        geom = self._geom_for(frame_w, frame_h)
+        if geom is None:
+            return HoundsRawFrame(None, [], None, (), self._frame_counter)
+        board = geom.board
+        crop = rgb[board.y1:board.y2, board.x1:board.x2]
+        hsv = to_hsv(crop)
 
-        bg_mask = in_hsv_range(hsv, palette.HOUNDS_BG_HSV)
-        white_mask = in_hsv_range(hsv, ((0, 0, 195), (179, 70, 255)))
-        red_mask = in_hsv_range(hsv, ((0, 130, 150), (12, 255, 255)))
-        purple_white_mask = in_hsv_range(hsv, palette.HOUNDS_LASER_HSV)
+        white = in_hsv_range(hsv, palette.HOUNDS_WHITE_HSV)
+        red_lo = in_hsv_range(hsv, palette.HOUNDS_RED_HSV[0])
+        red_hi = in_hsv_range(hsv, palette.HOUNDS_RED_HSV[1])
+        red = cv2.bitwise_or(red_lo, red_hi)
+        blue = in_hsv_range(hsv, palette.HOUNDS_BLUE_HSV)
+        purple = in_hsv_range(hsv, palette.HOUNDS_PURPLE_HSV)
+        bg = in_hsv_range(hsv, palette.HOUNDS_BG_HSV)
+        laser = in_hsv_range(hsv, palette.HOUNDS_LASER_HSV)
 
-        grid: list[list[int]] = []
+        ii_white = cv2.integral(white)
+        ii_red = cv2.integral(red)
+        ii_blue = cv2.integral(blue)
+        ii_purple = cv2.integral(purple)
+        ii_bg = cv2.integral(bg)
+
+        flat = [int(HoundCell.EMPTY)] * (self.rows * self.cols)
+        dog_idx = -1
+        dog_score = 0.0
+        for idx, (x1, y1, x2, y2) in enumerate(geom.boxes):
+            if x2 <= x1 or y2 <= y1:
+                continue
+            area = float((x2 - x1) * (y2 - y1))
+            wf = _integral_frac(ii_white, x1, y1, x2, y2, area)
+            rf = _integral_frac(ii_red, x1, y1, x2, y2, area)
+            bf = _integral_frac(ii_blue, x1, y1, x2, y2, area)
+            pf = _integral_frac(ii_purple, x1, y1, x2, y2, area)
+            bgf = _integral_frac(ii_bg, x1, y1, x2, y2, area)
+
+            # 噬魂犬：白色主体 + 红色耳/角，白色明显多于红色（区别于白块/红块/石榴/斯巴达）
+            strict = (wf >= palette.HOUNDS_DOG_WHITE_MIN
+                      and rf >= palette.HOUNDS_DOG_RED_MIN
+                      and wf >= rf * 1.1)
+            relax = (wf >= palette.HOUNDS_DOG_RELAX_WHITE_MIN
+                     and rf >= palette.HOUNDS_DOG_RELAX_RED_MIN
+                     and wf >= rf * 0.9)
+            if strict or relax:
+                score = wf + rf * 2.0 + (0.5 if strict else 0.0)
+                if score > dog_score:
+                    dog_score = score
+                    dog_idx = idx
+                # 仍做常规分类作为非狗格兜底；最终只把最高分候选格标为 DOG
+
+            if wf >= palette.HOUNDS_BLOCK_COLOR_MIN:
+                flat[idx] = int(HoundCell.BLOCK_WHITE)
+            elif rf >= palette.HOUNDS_BLOCK_COLOR_MIN:
+                flat[idx] = int(HoundCell.BLOCK_RED)
+            elif bf >= palette.HOUNDS_BLOCK_COLOR_MIN:
+                flat[idx] = int(HoundCell.BLOCK_BLUE)
+            elif pf >= palette.HOUNDS_PURPLE_MIN:
+                flat[idx] = int(HoundCell.BLOCK_PURPLE)
+            elif (rf >= palette.HOUNDS_SPARTAN_RED_MIN
+                  and pf >= palette.HOUNDS_SPARTAN_PURPLE_MIN
+                  and wf < 0.14 and rf < 0.35):
+                flat[idx] = int(HoundCell.SPARTAN)
+            elif (rf >= palette.HOUNDS_POMEGRANATE_RED_MIN
+                  and wf >= palette.HOUNDS_POMEGRANATE_WHITE_MIN
+                  and pf < 0.07 and wf < 0.15):
+                flat[idx] = int(HoundCell.POMEGRANATE)
+            elif bgf >= palette.HOUNDS_EMPTY_BG_MIN:
+                flat[idx] = int(HoundCell.EMPTY)
+            else:
+                # 未知占格按硬块处理，避免策略误判为可落入的空格
+                flat[idx] = int(HoundCell.HARD)
+
         dog_pos: tuple[int, int] | None = None
-        dog_best = 0.0
-        for r in range(board.rows):
-            row: list[int] = []
-            for c in range(board.cols):
-                x1, y1, x2, y2 = board.cell_rect(r, c)
-                cell_h, cell_w = y2 - y1, x2 - x1
-                if cell_h <= 0 or cell_w <= 0:
-                    row.append(int(HoundCell.EMPTY))
-                    continue
-                area = float(cell_h * cell_w)
-                bg_frac = float(np.count_nonzero(bg_mask[y1:y2, x1:x2])) / area
-                occ_frac = 1.0 - bg_frac
-                if occ_frac < palette.HOUNDS_PARTIAL_MIN_FRACTION:
-                    row.append(int(HoundCell.EMPTY))
-                    continue
-                white_frac = float(np.count_nonzero(white_mask[y1:y2, x1:x2])) / area
-                red_frac = float(np.count_nonzero(red_mask[y1:y2, x1:x2])) / area
+        if dog_idx >= 0:
+            flat[dog_idx] = int(HoundCell.DOG)
+            dog_pos = (dog_idx // self.cols, dog_idx % self.cols)
 
-                # 噬魂犬：白色主体 + 红色耳/角，占满程度中等（不会填满整格）
-                if white_frac >= palette.HOUNDS_DOG_WHITE_MIN and red_frac >= palette.HOUNDS_DOG_RED_MIN and occ_frac < 0.9:
-                    row.append(int(HoundCell.DOG))
-                    dog_score = white_frac + red_frac
-                    if dog_score > dog_best:
-                        dog_best = dog_score
-                        dog_pos = (r, c)
-                    continue
-
-                hh, ss, vv = median_hsv_in_box(hsv, x1 + cell_w // 4, y1 + cell_h // 4,
-                                               x2 - cell_w // 4, y2 - cell_h // 4)
-                if occ_frac >= palette.HOUNDS_FULL_TILE_FRACTION:
-                    row.append(self._classify_full_tile(hh, ss, vv))
-                else:
-                    # 非满格：红粉小斑块 → 石榴，其余 → 其他道具/未知
-                    if hh <= 14 or hh >= 165:
-                        row.append(int(HoundCell.POMEGRANATE))
-                    else:
-                        row.append(int(HoundCell.OTHER))
-            grid.append(row)
-
-        laser_cols = self._detect_laser_cols(board, purple_white_mask)
+        grid = [flat[r * self.cols:(r + 1) * self.cols] for r in range(self.rows)]
+        laser_cols = self._detect_laser_cols(board, laser)
         return HoundsRawFrame(board, grid, dog_pos, laser_cols, self._frame_counter)
-
-    @staticmethod
-    def _classify_full_tile(h: int, s: int, v: int) -> int:
-        """满格方块按 HSV 分类。"""
-        rules = palette.HOUNDS_CELL_RULES
-        # 白块：低饱和高亮
-        if s <= 70 and v >= 195:
-            return int(HoundCell.BLOCK_WHITE)
-        for label, rng in rules:
-            if hsv_matches((h, s, v), rng):
-                if label == 'RED':
-                    return int(HoundCell.BLOCK_RED)
-                if label == 'BLUE':
-                    return int(HoundCell.BLOCK_BLUE)
-                if label == 'PURPLE':
-                    return int(HoundCell.BLOCK_PURPLE)
-                if label == 'WHITE':
-                    return int(HoundCell.BLOCK_WHITE)
-                if label == 'SPARTAN':
-                    return int(HoundCell.SPARTAN)
-        # 暗色低饱和 → 不可破坏硬块
-        if v < 120 or s < 50:
-            return int(HoundCell.HARD)
-        return int(HoundCell.OTHER)
 
     @staticmethod
     def _detect_laser_cols(board: GridBoard, laser_mask: np.ndarray) -> tuple[int, ...]:
         """检测贯穿整个棋盘的竖直激光列（深层关卡机制）。"""
         cols: list[int] = []
+        bh = laser_mask.shape[0]
+        bw = laser_mask.shape[1]
         for c in range(board.cols):
-            x1, _, x2, _ = board.cell_rect(0, c)
-            col = laser_mask[board.y1:board.y2, x1:x2]
+            x1, _, x2, _ = board.cell_rect(0, c, margin=0.25)
+            lx1 = max(0, min(bw, x1 - board.x1))
+            lx2 = max(0, min(bw, x2 - board.x1))
+            if lx2 <= lx1:
+                continue
+            col = laser_mask[0:bh, lx1:lx2]
             if col.size == 0:
                 continue
             frac = float(np.count_nonzero(col)) / float(col.size)
             if frac >= palette.HOUNDS_LASER_COL_FRACTION:
                 cols.append(c)
         return tuple(cols)
+
+
+def _integral_frac(ii: MatLike, x1: int, y1: int, x2: int, y2: int, area: float) -> float:
+    """由 0/255 掩码的积分图 O(1) 求矩形前景占比。"""
+    if area <= 0:
+        return 0.0
+    total = (int(ii[y2, x2]) - int(ii[y1, x2]) - int(ii[y2, x1]) + int(ii[y1, x1]))
+    return total / (255.0 * area)

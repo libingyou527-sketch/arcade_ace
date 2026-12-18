@@ -38,8 +38,8 @@ SNAKE_BOARD_CY_RATIO = (0.48, 0.68)      # 中心 y / 屏高
 # 默认真机网格（列 × 行）；配置为 0 时使用（按参考 1920×1080 画面逐条网格线计数：29 列 × 25 行）
 SNAKE_DEFAULT_COLS = 29
 SNAKE_DEFAULT_ROWS = 25
-# 棋盘外接框（含圆角发光描边）向内收缩量（单位：格）：去掉外圈描边/辉光后对齐真实网格
-SNAKE_BOARD_CELL_INSET = 0.27
+# 棋盘外接框（青色掩码本体即真实格区；真机实测掩码外缘已经贴合网格，不再额外内缩）
+SNAKE_BOARD_CELL_INSET = 0.0
 # 单元格采样框内缩比例（只取格子中央区域，避开网格线/描边）
 SNAKE_CELL_MARGIN = 0.18
 
@@ -79,40 +79,49 @@ SNAKE_POWER_MIN_FRACTION = 0.10
 
 
 # ============================================================ 噬魂犬3
-# 背景：深紫/深蓝，明度低
-HOUNDS_BG_HSV: HSV = ((110, 40, 0), (165, 255, 120))
-# 默认网格（自动检测失败时使用；可在校准中调整）
-HOUNDS_DEFAULT_COLS = 9
+# 参考真机 1920×1080 截图逐格实测：棋盘为 7 列 × 9 行，每格约 116px，纵向几乎占满屏幕
+HOUNDS_DEFAULT_COLS = 7
 HOUNDS_DEFAULT_ROWS = 9
-# 棋盘在画面中的归一化 ROI (x1, y1, x2, y2)：中央偏左的方形游戏区（右侧为 HUD 栏）
-HOUNDS_BOARD_ROI = (0.20, 0.13, 0.68, 1.00)
-# 单个方块连通域面积占整屏比例下限（用于估计格距）
-HOUNDS_BLOB_MIN_AREA_RATIO = 0.0015
-# 格距与 ROI 估算的最大偏差（超过则放弃细化，直接用 ROI 均分）
-HOUNDS_PITCH_MAX_RATIO = 0.25
+# 棋盘真实网格区域归一化 ROI (x1, y1, x2, y2)：格区 x≈454..1266，y≈20..1070
+HOUNDS_BOARD_ROI = (0.2365, 0.0185, 0.6594, 0.9907)
 
-# 方块/道具分类规则：(类别, HSV 区间)；类别：
-# BLOCK_RED / BLOCK_WHITE / BLOCK_BLUE / BLOCK_PURPLE / SPARTAN / HARD / POMEGRANATE / DOG / OTHER
+# 背景：深紫/深蓝，明度偏中低（用于判断空格；满格紫块明度更高）
+HOUNDS_BG_HSV: HSV = ((110, 40, 0), (170, 255, 170))
+# 各元素像素掩码（HSV）
+HOUNDS_WHITE_HSV: HSV = ((0, 0, 185), (179, 85, 255))
+HOUNDS_RED_HSV: tuple[HSV, ...] = (
+    ((0, 120, 140), (12, 255, 255)),
+    ((168, 120, 140), (179, 255, 255)),
+)
+HOUNDS_BLUE_HSV: HSV = ((88, 80, 140), (115, 255, 255))
+HOUNDS_PURPLE_HSV: HSV = ((120, 80, 160), (162, 255, 255))
+
+# 单元格内各颜色占比阈值（中央 90% 采样框）
+HOUNDS_DOG_WHITE_MIN = 0.15
+HOUNDS_DOG_RED_MIN = 0.02
+HOUNDS_DOG_RELAX_WHITE_MIN = 0.07
+HOUNDS_DOG_RELAX_RED_MIN = 0.012
+HOUNDS_BLOCK_COLOR_MIN = 0.40
+HOUNDS_PURPLE_MIN = 0.45
+HOUNDS_SPARTAN_RED_MIN = 0.04
+HOUNDS_SPARTAN_PURPLE_MIN = 0.07
+HOUNDS_POMEGRANATE_RED_MIN = 0.10
+HOUNDS_POMEGRANATE_WHITE_MIN = 0.03
+HOUNDS_EMPTY_BG_MIN = 0.45
+
+# 兼容旧校准字段（当前视觉使用上面的颜色占比分类）
+HOUNDS_OLD_BLOB_MIN_AREA_RATIO = 0.0015
+HOUNDS_PITCH_MAX_RATIO = 0.25
 HOUNDS_CELL_RULES: tuple[tuple[str, HSV], ...] = (
-    # 艳色石榴 / 红块：红粉高饱和
     ('RED', ((0, 130, 150), (8, 255, 255))),
     ('RED', ((168, 130, 150), (179, 255, 255))),
-    # 蓝块
     ('BLUE', ((95, 110, 150), (125, 255, 255))),
-    # 白块（低饱和高亮）
     ('WHITE', ((0, 0, 195), (179, 70, 255))),
-    # 紫块（高亮紫）
     ('PURPLE', ((126, 90, 165), (160, 255, 255))),
-    # 斯巴达块：棕金
     ('SPARTAN', ((18, 90, 110), (40, 255, 235))),
 )
-# 单元格「非背景占比」分档
-HOUNDS_FULL_TILE_FRACTION = 0.62   # 占比高于此值 → 完整方块
-HOUNDS_PARTIAL_MIN_FRACTION = 0.10 # 低于 OCCUPIED_FRACTION 则视为 EMPTY
-
-# 噬魂犬特征：白身 + 红耳（同一格内同时存在高占比白与红）
-HOUNDS_DOG_WHITE_MIN = 0.18
-HOUNDS_DOG_RED_MIN = 0.04
+HOUNDS_FULL_TILE_FRACTION = 0.62
+HOUNDS_PARTIAL_MIN_FRACTION = 0.10
 
 # 激光检测（纵深关卡）：竖直亮线颜色（浅紫白/亮红），左右扫描
 HOUNDS_LASER_HSV: HSV = ((140, 0, 215), (179, 90, 255))

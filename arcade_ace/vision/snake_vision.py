@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass, field
 
 import cv2
@@ -20,7 +19,7 @@ from ..games.snake_brain import (
     DIR_VEC,
     SnakeState,
 )
-from .color_utils import find_blobs, in_hsv_range, make_mask, morph_open, to_hsv
+from .color_utils import find_blobs, in_hsv_range, morph_open, to_hsv
 from .grid_board import GridBoard
 
 
@@ -66,8 +65,10 @@ class SnakeVision:
         self.cols_hint: int = int(cols_hint or 0)
         self.rows_hint: int = int(rows_hint or 0)
         self._last_board: GridBoard | None = None
-        self._last_board_at: float = 0.0
         self._frame_counter: int = 0
+        # 缓存当前棋盘对应的局部采样框（相对裁剪区），每帧只做积分图 O(1) 查表
+        self._cell_boxes: list[tuple[int, int, int, int]] = []
+        self._cell_boxes_key: tuple[int, int, int, int, int, int] | None = None
 
     # ------------------------------------------------------------ 棋盘定位
     @staticmethod
@@ -145,19 +146,12 @@ class SnakeVision:
         y2 = max(0, min(h, int(y2r * h / 1080.0)))
         if x2 <= x1 or y2 <= y1:
             return True
-        arr = rgb[y1:y2, x1:x2].astype(np.int16)
-        r = arr[:, :, 0]
-        g = arr[:, :, 1]
-        b = arr[:, :, 2]
+        roi = rgb[y1:y2, x1:x2]
         ink_lo, ink_hi = palette.SNAKE_HUD_INK_RGB
         dark_lo, dark_hi = palette.SNAKE_HUD_DARK_RGB
-        ink = ((r >= ink_lo[0]) & (r <= ink_hi[0])
-               & (g >= ink_lo[1]) & (g <= ink_hi[1])
-               & (b >= ink_lo[2]) & (b <= ink_hi[2]))
-        dark = ((r >= dark_lo[0]) & (r <= dark_hi[0])
-                & (g >= dark_lo[1]) & (g <= dark_hi[1])
-                & (b >= dark_lo[2]) & (b <= dark_hi[2]))
-        total = float(ink.size)
+        ink = cv2.inRange(roi, ink_lo, ink_hi)
+        dark = cv2.inRange(roi, dark_lo, dark_hi)
+        total = float(roi.shape[0] * roi.shape[1])
         if total <= 0:
             return True
         ink_ratio = float(np.count_nonzero(ink)) / total
@@ -168,70 +162,70 @@ class SnakeVision:
     # ------------------------------------------------------------ 掩码
     @staticmethod
     def _player_mask(rgb: MatLike, hsv: MatLike) -> np.ndarray:
-        """橙色玩家蛇掩码：HSV 橙区间 + RGB 约束（排除红/黄/粉敌蛇与金色道具）。"""
-        base = in_hsv_range(hsv, palette.SNAKE_PLAYER_HSV)
-        if rgb.ndim != 3 or rgb.shape[2] < 3:
-            return base
-        arr = rgb.astype(np.int16)
-        r = arr[:, :, 0]
-        g = arr[:, :, 1]
-        b = arr[:, :, 2]
-        ok = (
-            (r >= palette.SNAKE_PLAYER_RGB_MIN_R)
-            & (g >= palette.SNAKE_PLAYER_RGB_MIN_G)
-            & (g <= palette.SNAKE_PLAYER_RGB_MAX_G)
-            & (b <= palette.SNAKE_PLAYER_RGB_MAX_B)
-            & ((r - g) >= palette.SNAKE_PLAYER_RGB_MIN_RG)
-        )
-        return cv2.bitwise_and(base, (ok.astype(np.uint8) * 255))
+        """橙色玩家蛇掩码：HSV 橙区间（实测已能区分红/黄/粉敌蛇与金豆，省去整幅 RGB 转换）。"""
+        return in_hsv_range(hsv, palette.SNAKE_PLAYER_HSV)
+
+    def _boxes_for(self, board: GridBoard, bx1: int, by1: int, crop_w: int, crop_h: int) -> list[tuple[int, int, int, int]]:
+        key = (board.x1, board.y1, board.x2, board.y2, crop_w, crop_h)
+        if self._cell_boxes_key == key and self._cell_boxes:
+            return self._cell_boxes
+        boxes: list[tuple[int, int, int, int]] = []
+        for r in range(board.rows):
+            for c in range(board.cols):
+                x1, y1, x2, y2 = board.cell_rect(r, c, margin=palette.SNAKE_CELL_MARGIN)
+                x1, x2 = max(0, min(crop_w, x1 - bx1)), max(0, min(crop_w, x2 - bx1))
+                y1, y2 = max(0, min(crop_h, y1 - by1)), max(0, min(crop_h, y2 - by1))
+                boxes.append((x1, y1, x2, y2))
+        self._cell_boxes = boxes
+        self._cell_boxes_key = key
+        return boxes
 
     # ------------------------------------------------------------ 采样
     def analyze(self, rgb: MatLike, prev_state: SnakeState | None = None) -> SnakeRawFrame:
         self._frame_counter += 1
-        hsv = to_hsv(rgb)
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        frame_h, frame_w = hsv.shape[:2]
-        now = time.monotonic()
-        detected = self._detect_board(hsv, gray, frame_w, frame_h)
-        if detected is None:
-            # 棋盘短暂被特效遮挡时沿用上一帧棋盘；超时则作废（可能已进结算）
-            if self._last_board is None or (now - self._last_board_at) > palette.SNAKE_BOARD_CACHE_SECONDS:
-                self._last_board = None
+        if rgb is None or getattr(rgb, 'ndim', 0) != 3 or rgb.shape[2] < 3:
+            return SnakeRawFrame(None, [], self._frame_counter)
+        frame_h, frame_w = rgb.shape[:2]
+        if self._last_board is None:
+            # 棋盘在整个回合中固定不变：只在进入/新回合首帧做一次全屏定位，
+            # 之后每帧跳过全屏 HSV / 灰度 / 形态学 / 连通域，直接按缓存棋盘裁剪采样。
+            hsv_full = to_hsv(rgb)
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            detected = self._detect_board(hsv_full, gray, frame_w, frame_h)
+            if detected is None:
                 return SnakeRawFrame(None, [], self._frame_counter)
-            board = self._last_board
-        else:
             self._last_board = detected
-            self._last_board_at = now
-            board = detected
+        board = self._last_board
 
-        # 只在棋盘裁剪区域内计算掩码与积分图，降低高频循环的单帧开销
         bx1 = max(0, min(frame_w, board.x1))
         by1 = max(0, min(frame_h, board.y1))
         bx2 = max(0, min(frame_w, board.x2))
         by2 = max(0, min(frame_h, board.y2))
         if bx2 <= bx1 or by2 <= by1:
             return SnakeRawFrame(None, [], self._frame_counter)
-        hsv_crop = hsv[by1:by2, bx1:bx2]
         rgb_crop = rgb[by1:by2, bx1:bx2]
+        hsv_crop = to_hsv(rgb_crop)
         crop_h, crop_w = hsv_crop.shape[:2]
         board_mask = in_hsv_range(hsv_crop, palette.SNAKE_BOARD_HSV)
-        player_mask = self._player_mask(rgb_crop, hsv_crop)
-        food_mask = make_mask(hsv_crop, palette.SNAKE_FOOD_HSV)
-        power_mask = make_mask(hsv_crop, palette.SNAKE_POWER_HSV)
+        player_mask = in_hsv_range(hsv_crop, palette.SNAKE_PLAYER_HSV)
+        food_mask = in_hsv_range(hsv_crop, palette.SNAKE_FOOD_HSV[0])
+        power_mask = in_hsv_range(hsv_crop, palette.SNAKE_POWER_HSV[0])
+        eye_lo = palette.SNAKE_EYE_RGB_LO
+        eye_mask = cv2.inRange(rgb_crop, eye_lo, (255, 255, 255))
 
         ii_board = cv2.integral(board_mask)
         ii_player = cv2.integral(player_mask)
         ii_food = cv2.integral(food_mask)
         ii_power = cv2.integral(power_mask)
 
+        boxes = self._boxes_for(board, bx1, by1, crop_w, crop_h)
         labels: list[list[str]] = []
         player_count = 0
         for r in range(board.rows):
             row_labels: list[str] = []
+            base = r * board.cols
             for c in range(board.cols):
-                x1, y1, x2, y2 = board.cell_rect(r, c, margin=palette.SNAKE_CELL_MARGIN)
-                x1, x2 = max(0, min(crop_w, x1 - bx1)), max(0, min(crop_w, x2 - bx1))
-                y1, y2 = max(0, min(crop_h, y1 - by1)), max(0, min(crop_h, y2 - by1))
+                x1, y1, x2, y2 = boxes[base + c]
                 if x2 <= x1 or y2 <= y1:
                     row_labels.append('EMPTY')
                     continue
@@ -248,10 +242,11 @@ class SnakeVision:
                     row_labels.append('EMPTY')
             labels.append(row_labels)
 
-        # 定位蛇头：优先双眼；双眼被遮挡时单眼兜底；开局连单眼都没有时按端点色相兜底
-        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state)
+        # 定位蛇头：双眼/单眼共用同一份白色掩码连通域，避免重复计算
+        eyes = self._eye_blobs_from_mask(eye_mask, board)
+        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes)
         if obs is None:
-            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state)
+            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state, eyes=eyes)
         if obs is None and prev_state is None:
             obs = self._fallback_initial_head(hsv_crop, player_mask, board, labels, bx1, by1)
 
@@ -279,13 +274,13 @@ class SnakeVision:
         crop = rgb[y1:y2, x1:x2]
         if crop.ndim != 3 or crop.shape[2] < 3:
             return []
-        arr = crop.astype(np.int16)
-        lo = palette.SNAKE_EYE_RGB_LO
-        white = (
-            (arr[:, :, 0] >= lo[0])
-            & (arr[:, :, 1] >= lo[1])
-            & (arr[:, :, 2] >= lo[2])
-        ).astype(np.uint8) * 255
+        white = cv2.inRange(crop, palette.SNAKE_EYE_RGB_LO, (255, 255, 255))
+        return self._eye_blobs_from_mask(white, board)
+
+    def _eye_blobs_from_mask(self, white: MatLike, board: GridBoard) -> list[tuple[float, float, int]]:
+        """从已裁剪好的白色掩码提取眼睛大小的小连通域。"""
+        if white is None or getattr(white, 'size', 0) == 0:
+            return []
         num, _, stats, centroids = cv2.connectedComponentsWithStats(white, connectivity=8)
         cell_area = max(1.0, board.cell_w * board.cell_h)
         min_area = max(3, int(round(palette.SNAKE_EYE_AREA_MIN_RATIO * cell_area)))
@@ -294,10 +289,10 @@ class SnakeVision:
         out: list[tuple[float, float, int]] = []
         for i in range(1, num):
             area = int(stats[i, cv2.CC_STAT_AREA])
-            w = int(stats[i, cv2.CC_STAT_WIDTH])
-            h = int(stats[i, cv2.CC_STAT_HEIGHT])
             if area < min_area or area > max_area:
                 continue
+            w = int(stats[i, cv2.CC_STAT_WIDTH])
+            h = int(stats[i, cv2.CC_STAT_HEIGHT])
             if w > max_dim or h > max_dim:
                 continue
             cx, cy = centroids[i]
@@ -305,8 +300,10 @@ class SnakeVision:
         return out
 
     def _detect_head_by_eyes(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
-                             prev_state: SnakeState | None) -> _HeadObs | None:
-        eyes = self._eye_blobs(rgb, board)
+                             prev_state: SnakeState | None,
+                             eyes: list[tuple[float, float, int]] | None = None) -> _HeadObs | None:
+        if eyes is None:
+            eyes = self._eye_blobs(rgb, board)
         if len(eyes) < 2:
             return None
         cell_w, cell_h = board.cell_w, board.cell_h
@@ -362,9 +359,11 @@ class SnakeVision:
         return best
 
     def _detect_head_by_single_eye(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
-                                   prev_state: SnakeState | None) -> _HeadObs | None:
+                                   prev_state: SnakeState | None,
+                                   eyes: list[tuple[float, float, int]] | None = None) -> _HeadObs | None:
         """一帧只识别到一只眼睛（另一只被描边/特效遮挡）时的兜底。"""
-        eyes = self._eye_blobs(rgb, board)
+        if eyes is None:
+            eyes = self._eye_blobs(rgb, board)
         if not eyes:
             return None
         cell_w, cell_h = board.cell_w, board.cell_h

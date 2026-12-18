@@ -40,11 +40,11 @@ AREA_SNAKE_CONTINUE = '蛇对蛇-点击空白处继续'
 AREA_SNAKE_LOADED = '蛇对蛇-加载完成'
 
 # ---------------------------------------------------------------- 运行期常量
-# 实时循环的默认节拍（秒）
-TICK_SNAKE = 0.01
-TICK_HOUNDS = 0.05
-TICK_MACH25 = 0.035
-TICK_BRIGADE_BATTLE = 0.06
+# 实时循环的默认最小节拍（秒）：各游戏独立；实际帧间隔 = max(节拍, 截图+视觉+决策耗时)
+TICK_SNAKE = 0.005
+TICK_HOUNDS = 0.02
+TICK_MACH25 = 0.02
+TICK_BRIGADE_BATTLE = 0.03
 TICK_BRIGADE_SHOP = 0.25
 TICK_LOBBY = 0.5
 

@@ -19,9 +19,9 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 END_WORDS: tuple[str, ...] = ('点击空白处', '本局成绩', '最佳成绩', '再来一次', '任意键继续', '本局得分', '挑战结束', '成绩')
-# HUD 右侧栏归一化 ROI
-_HUD_ROI = (0.70, 0.05, 1.00, 0.96)
-_HUD_INTERVAL_S = 2.0
+# HUD 右侧栏归一化 ROI（能量/生命/深度/分数所在的右侧信息栏，避开最右按键区）
+_HUD_ROI = (0.69, 0.05, 0.88, 0.96)
+_HUD_INTERVAL_S = 3.0
 
 
 class SoulHoundsOp(BaseArcadeGameOp):
@@ -57,6 +57,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._stuck_count: int = 0
         self._board_lost_since: float = 0.0
         self._debug_saved: bool = False
+        # 诊断：狗丢失/动作切换/等待原因日志（旧版全程静默，无法区分未识别还是未发键）
+        self._no_dog_since: float = 0.0
+        self._no_dog_diag_saved: bool = False
+        self._last_logged_action: str = ''
+        self._last_logged_reason: str = ''
+        self._last_wait_reason: str = ''
+        self._next_state_log_at: float = 0.0
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -112,12 +119,49 @@ class SoulHoundsOp(BaseArcadeGameOp):
             frame_id=raw.frame_id,
         )
         action = self.brain.decide(state)
+        self._log_state_if_needed(screen, raw, dog, stable, action, now)
         if action.kind != 'wait':
             self._maybe_execute(action, state, grid, now)
 
         if self.timed_out():
             return self.finish(True, 'timeout', score=self._score)
         return self.tick_wait()
+
+    # ------------------------------------------------------------ 诊断日志
+    def _log_state_if_needed(self, screen: Any, raw: HoundsRawFrame,
+                             dog: tuple[int, int] | None, stable: bool,
+                             action: HoundsAction, now: float) -> None:
+        if dog is None:
+            if self._no_dog_since <= 0:
+                self._no_dog_since = now
+            if not self._no_dog_diag_saved and now - self._no_dog_since >= 1.5:
+                self._no_dog_diag_saved = True
+                log.warning('噬魂犬3：%.1fs 未识别到狗（棋盘 %dx%d，稳定=%s），保存诊断帧并打印网格',
+                            now - self._no_dog_since, raw.board.rows if raw.board else 0,
+                            raw.board.cols if raw.board else 0, stable)
+                log.info('噬魂犬3：当前网格=%s', _grid_brief(raw.grid))
+                save_debug_frame(self.ctx, screen, 'hounds_no_dog')
+        else:
+            self._no_dog_since = 0.0
+            self._no_dog_diag_saved = False
+
+        if action.kind != 'wait':
+            if action.kind != self._last_logged_action or action.reason != self._last_logged_reason:
+                log.info('噬魂犬3：动作 %s（%s）狗=%s 稳定=%s 深度=%s',
+                         action.kind, action.reason, dog, stable, self._depth)
+            self._last_logged_action = action.kind
+            self._last_logged_reason = action.reason
+            self._last_wait_reason = ''
+            return
+
+        if action.reason != self._last_wait_reason:
+            log.info('噬魂犬3：等待（%s）狗=%s 稳定=%s', action.reason, dog, stable)
+            self._last_wait_reason = action.reason
+        if now >= self._next_state_log_at:
+            self._next_state_log_at = now + 3.0
+            log.info('噬魂犬3：状态 狗=%s 稳定=%s 深度=%s 能量=%s 动作=%s(%s) 网格=%s',
+                     dog, stable, self._depth, self._energy, action.kind, action.reason,
+                     _grid_brief(raw.grid))
 
     # ------------------------------------------------------------ HUD
     def _update_hud(self, screen: Any) -> None:
@@ -232,3 +276,15 @@ class SoulHoundsOp(BaseArcadeGameOp):
             if now - self._board_lost_since >= 6.0:
                 return self.finish(True, 'board_lost', score=score)
         return self.tick_wait()
+
+
+_HOUNDS_CHAR = {
+    0: '.', 1: 'R', 2: 'B', 3: 'P', 4: 'W', 5: 'S', 6: 'H', 7: 'O', 8: 'D', 9: '?',
+}
+
+
+def _grid_brief(grid: list[list[int]]) -> str:
+    try:
+        return '|'.join(''.join(_HOUNDS_CHAR.get(int(v), '?') for v in row) for row in grid)
+    except Exception:
+        return '[]'

@@ -95,6 +95,99 @@ class SnakeBrain:
 
     def __init__(self, profile: str = 'balanced') -> None:
         self.profile: str = profile if profile in PROFILES else 'balanced'
+        # 性能优化缓存：只与行列数相关；seen/stamp 复用避免每帧多次分配 25×29 visited
+        self._nbr_cache: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {}
+        self._seen: list[int] = []
+        self._seen_stamp: int = 0
+
+    def _neighbors(self, rows: int, cols: int) -> tuple[tuple[int, ...], ...]:
+        key = (rows, cols)
+        cached = self._nbr_cache.get(key)
+        if cached is not None:
+            return cached
+        table: list[tuple[int, ...]] = []
+        for r in range(rows):
+            for c in range(cols):
+                arr: list[int] = []
+                if r > 0:
+                    arr.append((r - 1) * cols + c)
+                if c + 1 < cols:
+                    arr.append(r * cols + c + 1)
+                if r + 1 < rows:
+                    arr.append((r + 1) * cols + c)
+                if c > 0:
+                    arr.append(r * cols + c - 1)
+                table.append(tuple(arr))
+        result = tuple(table)
+        self._nbr_cache[key] = result
+        return result
+
+    @staticmethod
+    def _flat_grid(grid: list[list[int]], rows: int, cols: int) -> list[int]:
+        return [int(grid[r][c]) for r in range(rows) for c in range(cols)]
+
+    def _flood_flat(self, flat: list[int], rows: int, cols: int,
+                    nbrs: tuple[tuple[int, ...], ...], sr: int, sc: int,
+                    tail_idx: int | None) -> int:
+        """扁平数组 + 复用 seen 标记的洪泛（等价于 _flood_fill_after_move）。"""
+        if not _in_bounds(rows, cols, sr, sc):
+            return 0
+        n = rows * cols
+        if len(self._seen) != n:
+            self._seen = [0] * n
+            self._seen_stamp = 0
+        self._seen_stamp += 1
+        stamp = self._seen_stamp
+        seen = self._seen
+        start = sr * cols + sc
+        seen[start] = stamp
+        q = [start]
+        qi = 0
+        cnt = 0
+        solid = int(Cell.SOLID)
+        player = int(Cell.PLAYER)
+        while qi < len(q):
+            idx = q[qi]
+            qi += 1
+            cnt += 1
+            for nb in nbrs[idx]:
+                if seen[nb] == stamp:
+                    continue
+                cell = flat[nb]
+                if cell == solid:
+                    continue
+                if cell == player and nb != tail_idx:
+                    continue
+                seen[nb] = stamp
+                q.append(nb)
+        return cnt
+
+    @staticmethod
+    def _bfs_dist_map_flat(flat: list[int], rows: int, cols: int,
+                           nbrs: tuple[tuple[int, ...], ...],
+                           goal: tuple[int, int]) -> list[int]:
+        """从目标出发的反向 BFS 距离（扁平数组；不可达 -1，仅 SOLID 阻挡）。"""
+        dist = [-1] * (rows * cols)
+        gr, gc = goal
+        if not _in_bounds(rows, cols, gr, gc):
+            return dist
+        gi = gr * cols + gc
+        dist[gi] = 0
+        q = [gi]
+        qi = 0
+        solid = int(Cell.SOLID)
+        while qi < len(q):
+            idx = q[qi]
+            qi += 1
+            nd = dist[idx] + 1
+            for nb in nbrs[idx]:
+                if dist[nb] != -1:
+                    continue
+                if flat[nb] == solid:
+                    continue
+                dist[nb] = nd
+                q.append(nb)
+        return dist
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: SnakeState) -> SnakeAction:
@@ -111,14 +204,21 @@ class SnakeBrain:
         tail = state.player_body[-1]
         length = max(1, state.length)
         cur_dir = int(state.direction)
+        flat = self._flat_grid(grid, rows, cols)
+        nbrs = self._neighbors(rows, cols)
+        tail_idx = tail[0] * cols + tail[1]
+        head_idx = head[0] * cols + head[1]
 
-        free_total = self._count_free(grid, rows, cols)
-        head_space = self._flood_fill_after_move(grid, rows, cols, head[0], head[1], None)
-        target, target_weight = self._pick_target(state, free_total, head_space)
-        dist_map_to_target = self._bfs_dist_map(grid, rows, cols, target) if target is not None else None
+        # 每帧一次统计/洪泛（复用 seen 缓冲），替代多目标逐个 BFS/洪泛
+        passable = (int(Cell.EMPTY), int(Cell.FOOD), int(Cell.POWER))
+        free_total = max(1, sum(1 for v in flat if v in passable))
+        head_space = self._flood_flat(flat, rows, cols, nbrs, head[0], head[1], None)
+        target, target_weight = self._pick_target_flat(state, flat, free_total, head_space, nbrs)
+        dist_map_to_target = (self._bfs_dist_map_flat(flat, rows, cols, nbrs, target)
+                              if target is not None else None)
         base_dist = None
         if target is not None and dist_map_to_target is not None:
-            base_dist = dist_map_to_target[head[0]][head[1]]
+            base_dist = dist_map_to_target[head_idx]
 
         enemy_danger = self._enemy_danger_cells(state) if not state.invincible else set()
 
@@ -135,7 +235,8 @@ class SnakeBrain:
             nr, nc = head[0] + dr, head[1] + dc
             if not _in_bounds(rows, cols, nr, nc):
                 continue
-            cell = int(grid[nr][nc])
+            nidx = nr * cols + nc
+            cell = flat[nidx]
 
             # 合法性：障碍 / 自己身体（蛇尾即将腾出的格可进入；无敌时撞自己只削长度）
             kill_solid = False
@@ -154,8 +255,8 @@ class SnakeBrain:
             eat = cell in (int(Cell.FOOD), int(Cell.POWER))
 
             # 1) 可达空间（洪泛，扣除本步将腾出的尾格；无敌撞障碍时障碍格视为新蛇头）
-            tail_freed = None if (eat or kill_solid or self_hit) else tail
-            space = self._flood_fill_after_move(grid, rows, cols, nr, nc, tail_freed)
+            tail_freed = None if (eat or kill_solid or self_hit) else tail_idx
+            space = self._flood_flat(flat, rows, cols, nbrs, nr, nc, tail_freed)
 
             score = 0.0
             # 2) 空间惩罚：比身体还小几乎必死；不够 2~3 倍身长有风险；开阔区给小额奖励
@@ -178,7 +279,7 @@ class SnakeBrain:
 
             # 3) 追道具：用目标反向距离图评估接近/背离，避免死胡同目标
             if target is not None and dist_map_to_target is not None and not kill_solid and not self_hit:
-                d_target = dist_map_to_target[nr][nc]
+                d_target = dist_map_to_target[nidx]
                 if d_target >= 0 and base_dist is not None and base_dist > 0:
                     if d_target < base_dist:
                         progress = (base_dist - d_target) / max(1, base_dist)
@@ -265,6 +366,74 @@ class SnakeBrain:
                     else:
                         break
         return danger
+
+    def _pick_target_flat(self, state: SnakeState, flat: list[int], free_total: int,
+                          head_space: int, nbrs: tuple[tuple[int, ...], ...],
+                          ) -> tuple[tuple[int, int] | None, float]:
+        """单次 BFS 距离图 + 按价值降序做目标安全洪泛（与旧版逐目标搜索等价但更快）。"""
+        rows, cols = state.rows, state.cols
+        head = state.player_body[0]
+        length = max(1, state.length)
+        items: list[tuple[int, float]] = []
+        food_v = int(Cell.FOOD)
+        power_v = int(Cell.POWER)
+        for idx, cell in enumerate(flat):
+            if cell == food_v:
+                items.append((idx, 1.0))
+            elif cell == power_v:
+                items.append((idx, 1.6))
+        if not items:
+            return None, 0.0
+
+        max_dist = int(free_total * 0.45)
+        if self.profile == 'high_score':
+            if head_space < int(2.5 * length):
+                return None, 0.0
+            max_dist = max(2, int(free_total * 0.35))
+        room_factor = 1.0
+        if head_space < 2 * length:
+            room_factor = 0.55
+        elif head_space < 3 * length:
+            room_factor = 0.8
+
+        # 一次 BFS 得到蛇头到全图所有格子的距离（不可穿越 SOLID 与当前蛇身）
+        n = rows * cols
+        dist = [-1] * n
+        start = head[0] * cols + head[1]
+        dist[start] = 0
+        q = [start]
+        qi = 0
+        solid = int(Cell.SOLID)
+        player = int(Cell.PLAYER)
+        while qi < len(q):
+            idx = q[qi]
+            qi += 1
+            nd = dist[idx] + 1
+            for nb in nbrs[idx]:
+                if dist[nb] != -1:
+                    continue
+                cell = flat[nb]
+                if cell == solid or cell == player:
+                    continue
+                dist[nb] = nd
+                q.append(nb)
+
+        candidates: list[tuple[float, int, float]] = []
+        for idx, weight in items:
+            d = dist[idx]
+            if d < 0 or d > max_dist:
+                continue
+            value = weight * 10.0 / (1.0 + d)
+            candidates.append((value, idx, weight))
+        candidates.sort(key=lambda z: z[0], reverse=True)
+        need_space = min(max(4, length + 1), 6)
+        for _value, idx, weight in candidates:
+            r, c = divmod(idx, cols)
+            target_space = self._flood_flat(flat, rows, cols, nbrs, r, c, None)
+            if target_space < need_space:
+                continue
+            return (r, c), min(6.0, weight * 3.6) * room_factor
+        return None, 0.0
 
     def _pick_target(self, state: SnakeState, free_total: int,
                      head_space: int | None = None) -> tuple[tuple[int, int] | None, float]:

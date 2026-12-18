@@ -40,6 +40,7 @@ START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
 TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（等画面反映上次输入）
 SAME_CELL_TURN_COOLDOWN_S = 0.16  # 同一格内重复发送转向的最小间隔
 TURN_PHASE_MIN = -0.32         # 蛇头沿当前方向越过格中心前 0.32 格后才允许转向（刚进格先等待）
+TURN_PHASE_MAX = 0.38          # 距离开本格不足约 0.12 格时不再发键，避免输入延迟造成下一格才转向
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
@@ -82,6 +83,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._state_frames: int = 0
         self._last_status_log_at: float = 0.0
         self._hud_missing_since: float = 0.0
+        # 真实帧间隔统计（区别于 tick_interval 这个最小节拍）
+        self._last_frame_at: float = 0.0
+        self._frame_dt_ema: float = 0.0
+        self._analyze_ms_ema: float = 0.0
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -97,6 +102,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return self.tick_wait()
 
         now = time.monotonic()
+        if self._last_frame_at > 0:
+            dt = now - self._last_frame_at
+            if 0 < dt < 1.5:
+                self._frame_dt_ema = dt if self._frame_dt_ema <= 0 else (self._frame_dt_ema * 0.85 + dt * 0.15)
+        self._last_frame_at = now
         self._frame_count += 1
         if not self._playing:
             return self._wait_board(screen, now)
@@ -104,7 +114,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
     # ------------------------------------------------------------ 等待开局
     def _wait_board(self, screen: Any, now: float) -> OperationRoundResult:
-        raw = self.vision.analyze(screen, None)
+        raw = self._analyze(screen, None)
         state = self.vision.build_state(raw, None) if raw.ok else None
         # 开局必须由白色眼睛确认蛇头与朝向（不能猜「上」，否则可能反向撞死）
         if state is None or raw.head_dir is None:
@@ -150,7 +160,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
         # 长时间丢失时不再用旧的上一帧状态参与蛇头配对打分，直接靠眼睛重新捕获
         ref_state = self._prev_state if self._lost_since <= 0 else None
-        raw = self.vision.analyze(screen, ref_state)
+        raw = self._analyze(screen, ref_state)
         state = self.vision.build_state(raw, ref_state) if raw.ok else None
         hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
         if state is None or hud_gone:
@@ -170,9 +180,12 @@ class SnakeDuelOp(BaseArcadeGameOp):
             moved_pos = self._pos_distance(state.head_pos, self._start_pos) >= 0.35
             if moved_cell or moved_pos:
                 self._moving = True
-                log.info('蛇对蛇：已检测到移动（%.2fs），蛇头=%s 朝向=%s，进入逐帧转向（帧间隔约 %.0fms）',
+                dt_ms = self._frame_dt_ema * 1000.0
+                fps = (1000.0 / dt_ms) if dt_ms > 0 else 0.0
+                log.info('蛇对蛇：已检测到移动（%.2fs），蛇头=%s 朝向=%s，进入逐帧转向'
+                         '（实测平均帧间隔 %.0fms / %.1f fps，最小节拍 %.0fms）',
                          now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
-                         self.tick_interval * 1000.0)
+                         dt_ms, fps, self.tick_interval * 1000.0)
 
         self._control(state, now)
 
@@ -186,9 +199,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
         if now - self._last_status_log_at >= 2.0:
             self._last_status_log_at = now
-            log.debug('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 移动=%s 帧=%d/%d',
+            log.debug('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 移动=%s 帧=%d/%d 视觉=%.1fms',
                       now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
-                      len(state.player_body), self._moving, self._state_frames, self._frame_count)
+                      len(state.player_body), self._moving, self._state_frames, self._frame_count,
+                      self._analyze_ms_ema)
 
         if self.timed_out():
             end = self._check_end_screen(screen)
@@ -198,6 +212,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
         return self.tick_wait()
 
     # ------------------------------------------------------------ 逐帧控制
+    def _analyze(self, screen: Any, ref_state: SnakeState | None) -> SnakeRawFrame:
+        t0 = time.monotonic()
+        raw = self.vision.analyze(screen, ref_state)
+        ms = (time.monotonic() - t0) * 1000.0
+        self._analyze_ms_ema = ms if self._analyze_ms_ema <= 0 else (self._analyze_ms_ema * 0.85 + ms * 0.15)
+        return raw
+
     def _control(self, state: SnakeState, now: float) -> None:
         """每一帧都调用：未启动时反复点当前朝向；已移动后按蛇头相位决策转向。"""
         head_r, head_c = state.player_body[0]
@@ -234,7 +255,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         head_pos = state.head_pos or (float(head_c), float(head_r))
         cur_dr, cur_dc = DIR_VEC[cur_dir]
         phase = (head_pos[0] - head_c) * cur_dc + (head_pos[1] - head_r) * cur_dr
-        if phase < TURN_PHASE_MIN:
+        if phase < TURN_PHASE_MIN or phase > TURN_PHASE_MAX:
             return
 
         self._send_direction(desired, head_r, head_c, now)
@@ -244,8 +265,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
                  len(state.player_body), phase)
 
     def _send_direction(self, direction: int, head_r: int, head_c: int, now: float) -> None:
-        self.tap_dir(DIR_NAMES[direction])
-        # tap 会阻塞按住时长（50ms），冷却从按键发送完成后开始计，避免连续帧重复转向
+        # 异步按住 50ms：后台线程发送，不阻塞取帧/视觉/决策循环（旧版同步 sleep 50ms 会直接拖慢下一帧）
+        direction_name = DIR_NAMES[direction]
+        key = self.key_map().get(direction_name) or direction_name
+        self.driver.tap_async(key)
         self._last_input_at = time.monotonic()
         self._last_input_cell = (head_r, head_c)
         self._last_input_dir = int(direction)
@@ -276,7 +299,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 reason = f'玩家蛇身格数不足({raw.player_cell_count})'
             else:
                 reason = '未确认蛇头朝向（白色眼睛/蛇身端点均未匹配）'
-            log.info('蛇对蛇：画面中暂时丢失玩家蛇（%s），等待恢复或结算', reason)
+            dt_ms = self._frame_dt_ema * 1000.0
+            log.info('蛇对蛇：画面中暂时丢失玩家蛇（%s，实测帧间隔 %.0fms），等待恢复或结算', reason, dt_ms)
             self._save_debug_once(screen, 'snake_lost', force=True)
         lost_for = now - self._lost_since
 
