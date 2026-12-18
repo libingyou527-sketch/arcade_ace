@@ -65,7 +65,7 @@ class EnterArcadeGameOperation(ZOperation):
         return self.round_success('已到达电玩店')
 
     @node_from(from_name='前往电玩店')
-    @operation_node(name='选择街机模式')
+    @operation_node(name='选择街机模式', node_max_retry_times=const.LOBBY_MAX_RETRY)
     def choose_arcade_mode(self) -> OperationRoundResult:
         screen = self.screenshot()
         words = ocr_words_with_pos(self.ctx, screen)
@@ -112,7 +112,7 @@ class EnterArcadeGameOperation(ZOperation):
         return self.round_retry('未找到单人模式/街机模式入口', wait=1.0)
 
     @node_from(from_name='选择街机模式')
-    @operation_node(name='选择目标游戏')
+    @operation_node(name='选择目标游戏', node_max_retry_times=const.LOBBY_MAX_RETRY)
     def choose_game(self) -> OperationRoundResult:
         screen = self.screenshot()
         area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_GAME_NAME)
@@ -134,7 +134,7 @@ class EnterArcadeGameOperation(ZOperation):
         return self.round_retry(f'当前显示[{shown}]，切换到下一个游戏', wait=0.9)
 
     @node_from(from_name='选择目标游戏')
-    @operation_node(name='点击选择')
+    @operation_node(name='点击选择', node_max_retry_times=const.LOBBY_MAX_RETRY)
     def confirm_select(self) -> OperationRoundResult:
         screen = self.screenshot()
         area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_SELECT)
@@ -150,7 +150,7 @@ class EnterArcadeGameOperation(ZOperation):
         return self.round_success('已点击选择')
 
     @node_from(from_name='点击选择')
-    @operation_node(name='点击开始游戏')
+    @operation_node(name='点击开始游戏', node_max_retry_times=const.LOBBY_MAX_RETRY)
     def start_game(self) -> OperationRoundResult:
         screen = self.screenshot()
         area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_START_GAME)

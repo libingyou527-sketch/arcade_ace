@@ -17,6 +17,7 @@ from zzz_od.operation.zzz_operation import ZOperation
 
 from ..core.frame_reader import FrameReader
 from ..core.input_driver import InputDriver
+from .score_parse import parse_score_text
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -36,31 +37,6 @@ class GameResult:
 
 
 # ------------------------------------------------------------ OCR / 数字辅助
-_DIGIT_FIX_TABLE = str.maketrans({
-    'O': '0', 'o': '0', 'D': '0', 'Q': '0',
-    'l': '1', 'I': '1', '|': '1', '!': '1',
-    'S': '5', 's': '5',
-    'B': '8',
-    'Z': '2', 'z': '2',
-    'g': '9', 'q': '9',
-    '，': '', ',': '', '：': '', ':': '', ' ': '', ' ': '', '、': '',
-})
-
-
-def parse_score_text(text: str) -> int | None:
-    """把 OCR 文本尽可能解析为非负整数（修复常见形近字符）；无数字返回 None。"""
-    if not text:
-        return None
-    fixed = text.translate(_DIGIT_FIX_TABLE)
-    digits = ''.join(ch for ch in fixed if ch.isdigit())
-    if not digits:
-        return None
-    try:
-        return int(digits)
-    except ValueError:
-        return None
-
-
 def ocr_words_with_pos(ctx: ZContext, screen: MatLike | None,
                        roi: tuple[int, int, int, int] | None = None) -> list[tuple[str, float, float]]:
     """对整屏或 ROI 做 OCR，返回 [(text, cx, cy)]，坐标为整屏像素坐标。"""

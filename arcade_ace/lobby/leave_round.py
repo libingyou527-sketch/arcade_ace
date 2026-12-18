@@ -1,13 +1,13 @@
 """结束对局 / 结算后返回电玩店主菜单的 Operation。
 
-电玩店有两层「主菜单」都视为已回到可重新进入的状态：
+电玩店以下界面都视为已回到可重新进入的菜单状态：
 1. 顶层卡片页：出现「单人模式 / 联机模式」；
-2. 模式/游戏选择页：模式列表区域出现「街机模式」。
+2. 模式列表页：模式列表区域出现「街机模式」；
+3. 游戏选择页：游戏名称区域能识别出四款小游戏之一（退出小游戏后通常回到这里）。
 
-策略（按优先级反复尝试）：
-1. 结算/过场：优先点击「点击空白处继续」「返回」「退出」「离开」「确定」「确认」「跳过」「完成」；
-2. 若画面没有可识别按钮：点按 ESC 尝试唤出暂停/退出菜单后再 OCR；
-3. 超过重试上限则失败返回，由上层应用强退返回大世界。
+注意：蛇对蛇画面左下角常驻「ESC 返回」键盘提示（坐标约 259,1010），不可点击；
+因此本操作不再把「返回」当作可点击按钮，而是优先按提示继续，其次点明确的按钮，
+都没有时发送 ESC 唤出退出菜单。
 """
 
 from __future__ import annotations
@@ -22,15 +22,23 @@ from one_dragon.utils.log_utils import log
 from zzz_od.operation.zzz_operation import ZOperation
 
 from .. import const
+from ..data import games as game_data
 from ..games.base import find_word_pos, ocr_words_with_pos
 from ..screens import ensure_screens
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
-_LEAVE_KEYWORDS: tuple[str, ...] = (
-    '点击空白处继续', '返回', '退出', '离开', '确定', '确认', '跳过', '完成',
+# 点击任意位置继续的提示
+_CLICK_PROMPT_KEYWORDS: tuple[str, ...] = ('点击空白处继续', '点击空白处')
+# 按任意键继续 / 单机结算画面（本局成绩面板等）→ 发送空格继续
+_KEY_PROMPT_KEYWORDS: tuple[str, ...] = (
+    '任意键继续', '本局成绩', '本次成绩', '最佳成绩', '最好成绩',
+    '再来一次', '本局得分', '挑战结束', '游戏结束',
 )
+# 明确的按钮文字
+_ACTION_KEYWORDS: tuple[str, ...] = ('确认', '确定', '退出', '离开', '跳过', '完成', '继续游戏')
+_LEAVE_MAX_RETRY = 16
 
 
 class LeaveRoundOperation(ZOperation):
@@ -39,13 +47,13 @@ class LeaveRoundOperation(ZOperation):
     def __init__(self, ctx: ZContext) -> None:
         super().__init__(
             ctx=ctx,
-            node_max_retry_times=max(12, const.LOBBY_MAX_RETRY),
+            node_max_retry_times=_LEAVE_MAX_RETRY,
             op_name='离开对局返回电玩店主菜单',
             need_check_game_win=False,
         )
         ensure_screens(ctx.screen_loader)
 
-    @operation_node(name='退出对局', is_start_node=True)
+    @operation_node(name='退出对局', is_start_node=True, node_max_retry_times=_LEAVE_MAX_RETRY)
     def leave_loop(self) -> OperationRoundResult:
         screen = self.screenshot()
         if screen is None:
@@ -55,29 +63,58 @@ class LeaveRoundOperation(ZOperation):
         if self._in_arcade_lobby(screen, words):
             return self.round_success('已在电玩店主菜单')
 
-        hit = find_word_pos(words, _LEAVE_KEYWORDS)
+        # 1) 结算/过场提示：点击继续
+        hit = find_word_pos(words, _CLICK_PROMPT_KEYWORDS)
         if hit is not None:
             log.info('离开对局：点击「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
             self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
             time.sleep(1.0)
             return self.round_retry(f'已点击: {hit[0]}', wait=0.3)
 
-        # 无按钮可点：尝试 ESC 唤出菜单
-        try:
-            self.ctx.controller.btn_tap('esc')
-        except Exception:
-            log.error('离开对局：发送 ESC 失败', exc_info=True)
+        # 2) 「任意键继续」/ 结算成绩面板：按空格继续
+        hit = find_word_pos(words, _KEY_PROMPT_KEYWORDS)
+        if hit is not None:
+            log.info('离开对局：检测到「%s」，按空格继续', hit[0])
+            self._tap_key('space')
+            time.sleep(1.0)
+            return self.round_retry(f'已按空格: {hit[0]}', wait=0.3)
+
+        # 3) 对话框中明确的按钮
+        hit = find_word_pos(words, _ACTION_KEYWORDS)
+        if hit is not None:
+            log.info('离开对局：点击「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
+            self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
+            time.sleep(1.0)
+            return self.round_retry(f'已点击: {hit[0]}', wait=0.3)
+
+        # 4) 无按钮可点：发送 ESC 唤出暂停/退出菜单（同时对应画面左下角 ESC 返回提示）
+        self._tap_key('esc')
         time.sleep(0.8)
-        return self.round_retry('未识别到退出按钮，已尝试 ESC', wait=0.2)
+        return self.round_retry('未识别到退出按钮，已按 ESC', wait=0.2)
+
+    def _tap_key(self, key: str) -> None:
+        try:
+            self.ctx.controller.btn_tap(key)
+        except Exception:
+            log.error('离开对局：发送按键 %r 失败', key, exc_info=True)
 
     def _in_arcade_lobby(self, screen: Any, words: list[tuple[str, float, float]]) -> bool:
         # 1) 顶层卡片页：单人模式 / 联机模式
         if any(('单人模式' in t or '联机模式' in t) for t, _, _ in words):
             return True
-        # 2) 模式列表区域出现「街机模式」（用裁剪 ROI 单独 OCR，避免整屏小字漏识）
+        # 2) 模式列表区域出现「街机模式」（裁剪 ROI 单独 OCR，避免整屏小字漏识）
         area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_MODE_LIST)
-        if area is None:
-            return False
-        roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-        roi_words = ocr_words_with_pos(self.ctx, screen, roi)
-        return find_word_pos(roi_words, ('街机模式', '街机')) is not None
+        if area is not None:
+            roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
+            roi_words = ocr_words_with_pos(self.ctx, screen, roi)
+            if find_word_pos(roi_words, ('街机模式', '街机')) is not None:
+                return True
+        # 3) 游戏选择页：游戏名称区域能识别出四款小游戏之一
+        name_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_GAME_NAME)
+        if name_area is not None:
+            name_roi = (name_area.rect.x1, name_area.rect.y1, name_area.rect.x2, name_area.rect.y2)
+            name_words = ocr_words_with_pos(self.ctx, screen, name_roi)
+            shown = ' '.join(t for t, _, _ in name_words).strip()
+            if shown and game_data.identify_game(shown) is not None:
+                return True
+        return False

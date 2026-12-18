@@ -17,29 +17,39 @@ HSV = tuple[tuple[int, int, int], tuple[int, int, int]]
 OCCUPIED_FRACTION = 0.22
 
 # ============================================================ 蛇对蛇
-# 棋盘底色：青蓝色高饱和高亮
+# 棋盘底色：青蓝色高饱和高亮（中心有浅色高光但色相仍在青蓝区间）
 SNAKE_BOARD_HSV: HSV = ((80, 80, 110), (105, 255, 255))
 # 棋盘最小面积占整屏比例（低于此值视为误检）
-SNAKE_BOARD_MIN_AREA_RATIO = 0.06
+SNAKE_BOARD_MIN_AREA_RATIO = 0.28
+# 棋盘外接框的几何校验（归一化比例，按真机 1920×1080 实测：x≈0.25~0.75、y≈0.18~0.98）
+SNAKE_BOARD_WIDTH_RATIO = (0.42, 0.58)   # 宽 / 屏宽
+SNAKE_BOARD_HEIGHT_RATIO = (0.70, 0.88)  # 高 / 屏高
+SNAKE_BOARD_ASPECT_RATIO = (1.00, 1.28)  # 宽 / 高
+SNAKE_BOARD_CX_RATIO = (0.43, 0.57)      # 中心 x / 屏宽
+SNAKE_BOARD_CY_RATIO = (0.48, 0.68)      # 中心 y / 屏高
+# 默认真机网格（列 × 行）；配置为 0 时使用（按参考 1920×1080 画面逐条网格线计数：29 列 × 25 行）
+SNAKE_DEFAULT_COLS = 29
+SNAKE_DEFAULT_ROWS = 25
+# 棋盘外接框（含圆角发光描边）向内收缩量（单位：格）：去掉外圈描边/辉光后对齐真实网格
+SNAKE_BOARD_CELL_INSET = 0.27
+# 单元格采样框内缩比例（只取格子中央区域，避开网格线/描边）
+SNAKE_CELL_MARGIN = 0.18
 
-# 单元格分类规则（按顺序匹配，先匹配到的生效；后两条为兜底）：(类别, HSV 区间)
-# 类别：EMPTY / FOOD / POWER / PLAYER / SOLID
-SNAKE_CELL_RULES: tuple[tuple[str, HSV], ...] = (
-    # 魔豆：金黄/橙黄
-    ('FOOD', ((15, 130, 150), (38, 255, 255))),
-    # 钻石：青白高亮（比棋盘底色更亮更低饱和）
-    ('FOOD', ((80, 0, 225), (105, 110, 255))),
-    # 加速方块：亮绿
-    ('POWER', ((40, 110, 140), (78, 255, 255))),
-    # 无敌/炸弹/特殊道具：彩虹紫/粉/高饱和非棋盘色
-    ('POWER', ((135, 100, 160), (170, 255, 255))),
-    # 棋盘底色
-    ('EMPTY', SNAKE_BOARD_HSV),
+# 单人模式玩家蛇：橙色（实测 HSV H≈4~15, S≈210~253, V≈248~255）
+SNAKE_PLAYER_HSV: HSV = ((3, 150, 170), (18, 255, 255))
+# 魔豆/金钻：金黄~橙黄（H≈19~38）
+SNAKE_FOOD_HSV: tuple[HSV, ...] = (
+    ((19, 120, 150), (38, 255, 255)),
 )
-# 其余被占据的像素：若是「玩家蛇颜色标签」→ PLAYER，否则 SOLID（其他蛇/刺球/砖块/石头）
+# 加速方块等绿色道具（H≈65~80，避开青蓝棋盘 H≈88~100）
+SNAKE_POWER_HSV: tuple[HSV, ...] = (
+    ((45, 70, 170), (80, 255, 255)),
+)
 
-# 蛇身颜色标签量化：按 Hue 每 12 度为一段，便于做运动标定
-SNAKE_HUE_BUCKET = 12
+# 单元格分类像素占比阈值（占中央采样框面积）
+SNAKE_PLAYER_MIN_FRACTION = 0.25
+SNAKE_FOOD_MIN_FRACTION = 0.12
+SNAKE_POWER_MIN_FRACTION = 0.10
 
 
 # ============================================================ 噬魂犬3
