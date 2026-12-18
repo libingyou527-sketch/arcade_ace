@@ -85,7 +85,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 真实帧间隔统计（区别于 tick_interval 这个最小节拍）
         self._last_frame_at: float = 0.0
         self._frame_dt_ema: float = 0.0
+        self._grab_ms_ema: float = 0.0
         self._analyze_ms_ema: float = 0.0
+        self._decide_ms_ema: float = 0.0
         self._cell_dt_ema: float = 0.0
         self._last_head_cell: tuple[int, int] | None = None
         self._last_head_at: float = 0.0
@@ -100,7 +102,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self.start_clock()
         self.ensure_driver()
 
+        t_grab = time.monotonic()
         screen = self.grab()
+        grab_ms = (time.monotonic() - t_grab) * 1000.0
+        self._grab_ms_ema = grab_ms if self._grab_ms_ema <= 0 else (self._grab_ms_ema * 0.85 + grab_ms * 0.15)
         if screen is None:
             if self.elapsed() > 3.0 and self.frame_reader.fail_count > 20:
                 return self.finish(False, 'no_frame')
@@ -161,10 +166,12 @@ class SnakeDuelOp(BaseArcadeGameOp):
     # ------------------------------------------------------------ 游玩中（逐帧闭环）
     def _play_step(self, screen: Any, now: float) -> OperationRoundResult:
         # 顶部计分板消失持续 0.3s 即视为对局已结束（即使青色结算面板被误检成棋盘也能兜住）
-        if SnakeVision.hud_playing(screen):
-            self._hud_missing_since = 0.0
-        elif self._hud_missing_since <= 0:
-            self._hud_missing_since = now
+        # 每 3 帧查一次即可：这一步要扫 HUD 区域，10fps 下没必要每帧都做
+        if self._frame_count % 3 == 1:
+            if SnakeVision.hud_playing(screen):
+                self._hud_missing_since = 0.0
+            elif self._hud_missing_since <= 0:
+                self._hud_missing_since = now
 
         # 长时间丢失时不再用旧的上一帧状态参与蛇头配对打分，直接靠眼睛重新捕获
         ref_state = self._prev_state if self._lost_since <= 0 else None
@@ -187,9 +194,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._last_head_cell = head
             self._last_head_at = now
         elif head != self._last_head_cell:
-            cell_dt = now - self._last_head_at
-            if 0.02 < cell_dt < 1.5:
-                self._cell_dt_ema = cell_dt if self._cell_dt_ema <= 0 else (self._cell_dt_ema * 0.7 + cell_dt * 0.3)
+            dt = now - self._last_head_at
+            dist = abs(head[0] - self._last_head_cell[0]) + abs(head[1] - self._last_head_cell[1])
+            # 视觉蛇头可能一次跳 2~4 格（帧率低/误识别），格周期要按「每格」折算，
+            # 否则会把 3 格的时间当成 1 格 → 模型走得比实际慢 → 转向晚一格 → 撞自己/撞墙
+            per_cell = dt / max(1, min(4, dist)) if dist > 0 else dt
+            if 0.02 < per_cell < 1.5:
+                self._cell_dt_ema = per_cell if self._cell_dt_ema <= 0 else (self._cell_dt_ema * 0.7 + per_cell * 0.3)
             self._last_head_cell = head
             self._last_head_at = now
 
@@ -215,12 +226,16 @@ class SnakeDuelOp(BaseArcadeGameOp):
                         START_TIMEOUT_S, DIR_NAMES[state.direction])
             return self.finish(False, 'not_moving')
 
-        if now - self._last_status_log_at >= 2.0:
+        if now - self._last_status_log_at >= 5.0:
             self._last_status_log_at = now
-            log.debug('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 移动=%s 帧=%d/%d 视觉=%.1fms',
-                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
-                      len(state.player_body), self._moving, self._state_frames, self._frame_count,
-                      self._analyze_ms_ema)
+            dt_ms = self._frame_dt_ema * 1000.0
+            log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
+                     ' 格周期=%.0fms 视觉=%s',
+                     now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
+                     len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
+                     self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
+                     (self._cell_dt_ema * 1000.0) if self._cell_dt_ema > 0 else 0.0,
+                     '偏离模型' if not self.tracker.synced else '与模型一致')
 
         if self.timed_out():
             end = self._check_end_screen(screen)
@@ -275,7 +290,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      '进入' if self._invincible_on else '退出', _fmt_cell((head_r, head_c)),
                      len(state.player_body))
 
+        t_dec = time.monotonic()
         action: SnakeAction = self.brain.decide(state)
+        dec_ms = (time.monotonic() - t_dec) * 1000.0
+        self._decide_ms_ema = dec_ms if self._decide_ms_ema <= 0 else (self._decide_ms_ema * 0.85 + dec_ms * 0.15)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
         self._apply_boost(bool(action.boost))
 

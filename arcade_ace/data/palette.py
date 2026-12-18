@@ -71,11 +71,19 @@ SNAKE_FOOD_HSV: tuple[HSV, ...] = (
 SNAKE_POWER_HSV: tuple[HSV, ...] = (
     ((45, 70, 170), (80, 255, 255)),
 )
+# 敌蛇：紫/洋红（真机实测 H≈130~158）。彩虹无敌态的玩家蛇身也会落进这段，
+# 所以只在「非无敌」帧用它对格子做 SOLID 加固，避免把敌人身体当成空格走进去。
+SNAKE_ENEMY_HSV: tuple[HSV, ...] = (
+    ((128, 90, 110), (168, 255, 255)),
+)
+SNAKE_ENEMY_MIN_FRACTION = 0.22
 
 # 单元格分类像素占比阈值（占中央采样框面积）
 SNAKE_PLAYER_MIN_FRACTION = 0.25
 SNAKE_FOOD_MIN_FRACTION = 0.12
 SNAKE_POWER_MIN_FRACTION = 0.10
+# 食物/道具需要连续这么多帧落在同一格才采纳：彩虹蛇身、眼睛高光、浮动加分字都会造成单帧假食物
+SNAKE_FOOD_CONFIRM_FRAMES = 2
 
 
 # ============================================================ 噬魂犬3
@@ -114,6 +122,9 @@ HOUNDS_SPARTAN_PURPLE_MIN = 0.07
 HOUNDS_POMEGRANATE_RED_MIN = 0.10
 HOUNDS_POMEGRANATE_WHITE_MIN = 0.03
 HOUNDS_EMPTY_BG_MIN = 0.45
+# 地刺/陷阱：格子里「不是背景、又不是任何方块/道具」的中间地带（真机地刺很细，底色占比落在两档之间）。
+# 低于 EMPTY 阈值但高于这个下限 → 判 SPIKE（不可落入、不可挖），避免狗踩上去掉血。
+HOUNDS_TRAP_BG_MIN = 0.18
 
 # 兼容旧校准字段（当前视觉使用上面的颜色占比分类）
 HOUNDS_OLD_BLOB_MIN_AREA_RATIO = 0.0015
@@ -156,6 +167,11 @@ MACH25_ROAD: dict[str, float] = {
 }
 MACH25_SCAN_Y_TOP = 0.34    # 只扫描 y 在此之上的画面（0.34 ~ 0.90）
 MACH25_SCAN_Y_BOTTOM = 0.90
+MACH25_NEAR_Y_MAX = 0.855   # 低于此 y 的斑块属于车头/尾焰近场，既躲不掉也最容易误判 → 直接丢弃
+MACH25_CAR_ZONE = (0.40, 0.60, 0.78)  # 自身车辆遮挡区：|x-0.5| < 0.10 且 y > 0.78 → 丢弃（尾焰/车灯）
+MACH25_CONE_ASPECT = (0.55, 4.0)      # 尖锥高/宽比：过扁（尾焰/条纹）或过细（扫描线）都不是锥
+MACH25_STATIC_HAZARD_S = 1.2          # 同一屏幕位置静止超过这么久 = 背景花纹，忽略 3s
+MACH25_GATE_TIMEOUT_S = 12.0          # 开局门禁：这么久还没看到比赛 HUD 就退出，绝不盲打
 MACH25_MIN_BLOB_AREA = 60   # 1080p 下的最小尖锥连通域面积（会按分辨率缩放）
 MACH25_HAZARD_LANE_TOLERANCE = 0.75
 MACH25_STEER_COOLDOWN_S = 0.10

@@ -304,6 +304,9 @@ class HoundsVision:
                 flat[idx] = int(HoundCell.LAYER)
             elif bgf >= palette.HOUNDS_EMPTY_BG_MIN:
                 flat[idx] = int(HoundCell.EMPTY)
+            elif bgf >= palette.HOUNDS_TRAP_BG_MIN:
+                # 地刺/陷阱：格子大部分还是背景，但明显有东西挡着（细刺、花纹）。不可落入、不可挖。
+                flat[idx] = int(HoundCell.SPIKE)
             else:
                 # 未知占格按硬块（花纹/砖块/尖刺）处理，避免策略误判为可落入的空格
                 flat[idx] = int(HoundCell.HARD)

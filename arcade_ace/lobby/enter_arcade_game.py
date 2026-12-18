@@ -321,7 +321,48 @@ class EnterArcadeGameOperation(ZOperation):
         return False
 
     # ------------------------------------------------------------ 开始游戏
+    def _race_started_now(self) -> bool:
+        """25 马赫「真的进比赛了吗」：左上角出现倒计时数字才算。
+
+        选车页这一块只有返回箭头（没有数字），所以这是最便宜也最可靠的判据；
+        不看「页面还是不是准备页」，因为加载过场/黑屏也会被识别成非准备页。
+        """
+        screen = self.screenshot()
+        if screen is None:
+            return False
+        h, w = screen.shape[:2]
+        roi = (int(w * 0.01), int(h * 0.01), int(w * 0.34), int(h * 0.22))
+        for text, _, _ in ocr_words_with_pos(self.ctx, screen, roi):
+            digits = ''.join(ch for ch in text if ch.isdigit())
+            if 1 <= len(digits) <= 3 and 0 <= int(digits) <= 180:
+                return True
+        return False
+
+    def _confirm_mach25_and_verify(self) -> bool:
+        key = str(getattr(self.config, 'key_attack', 'j') or 'j')
+        for attempt in range(3):
+            try:
+                press_key_sustained(self.ctx.controller, key, 0.06)
+            except Exception:
+                log.error('25马赫：按确认键 %r 失败', key, exc_info=True)
+                return False
+            log.info('25马赫：选车页按确认键 %s（第 %d 次）', key, attempt + 1)
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                time.sleep(0.4)
+                if self._race_started_now():
+                    log.info('25马赫：已进入比赛（左上角倒计时出现）')
+                    time.sleep(0.6)
+                    return True
+        log.warning('25马赫：按了 3 次确认键仍未看到比赛倒计时，判定未开始（不会盲打选车界面）')
+        return False
+
     def _click_start_and_verify(self, info: PageInfo) -> bool:
+        # 25 马赫没有「开始游戏」按钮：确认键就是 J（画面写着「按[J]键继续」/右下「J 确认」）。
+        # 旧版点固定坐标等于空点，然后按「页面不再显示准备页」判成功，结果停在选车界面就开打。
+        if self.target_game_id == const.GAME_MACH25:
+            return self._confirm_mach25_and_verify()
+
         screen = self.screenshot()
         if screen is None:
             return False

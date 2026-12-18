@@ -274,6 +274,35 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(brain._spartan_hits, 1)
         self.assertEqual(brain._layer_hits, 1)
 
+    def test_spartan_is_a_valid_path_down(self) -> None:
+        # 整排无敌格只有中间一个缺口，缺口是斯巴达块：这条唯一通路必须认，不能判「没路」去换列
+        grid = make_grid(7, 5)
+        grid[3] = [int(HoundCell.HARD)] * 5
+        grid[3][2] = int(HoundCell.SPARTAN)
+        state = HoundsState(rows=7, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        self.assertTrue(HoundsBrain._can_descend(grid, 7, 5, 2, 2))
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertIn(action.reason, ('hit_spartan', 'break_spartan'))
+
+    def test_never_drops_into_spike(self) -> None:
+        # 下方是地刺：绝不下落（踩上去掉血），只能横移/等待
+        grid = make_grid(6, 5)
+        grid[3][2] = int(HoundCell.SPIKE)
+        grid[3][1] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertNotEqual(action.kind, 'drop')
+        self.assertNotEqual(action.kind, 'dig_down')
+
+    def test_energy_critical_digs_when_no_pomegranate_nearby(self) -> None:
+        grid = make_grid(6, 5)
+        grid[3][2] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True, energy=3.0)
+        action = HoundsBrain('depth', energy_warn_seconds=18).decide(state)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'energy_dig')
+
 
 if __name__ == '__main__':
     unittest.main()

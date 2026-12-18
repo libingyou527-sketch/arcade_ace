@@ -45,6 +45,10 @@ class Mach25Op(BaseArcadeGameOp):
             max_round_seconds=float(getattr(config, 'mach25_max_round_seconds', 240)),
         )
         self.lane_count: int = max(2, int(getattr(config, 'mach25_lane_count', 5) or 5))
+        if self.lane_count > 5:
+            # 游戏里是 5 车道。填大了会让「屏幕 x → 车道」换算整体偏移，躲锥时会跳到错误车道
+            log.warning('25马赫：配置车道数=%d 超出游戏实际（5），按 5 处理；如需自定义请改回 5', self.lane_count)
+            self.lane_count = 5
         self.vision: Mach25Vision = Mach25Vision(self.lane_count)
         self.brain: Mach25Brain = Mach25Brain(str(getattr(config, 'mach25_profile', 'high_score')))
         lo, hi = Mach25Brain.lane_bounds(self.lane_count)
@@ -73,6 +77,11 @@ class Mach25Op(BaseArcadeGameOp):
         self._last_steer_reason: str = ''
         self._nohazard_since: float = 0.0
         self._nohazard_saved: bool = False
+        # 开局门禁：只有确认「比赛已开始」（左上角出现倒计时数字）之后才允许发方向键。
+        # 真机事故：还停在选车界面时就开始空转，左右键把车一辆辆换过去，日志里看到一堆假锥。
+        self._race_ready: bool = False
+        self._last_gate_ocr_at: float = -1e9
+        self._last_confirm_at: float = -1e9
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -95,6 +104,13 @@ class Mach25Op(BaseArcadeGameOp):
 
         # 说明：25马赫的选车切换/未解锁车辆过滤已在进入流程（EnterArcadeGameOperation）
         # 的准备页处理；对局内绝不能再按方向键（否则会操控赛车乱变道）。
+        if not self._race_ready:
+            gate = self._gate(screen, now)
+            if gate == 'abort':
+                return self.finish(False, 'not_started', score=self._score)
+            if gate == 'wait':
+                return self.tick_wait()
+
         raw = self.vision.analyze(screen)
         self._frames_total += 1
         if not raw.ok:
@@ -166,6 +182,42 @@ class Mach25Op(BaseArcadeGameOp):
         if now > self._speed_until:
             self._speed_est = 1.0
 
+    # ------------------------------------------------------------ 开局门禁
+    def _gate(self, screen: Any, now: float) -> str:
+        """确认「真的在比赛里」；没确认前不发任何方向键，只在静止画面按确认键。
+
+        返回 'ready'（已进入比赛）/ 'wait'（继续等）/ 'abort'（超时，结束本局）。
+        判定依据：左上角 HUD 出现倒计时数字（选车界面这一块只有返回箭头，没有数字）。
+        """
+        if now - self._last_gate_ocr_at >= 0.6:
+            self._last_gate_ocr_at = now
+            self._update_hud(screen)
+        if self._time_left is not None:
+            self._race_ready = True
+            self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
+            self._static_since = 0.0
+            log.info('25马赫：确认进入比赛（剩余时间 %s），车道重置为 %d', self._time_left, round(self._lane))
+            if bool(getattr(self.config, 'debug_save_frames', False)):
+                save_debug_frame(self.ctx, screen, 'mach25_race')
+            return 'ready'
+
+        if self.elapsed() >= float(palette.MACH25_GATE_TIMEOUT_S):
+            log.warning('25马赫：%.0fs 内没有确认到比赛画面（左上角无倒计时），退出本局。'
+                        '常见原因：还停在选车界面、确认键不是 J，或分辨率变化导致 HUD 区域对不上',
+                        self.elapsed())
+            return 'abort'
+
+        # 选车/准备画面是静止的：按确认键（J）推进。若已在比赛，画面一直在滚动，不会走到这里。
+        if self._check_static(screen, now) and now - self._last_confirm_at >= 1.2:
+            self._last_confirm_at = now
+            key = str(getattr(self.config, 'key_attack', 'j') or 'j')
+            try:
+                self.driver.tap(key)
+                log.info('25马赫：画面静止（疑似选车/准备页），按确认键 %s 推进', key)
+            except Exception:
+                log.error('25马赫：按确认键失败', exc_info=True)
+        return 'wait'
+
     # ------------------------------------------------------------ 保命闪避
     def _safety_steer(self, raw: Any) -> int:
         """最近锥已经贴到本车道时无条件闪到相邻安全车道（不依赖动态规划是否愿意动）。"""
@@ -223,6 +275,11 @@ class Mach25Op(BaseArcadeGameOp):
     def _apply_steer(self, steer: int) -> None:
         if steer == 0:
             return
+        if not self._race_ready:
+            return  # 门禁没过：绝不发方向键（会变成在选车界面切车）
+        if abs(self._lane) > self._hi + 1e-6:
+            log.warning('25马赫：车道推算越界（%.1f），重置为中央', self._lane)
+            self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
         if not self._steer_cooldown.ready():
             return
         new_lane = clamp(self._lane + steer, float(self._lo), float(self._hi))

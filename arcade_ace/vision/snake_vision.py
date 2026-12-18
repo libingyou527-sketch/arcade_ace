@@ -73,6 +73,8 @@ class SnakeVision:
         self._inv_on: bool = False
         self._inv_enter: int = 0
         self._inv_exit: int = 0
+        # 食物/道具确认票：同一格连续 N 帧都有食物色才采纳（彩虹蛇身、眼睛高光、浮字只闪一帧）
+        self._food_seen: dict[tuple[int, int], int] = {}
 
     # ------------------------------------------------------------ 棋盘定位
     @staticmethod
@@ -184,6 +186,14 @@ class SnakeVision:
         self._cell_boxes_key = key
         return boxes
 
+    # ------------------------------------------------------------ 食物确认
+    def _food_vote(self, r: int, c: int) -> bool:
+        """同一格连续多帧都有食物/道具色才认：单帧闪过的彩虹蛇身、眼睛高光、浮字一律不算。"""
+        key = (r, c)
+        cnt = self._food_seen.get(key, 0) + 1
+        self._food_seen[key] = cnt
+        return cnt >= palette.SNAKE_FOOD_CONFIRM_FRAMES
+
     # ------------------------------------------------------------ 采样
     def analyze(self, rgb: MatLike, prev_state: SnakeState | None = None) -> SnakeRawFrame:
         self._frame_counter += 1
@@ -214,6 +224,7 @@ class SnakeVision:
         player_mask = in_hsv_range(hsv_crop, palette.SNAKE_PLAYER_HSV)
         food_mask = in_hsv_range(hsv_crop, palette.SNAKE_FOOD_HSV[0])
         power_mask = in_hsv_range(hsv_crop, palette.SNAKE_POWER_HSV[0])
+        enemy_mask = in_hsv_range(hsv_crop, palette.SNAKE_ENEMY_HSV[0])
         eye_lo = palette.SNAKE_EYE_RGB_LO
         eye_mask = cv2.inRange(rgb_crop, eye_lo, (255, 255, 255))
 
@@ -221,6 +232,10 @@ class SnakeVision:
         ii_player = cv2.integral(player_mask)
         ii_food = cv2.integral(food_mask)
         ii_power = cv2.integral(power_mask)
+        ii_enemy = cv2.integral(enemy_mask)
+        # 彩虹无敌态下玩家蛇身会落进敌蛇紫/洋红色域：这一帧不做敌蛇加固，免得把自己标成墙
+        invincible_ref = bool(prev_state is not None and prev_state.invincible)
+        food_votes: dict[tuple[int, int], int] = {}
 
         boxes = self._boxes_for(board, bx1, by1, crop_w, crop_h)
         labels: list[list[str]] = []
@@ -236,15 +251,25 @@ class SnakeVision:
                 if _rect_frac(ii_player, x1, y1, x2, y2) >= palette.SNAKE_PLAYER_MIN_FRACTION:
                     row_labels.append('PLAYER')
                     player_count += 1
+                elif (not invincible_ref
+                      and _rect_frac(ii_enemy, x1, y1, x2, y2) >= palette.SNAKE_ENEMY_MIN_FRACTION):
+                    # 敌蛇身体：按紫色单独判一次，比「非棋盘底色占比」更稳（细蛇身容易漏判成空格）
+                    row_labels.append('SOLID')
                 elif _rect_frac(ii_food, x1, y1, x2, y2) >= palette.SNAKE_FOOD_MIN_FRACTION:
-                    row_labels.append('FOOD')
+                    food_votes[(r, c)] = 1
+                    row_labels.append('FOOD' if self._food_vote(r, c) else 'EMPTY')
                 elif _rect_frac(ii_power, x1, y1, x2, y2) >= palette.SNAKE_POWER_MIN_FRACTION:
-                    row_labels.append('POWER')
+                    food_votes[(r, c)] = 1
+                    row_labels.append('POWER' if self._food_vote(r, c) else 'EMPTY')
                 elif 1.0 - _rect_frac(ii_board, x1, y1, x2, y2) >= palette.OCCUPIED_FRACTION:
                     row_labels.append('SOLID')
                 else:
                     row_labels.append('EMPTY')
             labels.append(row_labels)
+        # 这一帧没再出现的格子票数清零：真食物不动会持续被看到，假食物（彩虹/高光/浮字）只闪一帧
+        for key in list(self._food_seen):
+            if key not in food_votes:
+                self._food_seen.pop(key, None)
 
         # 定位蛇头：双眼/单眼共用同一份白色掩码连通域，避免重复计算
         eyes = self._eye_blobs_from_mask(eye_mask, board)
@@ -448,6 +473,7 @@ class SnakeVision:
         self._inv_on = False
         self._inv_enter = 0
         self._inv_exit = 0
+        self._food_seen.clear()
 
     # ------------------------------------------------------------ 状态构建
     def build_state(self, raw: SnakeRawFrame, prev_state: SnakeState | None = None) -> SnakeState | None:

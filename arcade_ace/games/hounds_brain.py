@@ -31,6 +31,7 @@ class HoundCell(IntEnum):
     DOG = 8
     OTHER = 9       # 其他道具/未知
     LAYER = 10      # 距离层/石块（百米间隔）：攻击一次解锁/击碎
+    SPIKE = 11      # 地刺/陷阱：可视面积小（底色占比介于背景与方块之间），踩上去掉血，永不踏入
 
 
 class Facing(IntEnum):
@@ -72,6 +73,11 @@ def is_block(cell: int) -> bool:
 
 def is_walkable(cell: int) -> bool:
     return cell in (HoundCell.EMPTY, HoundCell.POMEGRANATE, HoundCell.OTHER)
+
+
+def is_spike(cell: int) -> bool:
+    """地刺/陷阱：不可落入、不可挖，踩上要立刻离开。"""
+    return int(cell) == int(HoundCell.SPIKE)
 
 
 @dataclass
@@ -139,6 +145,13 @@ class HoundsBrain:
         if self.avoid_laser and state.laser_cols and c in set(state.laser_cols):
             return HoundsAction('crouch', 'laser')
 
+        # 已经站在地刺上了：先离开（掉血是持续的），优先横移到空格/可挖块，其次跳
+        if is_spike(int(grid[r][c])):
+            escape = self._leave_spike(state, r, c)
+            if escape is not None:
+                self._remember_lateral(escape)
+                return escape
+
         if not state.stable:
             # 不稳定 = 方块正在下落。此时原地干等最危险：天花板掉块会连续砸中不动的狗。
             # 所以保持推进：优先向下挖/自然下落，下方堵死才沿用上一步横移。
@@ -160,6 +173,10 @@ class HoundsBrain:
 
         below_type = self._cell_type(grid, rows, cols, r + 1, c)
         self._reset_stale_tracking(rows, cols, grid, r, c)
+        # 能量见底：优先就地吃能量（挖软块），不要为了躲/绕路把时间耗光
+        energy_critical = (state.energy is not None
+                           and state.energy <= self.energy_warn_seconds * 0.5
+                           and self.profile != 'pomegranate')
 
         # 顶部掉块自保（优先级仅次于激光）：头顶与方块之间有空隙 = 那块正在/即将砸下来，
         # 往下挖只会让它跟着砸，正确做法是横移出本列。斯巴达连击中若还有 2 格余量，先打满再躲。
@@ -177,7 +194,8 @@ class HoundsBrain:
         spartan_in_progress = (self._spartan_pos == (r + 1, c)
                                and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK)
         if (state.idle_seconds >= 1.2 and self._open_overhead(grid, r, c)
-                and not spartan_in_progress):
+                and not spartan_in_progress
+                and not (energy_critical and is_soft(int(below_type)))):
             dodge = self._dodge_drop(state)
             if dodge is not None:
                 self._remember_lateral(dodge)
@@ -193,10 +211,16 @@ class HoundsBrain:
             state.energy is not None and state.energy <= self.energy_warn_seconds
         )
         if want_pomegranate:
-            step = self._plan_to_pomegranate(state, max_depth=12 if self.profile == 'pomegranate' else 8)
+            step = self._plan_to_pomegranate(
+                state, max_depth=4 if energy_critical else (12 if self.profile == 'pomegranate' else 8))
             if step is not None and step.kind != 'wait':
                 self._remember_lateral(step)
                 return step
+            if (energy_critical and r + 1 < rows and is_soft(int(below_type))
+                    and (r + 1, c) not in self._invincible):
+                # 近处没有石榴：就地吃软块回能量，比横跳去抢远处石榴稳（每挖一块都回能量）
+                self._prev_move_dir = 0
+                return HoundsAction('dig_down', 'energy_dig')
 
         below_invincible = (r + 1, c) in self._invincible
         layer_real = self._layer_window_ok(state.depth)
@@ -210,7 +234,8 @@ class HoundsBrain:
             # 非「百层整」位置的同类花纹块是不可破坏的无敌块：直接记死，别再去打
             self._blocked_layers.add((r + 1, c))
         below_hard = ((int(below_type) == int(HoundCell.HARD)) or (r + 1 >= rows) or blocked_layer
-                      or below_invincible or (below_spartan and (r + 1, c) in self._exhausted))
+                      or below_invincible or is_spike(int(below_type))
+                      or (below_spartan and (r + 1, c) in self._exhausted))
         hanging = self._has_hanging_block(grid, r, c)
 
         # 0.5) 斯巴达续击：受击后块会龟裂变暗，视觉上常被重新分类成普通块甚至硬块，
@@ -298,6 +323,26 @@ class HoundsBrain:
         return HoundsAction('wait', 'blocked')
 
     # ------------------------------------------------------------ 候选动作评估
+    def _leave_spike(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
+        """踩到地刺：立刻横移到可走/可挖的相邻格，都不行就向上吸或跳。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        options: list[tuple[float, HoundsAction]] = []
+        for step, move_name, dig_name in ((-1, 'move_left', 'dig_left'), (1, 'move_right', 'dig_right')):
+            nc = c + step
+            if nc < 0 or nc >= cols:
+                continue
+            cell = int(grid[r][nc])
+            if is_walkable(cell):
+                options.append((2.0, HoundsAction(move_name, 'spike_escape')))
+            elif is_soft(cell) or is_layer(cell):
+                options.append((1.4, HoundsAction(dig_name, 'spike_escape_dig')))
+        if options:
+            options.sort(key=lambda item: item[0], reverse=True)
+            return options[0][1]
+        if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
+            return HoundsAction('dig_up', 'spike_escape_up')
+        return HoundsAction('jump', 'spike_escape_jump')
+
     def _rank_candidate_actions(self, state: HoundsState,
                                 allow_down: bool = True) -> list[tuple[float, HoundsAction]]:
         """对当前位置的挖下 / 横移 / 侧挖打分并从高到低排序。"""
@@ -566,11 +611,15 @@ class HoundsBrain:
 
     @staticmethod
     def _can_descend(grid: list[list[int]], rows: int, cols: int, r: int, c: int) -> bool:
-        """下方 3 格内至少 2 格是软块/距离层/空/石榴 → 视为还能继续下探。"""
+        """下方 3 格内至少 2 格是软块/距离层/斯巴达/空/石榴 → 视为还能继续下探。
+
+        斯巴达块必须算「能下去」：它只是要多打 5 下。真机里出现过整排无敌格只有这一个缺口、
+        缺口正好是斯巴达块，旧逻辑判成「没路」就换列去找别的路，结果原地绕圈。
+        """
         good = 0
         for rr in range(r + 1, min(rows, r + 4)):
             cell = int(grid[rr][c])
-            if is_soft(cell) or is_layer(cell) or is_walkable(cell):
+            if is_soft(cell) or is_layer(cell) or is_walkable(cell) or cell == int(HoundCell.SPARTAN):
                 good += 1
         return good >= min(2, max(1, min(rows - 1 - r, 3)))
 
@@ -612,8 +661,11 @@ class HoundsBrain:
                 continue
             below = self._cell_type(grid, rows, cols, r + 1, nc)
             below_blocked = (r + 1, nc) in self._blocked_layers
+            # 斯巴达块也是「有进展」：5 下能打穿，不能因为它不是软块就判成死路
             below_progress = ((below == int(HoundCell.EMPTY) or is_walkable(int(below))
-                               or is_diggable_once(int(below))) and not below_blocked)
+                               or is_diggable_once(int(below))
+                               or int(below) == int(HoundCell.SPARTAN))
+                              and not below_blocked and (r + 1, nc) not in self._invincible)
             score: float
             if is_walkable(cell):
                 # 走到空格：下方可继续下探，或这一列旁边还能横向挖到软块（底行/平台清理）
