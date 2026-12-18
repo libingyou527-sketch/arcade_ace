@@ -50,9 +50,11 @@ class SoulHoundsOp(BaseArcadeGameOp):
             energy_warn_seconds=float(getattr(config, 'hounds_energy_warn_seconds', 18)),
             avoid_laser=bool(getattr(config, 'hounds_avoid_laser', True)),
         )
-        self._prev_grid: list[list[int]] | None = None
+        self._prev_sig: tuple[int, ...] | None = None
         self._stable_count: int = 0
         self._prev_dog: tuple[int, int] | None = None
+        self._prev_dog_cell: tuple[int, int] | None = None
+        self._dog_cell_since: float = 0.0
         self._facing: int = int(Facing.NONE)
         self._energy: float | None = None
         self._lives: int | None = None
@@ -104,15 +106,24 @@ class SoulHoundsOp(BaseArcadeGameOp):
 
         self._board_lost_since = 0.0
         grid = raw.grid
-        if self._prev_grid is not None and grid == self._prev_grid:
-            self._stable_count += 1
+        # 稳定判定只看「结构格」，且把狗自身格归一化：狗转头/走路动画的单格抖动
+        # 曾让整盘永远 stable=False，狗只能站桩等，被天花板掉块连续砸中。
+        sig = tuple(int(v) if int(v) != int(HoundCell.DOG) else 0 for row in grid for v in row)
+        if self._prev_sig is not None:
+            diff = sum(1 for a, b in zip(sig, self._prev_sig) if a != b)
+            self._stable_count = self._stable_count + 1 if diff <= 1 else 0
         else:
             self._stable_count = 0
-        self._prev_grid = grid
+        self._prev_sig = sig
         stable = self._stable_count >= 1
 
         dog = raw.dog_pos
         self._update_facing(dog)
+        if dog is not None:
+            if self._prev_dog_cell != dog:
+                self._prev_dog_cell = dog
+                self._dog_cell_since = now
+        idle_seconds = (now - self._dog_cell_since) if self._dog_cell_since > 0 else 0.0
 
         state = HoundsState(
             rows=raw.board.rows,
@@ -126,6 +137,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
             depth=self._depth,
             laser_cols=raw.laser_cols,
             frame_id=raw.frame_id,
+            idle_seconds=idle_seconds,
         )
         action = self.brain.decide(state)
         self._log_state_if_needed(screen, raw, dog, stable, action, now)
@@ -274,6 +286,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         kind = action.kind
         if state.dog_pos is None:
             return
+        self.brain.note_action(action)
         r, c = state.dog_pos
         attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
         jump_key = str(getattr(self.config, 'key_jump', 'k') or 'k')

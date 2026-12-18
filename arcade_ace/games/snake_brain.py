@@ -99,6 +99,11 @@ class SnakeBrain:
         self._nbr_cache: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {}
         self._seen: list[int] = []
         self._seen_stamp: int = 0
+        self._last_target: tuple[int, int] | None = None
+
+    def reset(self) -> None:
+        """新一局开始：清掉跨局的目标粘滞（避免追上一局的位置）。"""
+        self._last_target = None
 
     def _neighbors(self, rows: int, cols: int) -> tuple[tuple[int, ...], ...]:
         key = (rows, cols)
@@ -277,6 +282,10 @@ class SnakeBrain:
             elif open_exits <= 1 and space < 2 * length:
                 score -= 4.0
 
+            # 2.8) 精确吃球：下一格本身就是食物/道具时给强奖励，避免贴着球擦肩而过
+            if eat:
+                score += 8.0 if cell == int(Cell.FOOD) else 11.0
+
             # 3) 追道具：用目标反向距离图评估接近/背离，避免死胡同目标
             if target is not None and dist_map_to_target is not None and not kill_solid and not self_hit:
                 d_target = dist_map_to_target[nidx]
@@ -443,21 +452,49 @@ class SnakeBrain:
                 q.append(nb)
 
         candidates: list[tuple[float, int, float]] = []
+        player_v = int(Cell.PLAYER)
         for idx, weight in items:
             d = dist[idx]
             if d < 0 or d > max_dist:
                 continue
+            if state.invincible:
+                # 无敌时自己的身体是彩虹色，金/绿段会被误判成 FOOD/POWER：
+                # 紧贴蛇身的「食物」一律不当作目标，否则会绕着追自己的尾巴
+                r0, c0 = divmod(idx, cols)
+                if any(flat[nb] == player_v for nb in nbrs[idx]):
+                    continue
             value = weight * 10.0 / (1.0 + d)
             candidates.append((value, idx, weight))
         candidates.sort(key=lambda z: z[0], reverse=True)
+        # 目标粘滞：等距食物之间反复切换会让蛇头左右摇摆、吃球过冲；
+        # 只要旧目标仍在且未明显更差（新目标价值 >= 旧目标 1.35 倍 + 0.5），沿用旧目标
+        sticky_idx = -1
+        if self._last_target is not None:
+            lr, lc = self._last_target
+            if _in_bounds(rows, cols, lr, lc):
+                lidx = lr * cols + lc
+                if flat[lidx] in (food_v, power_v):
+                    for value, idx, _w in candidates:
+                        if idx == lidx:
+                            sticky_idx = lidx
+                            sticky_val = value
+                            break
+                    else:
+                        sticky_val = -1.0
+                    if sticky_idx >= 0 and candidates and candidates[0][1] != sticky_idx:
+                        if candidates[0][0] < sticky_val * 1.35 + 0.5:
+                            candidates.sort(key=lambda z: (z[1] != sticky_idx, -z[0]))
         need_space = min(max(4, length + 1), 6)
+        chosen: tuple[tuple[int, int] | None, float] = (None, 0.0)
         for _value, idx, weight in candidates:
             r, c = divmod(idx, cols)
             target_space = self._flood_flat(flat, rows, cols, nbrs, r, c, None)
             if target_space < need_space:
                 continue
-            return (r, c), min(6.0, weight * 3.6) * room_factor
-        return None, 0.0
+            chosen = ((r, c), min(6.0, weight * 3.6) * room_factor)
+            break
+        self._last_target = chosen[0]
+        return chosen
 
     def _pick_target(self, state: SnakeState, free_total: int,
                      head_space: int | None = None) -> tuple[tuple[int, int] | None, float]:

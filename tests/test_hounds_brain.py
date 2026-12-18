@@ -13,13 +13,23 @@ def make_grid(rows: int, cols: int, default: int = int(HoundCell.EMPTY)) -> list
 
 class TestHoundsBrain(unittest.TestCase):
 
-    def test_unstable_or_missing_dog_waits(self) -> None:
+    def test_unstable_keeps_digging_instead_of_waiting(self) -> None:
+        # 不稳定（方块下落动画）时绝不原地干等：站着不动会被天花板掉块连续砸中
         grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.BLOCK_RED)
         brain = HoundsBrain('depth')
         state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=False)
-        self.assertEqual(brain.decide(state).kind, 'wait')
-        state2 = HoundsState(rows=6, cols=5, grid=grid, dog_pos=None, stable=True)
-        self.assertEqual(brain.decide(state2).kind, 'wait')
+        action = brain.decide(state)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'unstable_dig')
+        # 下方完全堵死才允许等待
+        grid2 = make_grid(6, 5)
+        grid2[2][2] = int(HoundCell.HARD)
+        state2 = HoundsState(rows=6, cols=5, grid=grid2, dog_pos=(1, 2), stable=False)
+        self.assertEqual(HoundsBrain('depth').decide(state2).kind, 'wait')
+        # 无狗才等
+        state3 = HoundsState(rows=6, cols=5, grid=grid, dog_pos=None, stable=False)
+        self.assertEqual(HoundsBrain('depth').decide(state3).kind, 'wait')
 
     def test_digs_down_soft_block(self) -> None:
         grid = make_grid(6, 5)
@@ -60,6 +70,76 @@ class TestHoundsBrain(unittest.TestCase):
         action = brain.decide(state)
         self.assertEqual(action.kind, 'dig_down')
         self.assertEqual(action.reason, 'break_spartan')
+
+    def test_spartan_keeps_hitting_after_visual_reclass(self) -> None:
+        # 真机：斯巴达受击后会被重新分类成硬块，旧逻辑「格子不再是 SPARTAN 就清零」导致打两下就放弃
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True)
+        self.assertEqual(brain.decide(state).reason, 'hit_spartan')
+        brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        # 视觉改判成硬块：仍然要继续打，不能清零/绕路
+        grid[2][2] = int(HoundCell.HARD)
+        brain.note_dig_executed(2, 2, int(HoundCell.HARD))
+        self.assertEqual(brain._spartan_hits, 3)
+        self.assertEqual(brain.decide(state).reason, 'hit_spartan')
+        brain.note_dig_executed(2, 2, int(HoundCell.HARD))
+        self.assertEqual(brain.decide(state).reason, 'break_spartan')
+
+    def test_spartan_exhausted_after_five_hits_on_fake_block(self) -> None:
+        # 打满 5 下仍不消失 → 拉黑（其实是硬块），不再无限连击
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        grid[3][1] = int(HoundCell.BLOCK_RED)
+        grid[3][3] = int(HoundCell.BLOCK_RED)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True)
+        for _ in range(5):
+            brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        grid[2][2] = int(HoundCell.HARD)
+        action = brain.decide(state)
+        self.assertIn((2, 2), brain._exhausted)
+        self.assertNotEqual(action.reason, 'hit_spartan')
+
+    def test_dodges_out_of_open_ceiling_when_idle(self) -> None:
+        # 本列上方全空 = 天花板掉块直达；停滞超时后应横向挪到「上方有盖」的列
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.HARD)      # 下方挖不动，只能横移
+        grid[1][1] = int(HoundCell.EMPTY)     # 左列可走
+        grid[0][1] = int(HoundCell.HARD)      # 左列上方有硬块当盾
+        grid[1][3] = int(HoundCell.EMPTY)     # 右侧也空，但上方无盖
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True, idle_seconds=1.6)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'move_left')
+        self.assertEqual(action.reason, 'dodge_drop')
+
+    def test_exhausted_spartan_treated_as_hard_and_walks_away(self) -> None:
+        # 5 下没打穿 → 当硬块处理，不能继续输出挖掘键，也不能原地 wait
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        grid[3][1] = int(HoundCell.BLOCK_RED)
+        grid[3][3] = int(HoundCell.BLOCK_RED)
+        brain = HoundsBrain('depth')
+        brain._exhausted.add((2, 2))
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True)
+        action = brain.decide(state)
+        self.assertIn(action.kind, ('move_left', 'move_right', 'dig_left', 'dig_right', 'dig_up', 'jump'))
+
+    def test_dodge_does_not_interrupt_spartan_combo(self) -> None:
+        # 斯巴达连击进行中，即使本列上方全空且停滞超时，也要先打满 5 下
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        grid[0][1] = int(HoundCell.HARD)   # 左侧有盖，dodge 会想挪过去
+        grid[1][1] = int(HoundCell.EMPTY)
+        brain = HoundsBrain('depth')
+        for _ in range(2):
+            brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True, idle_seconds=2.0)
+        action = brain.decide(state)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'hit_spartan')
 
     def test_pomegranate_profile_walks_to_pomegranate(self) -> None:
         grid = make_grid(6, 5)

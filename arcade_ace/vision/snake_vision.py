@@ -69,6 +69,10 @@ class SnakeVision:
         # 缓存当前棋盘对应的局部采样框（相对裁剪区），每帧只做积分图 O(1) 查表
         self._cell_boxes: list[tuple[int, int, int, int]] = []
         self._cell_boxes_key: tuple[int, int, int, int, int, int] | None = None
+        # 无敌（彩色蛇身）态带迟滞：彩虹配色逐帧在橙/紫/蓝/金绿之间循环，逐帧判定会抖动
+        self._inv_on: bool = False
+        self._inv_enter: int = 0
+        self._inv_exit: int = 0
 
     # ------------------------------------------------------------ 棋盘定位
     @staticmethod
@@ -437,6 +441,14 @@ class SnakeVision:
         (r, c) = best[1]
         return _HeadObs(r, c, float(c), float(r), best[2], by_eyes=False)
 
+    def reset_play_state(self) -> None:
+        """新一局开始时清掉跨局缓存（棋盘框、无敌迟滞），避免把上一局的状态带进来。"""
+        self._cell_boxes_key = None
+        self._cell_boxes = []
+        self._inv_on = False
+        self._inv_enter = 0
+        self._inv_exit = 0
+
     # ------------------------------------------------------------ 状态构建
     def build_state(self, raw: SnakeRawFrame, prev_state: SnakeState | None = None) -> SnakeState | None:
         """把采样帧转成策略层需要的 SnakeState；玩家蛇不可识别时返回 None。"""
@@ -446,7 +458,8 @@ class SnakeVision:
         prev_head = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
 
         solid_nbrs = ((0, 1), (0, -1), (1, 0), (-1, 0))
-        generic_mode = False
+        inv_evidence = False
+        player_cells: set[tuple[int, int]] = set()
         if raw.head_cell is not None and board.in_bounds(raw.head_cell[0], raw.head_cell[1]):
             head = raw.head_cell
             head_label = raw.labels[head[0]][head[1]]
@@ -456,19 +469,16 @@ class SnakeVision:
                     if raw.labels[r][c] == 'PLAYER'
                 }
                 player_cells.add(head)
-                # 无敌期间全身变彩虹色：橙色格会骤减而身体仍在（彩色块被归为 SOLID）
+                # 无敌期间全身变彩虹色：橙色格会骤减而身体仍在（彩色块被归为 SOLID/FOOD/POWER）
                 if prev_state is not None and prev_state.length >= 3 and len(player_cells) <= max(1, prev_state.length // 2 + 1):
-                    has_solid_neighbor = False
                     for dr, dc in solid_nbrs:
                         nr, nc = head[0] + dr, head[1] + dc
-                        if board.in_bounds(nr, nc) and raw.labels[nr][nc] == 'SOLID':
-                            has_solid_neighbor = True
+                        if board.in_bounds(nr, nc) and raw.labels[nr][nc] != 'EMPTY':
+                            inv_evidence = True
                             break
-                    if has_solid_neighbor:
-                        generic_mode = True
             elif raw.eyes_detected or raw.head_dir is not None:
                 # 无敌彩色蛇身：蛇头格已不是橙色，但白眼仍能唯一确认蛇头
-                generic_mode = True
+                inv_evidence = True
             else:
                 player_cells = set()
         else:
@@ -483,6 +493,19 @@ class SnakeVision:
             if prev_head is None:
                 return None  # 无历史可参考时，必须由眼睛确认蛇头，避免把尾巴当蛇头反向撞死
             head = min(pool, key=lambda p: abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]))
+
+        # 无敌态判定带迟滞：彩虹身体会在橙色/SOLID/金绿之间循环，逐帧判定会疯狂抖动
+        if inv_evidence:
+            self._inv_enter += 1
+            self._inv_exit = 0
+        else:
+            self._inv_exit += 1
+            self._inv_enter = 0
+        if not self._inv_on and self._inv_enter >= 2:
+            self._inv_on = True
+        elif self._inv_on and self._inv_exit >= 3:
+            self._inv_on = False
+        generic_mode = self._inv_on or inv_evidence
 
         # 朝向：眼睛检测给出的朝向优先
         direction: int | None = raw.head_dir
@@ -509,15 +532,20 @@ class SnakeVision:
         cur = head
         prev = None
         if generic_mode:
+            # 彩虹蛇身可能被分到 PLAYER/SOLID，甚至（金/绿色段）被分到 FOOD/POWER：
+            # 只按「相邻连通链」串下去，避免在这些颜色上断链导致长度掉到 1
             trace_cells: set[tuple[int, int]] = {
                 (r, c) for r in range(board.rows) for c in range(board.cols)
-                if raw.labels[r][c] in ('PLAYER', 'SOLID')
+                if raw.labels[r][c] != 'EMPTY'
             }
             trace_cells.add(head)
-            max_len = max(6, (len(prev_state.player_body) + 2) if prev_state is not None and prev_state.player_body else 8)
+            prev_len_g = len(prev_state.player_body) if prev_state is not None else 0
+            # 长度只会因吃豆/道具 +1：上限卡死，避免把整盘彩色块/敌蛇吞进身体（曾出现长度 51）
+            max_len = max(6, prev_len_g + 1) if prev_len_g > 0 else 8
         else:
             trace_cells = set(player_cells)
-            max_len = board.rows * board.cols
+            prev_len_g = len(prev_state.player_body) if prev_state is not None else 0
+            max_len = (prev_len_g + 1) if prev_len_g > 0 else board.rows * board.cols
         step_idx = 0
         while len(body) < max_len:
             candidates: list[tuple[int, int]] = []
@@ -555,6 +583,14 @@ class SnakeVision:
 
         if not generic_mode and len(body) < 2 and not raw.eyes_detected and prev_state is None:
             return None
+        # 断链兜底：追踪出的蛇身明显短于上一帧时，用「上帧蛇身 + 新蛇头」推算，
+        # 保证长度/占格不被低估（低估会让策略以为空间很宽裕，从而撞上自己身体）
+        if prev_state is not None and prev_state.player_body:
+            prev_body = prev_state.player_body
+            if len(body) < len(prev_body) - 1:
+                body = _dead_reckon(prev_body, head)
+            elif len(body) > len(prev_body) + 1:
+                body = body[:len(prev_body) + 1]
         player_cells = set(body)
         invincible = bool(generic_mode)
 
@@ -609,6 +645,18 @@ class SnakeVision:
 
 def _round_half_up(v: float) -> int:
     return int(math.floor(v + 0.5))
+
+
+def _dead_reckon(prev_body: list[tuple[int, int]], head: tuple[int, int]) -> list[tuple[int, int]]:
+    """蛇身推算：新头 + 上帧蛇身（去掉与新头重复的格），长度保持不变。"""
+    seq = [head]
+    seen = {head}
+    for cell in prev_body:
+        if cell in seen:
+            continue
+        seq.append(cell)
+        seen.add(cell)
+    return seq[:len(prev_body)] if len(seq) > len(prev_body) else seq
 
 
 def _player_neighbor_count(labels: list[list[str]], r: int, c: int) -> int:
