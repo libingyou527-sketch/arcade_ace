@@ -49,6 +49,22 @@ class TestScoreParse(unittest.TestCase):
         ]
         self.assertEqual(extract_score_from_words(words), 5203)
 
+    def test_extract_live_result_benci_fenshu(self) -> None:
+        # 真机 1920×1080 结算：标题「本局成绩」+ 成绩行「本次分数：xxx」+ 右下「再次挑战」
+        words = [
+            ('本局成绩', 770, 497),
+            ('本次分数：', 800, 574),
+            ('1326800', 1010, 574),
+            ('最佳成绩', 770, 650),
+            ('最好成绩：1326800', 950, 705),
+            ('点击空白处继续', 960, 932),
+            ('再次挑战', 1720, 1014),
+        ]
+        self.assertEqual(extract_score_from_words(words), 1326800)
+        # 单行 ROI OCR 结果（含千位分隔符）
+        roi_words = [('本次分数: 1,326,800', 900, 575)]
+        self.assertEqual(extract_score_from_words(roi_words), 1326800)
+
     def test_extract_fallback_skips_kill_count(self) -> None:
         words = [
             ('x249', 1180, 520),

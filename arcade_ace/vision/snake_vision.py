@@ -1,7 +1,9 @@
-"""蛇对蛇视觉：棋盘定位 → 掩码占比分格 → 玩家橙色蛇识别 → SnakeState。"""
+"""蛇对蛇视觉：棋盘定位 → 掩码占比分格 → 白眼定位蛇头与朝向 → SnakeState。"""
 
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass, field
 
 import cv2
@@ -29,20 +31,42 @@ class SnakeRawFrame:
     board: GridBoard | None = None
     labels: list[list[str]] = field(default_factory=list)
     frame_id: int = 0
+    # 蛇头格 (row, col)
+    head_cell: tuple[int, int] | None = None
+    # 连续蛇头坐标 (x=列, y=行)，格子中心为整数；眼睛定位时按领先偏移校正
+    head_pos: tuple[float, float] | None = None
+    # 蛇头朝向（0=上,1=右,2=下,3=左，与 snake_brain 一致）
+    head_dir: int | None = None
+    # 是否由白色眼睛定位到蛇头（否则可能是端点兜底）
+    eyes_detected: bool = False
+    # 本帧识别到的玩家蛇身格数（诊断日志用）
+    player_cell_count: int = 0
 
     @property
     def ok(self) -> bool:
         return self.board is not None and bool(self.labels)
 
 
+@dataclass(frozen=True)
+class _HeadObs:
+    """蛇头观测。"""
+
+    row: int
+    col: int
+    x: float
+    y: float
+    direction: int
+    by_eyes: bool = True
+
+
 class SnakeVision:
-    """蛇对蛇画面解析器（每个实例保存上一次棋盘以便闪烁时复用）。"""
+    """蛇对蛇画面解析器（每个实例保存上一次棋盘以便特效遮挡时短暂复用）。"""
 
     def __init__(self, cols_hint: int = 0, rows_hint: int = 0) -> None:
         self.cols_hint: int = int(cols_hint or 0)
         self.rows_hint: int = int(rows_hint or 0)
         self._last_board: GridBoard | None = None
-        self._board_miss: int = 0
+        self._last_board_at: float = 0.0
         self._frame_counter: int = 0
 
     # ------------------------------------------------------------ 棋盘定位
@@ -79,7 +103,7 @@ class SnakeVision:
                 continue
             cols = self.cols_hint if self.cols_hint > 0 else palette.SNAKE_DEFAULT_COLS
             rows = self.rows_hint if self.rows_hint > 0 else palette.SNAKE_DEFAULT_ROWS
-            # 青色掩码外接框包含棋盘外圈圆角描边/辉光，按格距向內收缩，对齐真实网格
+            # 青色掩码外接框包含棋盘外圈圆角描边/辉光，按格距向内收缩，对齐真实网格
             icx = blob.w / float(cols) * palette.SNAKE_BOARD_CELL_INSET
             icy = blob.h / float(rows) * palette.SNAKE_BOARD_CELL_INSET
             ix = int(round(icx))
@@ -108,29 +132,92 @@ class SnakeVision:
         row_corr = _grid_periodicity(row_profile, (y2 - y1) / float(rows))
         return col_corr >= 0.30 and row_corr >= 0.30
 
+    @staticmethod
+    def hud_playing(rgb: MatLike) -> bool:
+        """顶部计分板（深色底 + 青色数字）是否存在，用于区分对局进行中与结算/切出画面。"""
+        if rgb is None or getattr(rgb, 'ndim', 0) != 3 or rgb.shape[2] < 3:
+            return True
+        h, w = rgb.shape[:2]
+        x1r, y1r, x2r, y2r = palette.SNAKE_HUD_ROI
+        x1 = max(0, min(w, int(x1r * w / 1920.0)))
+        x2 = max(0, min(w, int(x2r * w / 1920.0)))
+        y1 = max(0, min(h, int(y1r * h / 1080.0)))
+        y2 = max(0, min(h, int(y2r * h / 1080.0)))
+        if x2 <= x1 or y2 <= y1:
+            return True
+        arr = rgb[y1:y2, x1:x2].astype(np.int16)
+        r = arr[:, :, 0]
+        g = arr[:, :, 1]
+        b = arr[:, :, 2]
+        ink_lo, ink_hi = palette.SNAKE_HUD_INK_RGB
+        dark_lo, dark_hi = palette.SNAKE_HUD_DARK_RGB
+        ink = ((r >= ink_lo[0]) & (r <= ink_hi[0])
+               & (g >= ink_lo[1]) & (g <= ink_hi[1])
+               & (b >= ink_lo[2]) & (b <= ink_hi[2]))
+        dark = ((r >= dark_lo[0]) & (r <= dark_hi[0])
+                & (g >= dark_lo[1]) & (g <= dark_hi[1])
+                & (b >= dark_lo[2]) & (b <= dark_hi[2]))
+        total = float(ink.size)
+        if total <= 0:
+            return True
+        ink_ratio = float(np.count_nonzero(ink)) / total
+        dark_ratio = float(np.count_nonzero(dark)) / total
+        return (ink_ratio >= palette.SNAKE_HUD_INK_MIN_RATIO
+                and dark_ratio >= palette.SNAKE_HUD_DARK_MIN_RATIO)
+
+    # ------------------------------------------------------------ 掩码
+    @staticmethod
+    def _player_mask(rgb: MatLike, hsv: MatLike) -> np.ndarray:
+        """橙色玩家蛇掩码：HSV 橙区间 + RGB 约束（排除红/黄/粉敌蛇与金色道具）。"""
+        base = in_hsv_range(hsv, palette.SNAKE_PLAYER_HSV)
+        if rgb.ndim != 3 or rgb.shape[2] < 3:
+            return base
+        arr = rgb.astype(np.int16)
+        r = arr[:, :, 0]
+        g = arr[:, :, 1]
+        b = arr[:, :, 2]
+        ok = (
+            (r >= palette.SNAKE_PLAYER_RGB_MIN_R)
+            & (g >= palette.SNAKE_PLAYER_RGB_MIN_G)
+            & (g <= palette.SNAKE_PLAYER_RGB_MAX_G)
+            & (b <= palette.SNAKE_PLAYER_RGB_MAX_B)
+            & ((r - g) >= palette.SNAKE_PLAYER_RGB_MIN_RG)
+        )
+        return cv2.bitwise_and(base, (ok.astype(np.uint8) * 255))
+
     # ------------------------------------------------------------ 采样
-    def analyze(self, rgb: MatLike) -> SnakeRawFrame:
+    def analyze(self, rgb: MatLike, prev_state: SnakeState | None = None) -> SnakeRawFrame:
         self._frame_counter += 1
         hsv = to_hsv(rgb)
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         frame_h, frame_w = hsv.shape[:2]
+        now = time.monotonic()
         detected = self._detect_board(hsv, gray, frame_w, frame_h)
         if detected is None:
-            # 棋盘短暂被特效遮挡时沿用上一帧棋盘；连续多帧都检测不到则作废（可能已进结算）
-            self._board_miss += 1
-            if self._last_board is None or self._board_miss >= 12:
+            # 棋盘短暂被特效遮挡时沿用上一帧棋盘；超时则作废（可能已进结算）
+            if self._last_board is None or (now - self._last_board_at) > palette.SNAKE_BOARD_CACHE_SECONDS:
                 self._last_board = None
                 return SnakeRawFrame(None, [], self._frame_counter)
             board = self._last_board
         else:
-            self._board_miss = 0
             self._last_board = detected
+            self._last_board_at = now
             board = detected
 
-        board_mask = in_hsv_range(hsv, palette.SNAKE_BOARD_HSV)
-        player_mask = in_hsv_range(hsv, palette.SNAKE_PLAYER_HSV)
-        food_mask = make_mask(hsv, palette.SNAKE_FOOD_HSV)
-        power_mask = make_mask(hsv, palette.SNAKE_POWER_HSV)
+        # 只在棋盘裁剪区域内计算掩码与积分图，降低高频循环的单帧开销
+        bx1 = max(0, min(frame_w, board.x1))
+        by1 = max(0, min(frame_h, board.y1))
+        bx2 = max(0, min(frame_w, board.x2))
+        by2 = max(0, min(frame_h, board.y2))
+        if bx2 <= bx1 or by2 <= by1:
+            return SnakeRawFrame(None, [], self._frame_counter)
+        hsv_crop = hsv[by1:by2, bx1:bx2]
+        rgb_crop = rgb[by1:by2, bx1:bx2]
+        crop_h, crop_w = hsv_crop.shape[:2]
+        board_mask = in_hsv_range(hsv_crop, palette.SNAKE_BOARD_HSV)
+        player_mask = self._player_mask(rgb_crop, hsv_crop)
+        food_mask = make_mask(hsv_crop, palette.SNAKE_FOOD_HSV)
+        power_mask = make_mask(hsv_crop, palette.SNAKE_POWER_HSV)
 
         ii_board = cv2.integral(board_mask)
         ii_player = cv2.integral(player_mask)
@@ -138,17 +225,19 @@ class SnakeVision:
         ii_power = cv2.integral(power_mask)
 
         labels: list[list[str]] = []
+        player_count = 0
         for r in range(board.rows):
             row_labels: list[str] = []
             for c in range(board.cols):
                 x1, y1, x2, y2 = board.cell_rect(r, c, margin=palette.SNAKE_CELL_MARGIN)
-                x1, x2 = max(0, min(frame_w, x1)), max(0, min(frame_w, x2))
-                y1, y2 = max(0, min(frame_h, y1)), max(0, min(frame_h, y2))
+                x1, x2 = max(0, min(crop_w, x1 - bx1)), max(0, min(crop_w, x2 - bx1))
+                y1, y2 = max(0, min(crop_h, y1 - by1)), max(0, min(crop_h, y2 - by1))
                 if x2 <= x1 or y2 <= y1:
                     row_labels.append('EMPTY')
                     continue
                 if _rect_frac(ii_player, x1, y1, x2, y2) >= palette.SNAKE_PLAYER_MIN_FRACTION:
                     row_labels.append('PLAYER')
+                    player_count += 1
                 elif _rect_frac(ii_food, x1, y1, x2, y2) >= palette.SNAKE_FOOD_MIN_FRACTION:
                     row_labels.append('FOOD')
                 elif _rect_frac(ii_power, x1, y1, x2, y2) >= palette.SNAKE_POWER_MIN_FRACTION:
@@ -158,7 +247,185 @@ class SnakeVision:
                 else:
                     row_labels.append('EMPTY')
             labels.append(row_labels)
-        return SnakeRawFrame(board, labels, self._frame_counter)
+
+        # 定位蛇头：优先双眼；双眼被遮挡时单眼兜底；开局连单眼都没有时按端点色相兜底
+        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state)
+        if obs is None:
+            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state)
+        if obs is None and prev_state is None:
+            obs = self._fallback_initial_head(hsv_crop, player_mask, board, labels, bx1, by1)
+
+        return SnakeRawFrame(
+            board=board,
+            labels=labels,
+            frame_id=self._frame_counter,
+            head_cell=(obs.row, obs.col) if obs is not None else None,
+            head_pos=(obs.x, obs.y) if obs is not None else None,
+            head_dir=obs.direction if obs is not None else None,
+            eyes_detected=bool(obs is not None and obs.by_eyes),
+            player_cell_count=player_count,
+        )
+
+    # ------------------------------------------------------------ 眼睛/蛇头检测
+    def _eye_blobs(self, rgb: MatLike, board: GridBoard) -> list[tuple[float, float, int]]:
+        """返回棋盘区域内的白色小连通域 [(cx, cy, area)]，坐标为棋盘裁剪区域局部像素。"""
+        frame_h, frame_w = rgb.shape[:2]
+        x1 = max(0, min(frame_w, board.x1))
+        y1 = max(0, min(frame_h, board.y1))
+        x2 = max(0, min(frame_w, board.x2))
+        y2 = max(0, min(frame_h, board.y2))
+        if x2 <= x1 or y2 <= y1:
+            return []
+        crop = rgb[y1:y2, x1:x2]
+        if crop.ndim != 3 or crop.shape[2] < 3:
+            return []
+        arr = crop.astype(np.int16)
+        lo = palette.SNAKE_EYE_RGB_LO
+        white = (
+            (arr[:, :, 0] >= lo[0])
+            & (arr[:, :, 1] >= lo[1])
+            & (arr[:, :, 2] >= lo[2])
+        ).astype(np.uint8) * 255
+        num, _, stats, centroids = cv2.connectedComponentsWithStats(white, connectivity=8)
+        cell_area = max(1.0, board.cell_w * board.cell_h)
+        min_area = max(3, int(round(palette.SNAKE_EYE_AREA_MIN_RATIO * cell_area)))
+        max_area = max(min_area + 2, int(round(palette.SNAKE_EYE_AREA_MAX_RATIO * cell_area)))
+        max_dim = max(4.0, palette.SNAKE_EYE_MAX_DIM_RATIO * min(board.cell_w, board.cell_h))
+        out: list[tuple[float, float, int]] = []
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            w = int(stats[i, cv2.CC_STAT_WIDTH])
+            h = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area < min_area or area > max_area:
+                continue
+            if w > max_dim or h > max_dim:
+                continue
+            cx, cy = centroids[i]
+            out.append((float(cx), float(cy), area))
+        return out
+
+    def _detect_head_by_eyes(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
+                             prev_state: SnakeState | None) -> _HeadObs | None:
+        eyes = self._eye_blobs(rgb, board)
+        if len(eyes) < 2:
+            return None
+        cell_w, cell_h = board.cell_w, board.cell_h
+        gap_min = palette.SNAKE_EYE_GAP_MIN_RATIO
+        gap_max = palette.SNAKE_EYE_GAP_MAX_RATIO
+        prev_cell = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
+        best_score = -1e18
+        best: _HeadObs | None = None
+        for i in range(len(eyes)):
+            ax, ay, a_area = eyes[i]
+            for j in range(i + 1, len(eyes)):
+                bx, by, b_area = eyes[j]
+                ux = abs(ax - bx) / cell_w
+                uy = abs(ay - by) / cell_h
+                minor = min(ux, uy)
+                major = max(ux, uy)
+                if minor > palette.SNAKE_EYE_ALIGN_RATIO:
+                    continue
+                if major < gap_min or major > gap_max:
+                    continue
+                mx = (ax + bx) / 2.0
+                my = (ay + by) / 2.0
+                gx = mx / cell_w - 0.5
+                gy = my / cell_h - 0.5
+                col = _round_half_up(gx)
+                row = _round_half_up(gy)
+                if not board.in_bounds(row, col):
+                    continue
+                if labels[row][col] != 'PLAYER':
+                    continue
+                # 蛇头是蛇身路径端点；可排除浮字/光斑落在蛇身中段的误配
+                if _player_neighbor_count(labels, row, col) != 1:
+                    continue
+                # 双眼水平排列→朝上/下；垂直排列→朝左/右
+                allowed = (0, 2) if ux > uy else (1, 3)
+                direction = _direction_from_neck(labels, row, col, allowed, prev_state)
+                if direction is None:
+                    continue
+                dr, dc = DIR_VEC[direction]
+                px = gx - palette.SNAKE_EYE_FORWARD_BIAS * dc
+                py = gy - palette.SNAKE_EYE_FORWARD_BIAS * dr
+                if (_round_half_up(py), _round_half_up(px)) != (row, col):
+                    px, py = gx, gy
+
+                score = min(a_area, b_area) * 0.01 - minor * 8.0
+                if prev_cell is not None:
+                    score -= (abs(row - prev_cell[0]) + abs(col - prev_cell[1])) * 1.5
+                if prev_state is not None and prev_state.direction == direction:
+                    score += 0.35
+                if score > best_score:
+                    best_score = score
+                    best = _HeadObs(row, col, px, py, direction, by_eyes=True)
+        return best
+
+    def _detect_head_by_single_eye(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
+                                   prev_state: SnakeState | None) -> _HeadObs | None:
+        """一帧只识别到一只眼睛（另一只被描边/特效遮挡）时的兜底。"""
+        eyes = self._eye_blobs(rgb, board)
+        if not eyes:
+            return None
+        cell_w, cell_h = board.cell_w, board.cell_h
+        prev_cell = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
+        best_score = -1e18
+        best: _HeadObs | None = None
+        for ex, ey, area in eyes:
+            gx = ex / cell_w - 0.5
+            gy = ey / cell_h - 0.5
+            col = _round_half_up(gx)
+            row = _round_half_up(gy)
+            if not board.in_bounds(row, col):
+                continue
+            if labels[row][col] != 'PLAYER':
+                continue
+            if _player_neighbor_count(labels, row, col) != 1:
+                continue
+            direction = _direction_from_neck(labels, row, col, (0, 1, 2, 3), prev_state)
+            if direction is None:
+                continue
+            score = area * 0.01
+            if prev_cell is not None:
+                score -= (abs(row - prev_cell[0]) + abs(col - prev_cell[1])) * 1.5
+            if prev_state is not None and prev_state.direction == direction:
+                score += 0.35
+            if score > best_score:
+                best_score = score
+                # 单眼无法精确估算领先偏移，连续坐标退回格中心
+                best = _HeadObs(row, col, float(col), float(row), direction, by_eyes=True)
+        return best
+
+    def _fallback_initial_head(self, hsv_crop: MatLike, player_mask: np.ndarray, board: GridBoard,
+                               labels: list[list[str]], offset_x: int, offset_y: int) -> _HeadObs | None:
+        """开局没有任何眼睛可见时的最后兜底：取色相最偏红的蛇身端点作蛇头。"""
+        cells = [(r, c) for r in range(board.rows) for c in range(board.cols) if labels[r][c] == 'PLAYER']
+        endpoints = [p for p in cells if _player_neighbor_count(labels, p[0], p[1]) <= 1]
+        if not endpoints:
+            return None
+        crop_h, crop_w = hsv_crop.shape[:2]
+        best: tuple[float, tuple[int, int], int] | None = None
+        for r, c in endpoints:
+            x1, y1, x2, y2 = board.cell_rect(r, c, margin=0.10)
+            x1, y1 = max(0, min(crop_w, x1 - offset_x)), max(0, min(crop_h, y1 - offset_y))
+            x2, y2 = max(0, min(crop_w, x2 - offset_x)), max(0, min(crop_h, y2 - offset_y))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            sub_mask = player_mask[y1:y2, x1:x2] > 0
+            if not np.any(sub_mask):
+                continue
+            sub_h = hsv_crop[y1:y2, x1:x2, 0][sub_mask].astype(np.float32)
+            # 蛇头更偏红（H 更小）；橙黄身体 H 更大
+            mean_h = float(np.mean(sub_h))
+            direction = _direction_from_neck(labels, r, c, (0, 1, 2, 3), None)
+            if direction is None:
+                continue
+            if best is None or mean_h < best[0]:
+                best = (mean_h, (r, c), direction)
+        if best is None:
+            return None
+        (r, c) = best[1]
+        return _HeadObs(r, c, float(c), float(r), best[2], by_eyes=False)
 
     # ------------------------------------------------------------ 状态构建
     def build_state(self, raw: SnakeRawFrame, prev_state: SnakeState | None = None) -> SnakeState | None:
@@ -171,48 +438,75 @@ class SnakeVision:
             for c in range(board.cols):
                 if raw.labels[r][c] == 'PLAYER':
                     player_cells.add((r, c))
+        prev_head = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
+
+        if raw.head_cell is not None and board.in_bounds(raw.head_cell[0], raw.head_cell[1]):
+            head = raw.head_cell
+            # 眼睛已证明该格是蛇头；即使橙色采样临界漏判也补进蛇身
+            player_cells.add(head)
+        else:
+            if not player_cells:
+                return None
+            endpoints = [p for p in player_cells if self._neighbor_count(p, player_cells) <= 1]
+            pool = endpoints if endpoints else list(player_cells)
+            if prev_head is None:
+                return None  # 无历史可参考时，必须由眼睛确认蛇头，避免把尾巴当蛇头反向撞死
+            head = min(pool, key=lambda p: abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]))
+
         if len(player_cells) < 2:
             return None
 
-        # 头选择：结合上一帧蛇头连续性
-        prev_head = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
-        endpoints = [p for p in player_cells if self._neighbor_count(p, player_cells) <= 1]
-        pool = endpoints if endpoints else list(player_cells)
-        if prev_head is not None:
-            head = min(pool, key=lambda p: abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]))
-        else:
-            # 单机开局：玩家蛇位于底部中央、朝上，蛇头是纵向端点中最靠上的那个
-            head = min(pool, key=lambda p: (p[0], p[1]))
+        # 朝向：眼睛检测给出的朝向优先
+        direction: int | None = raw.head_dir
+        if direction is None:
+            direction = None
+            if prev_state is not None:
+                direction = int(prev_state.direction)
+                if prev_head is not None and head != prev_head:
+                    delta = (head[0] - prev_head[0], head[1] - prev_head[1])
+                    if delta in DIR_VEC:
+                        direction = DIR_VEC.index(delta)
+            if direction is None:
+                nbrs = self._player_neighbors(head, player_cells)
+                if len(nbrs) == 1:
+                    delta = (head[0] - nbrs[0][0], head[1] - nbrs[0][1])
+                    if delta in DIR_VEC:
+                        direction = DIR_VEC.index(delta)
+            if direction is None:
+                direction = int(prev_state.direction) if prev_state is not None else 0
 
-        # 蛇身顺序：从蛇头在玩家格内沿四邻接一路串下去
+        # 蛇身顺序：从蛇头在玩家格内沿四邻接串下去（优先直行，避免相邻自贴时走岔）
         body: list[tuple[int, int]] = [head]
-        visited = {head}
+        visited: set[tuple[int, int]] = {head}
         cur = head
+        prev = None
         while True:
-            nxt = None
-            for dr, dc in DIR_VEC:
+            candidates: list[tuple[int, int]] = []
+            for d in range(4):
+                dr, dc = DIR_VEC[d]
                 nb = (cur[0] + dr, cur[1] + dc)
                 if nb in player_cells and nb not in visited:
-                    nxt = nb
-                    break
-            if nxt is None:
+                    candidates.append(nb)
+            if not candidates:
                 break
-            visited.add(nxt)
-            body.append(nxt)
-            cur = nxt
-
-        # 方向：优先用相邻两帧蛇头位移判断；蛇头未移动（同格）时用身体朝向
-        direction = int(DIR_VEC.index((-1, 0)))  # 默认朝上（开局朝向）
-        if prev_state is not None:
-            direction = int(prev_state.direction)
-            if prev_head is not None:
-                delta = (head[0] - prev_head[0], head[1] - prev_head[1])
-                if delta in DIR_VEC:
-                    direction = DIR_VEC.index(delta)
-        if len(body) >= 2 and (prev_head is None or head == prev_head):
-            delta = (body[0][0] - body[1][0], body[0][1] - body[1][1])
-            if delta in DIR_VEC:
-                direction = DIR_VEC.index(delta)
+            if len(candidates) > 1 and prev is None:
+                # 蛇头第一步必须沿「头-颈」方向走
+                dr, dc = DIR_VEC[int(direction)]
+                neck = (cur[0] - dr, cur[1] - dc)
+                pick = neck if neck in candidates else candidates[0]
+            elif len(candidates) > 1 and prev is not None:
+                straight = (cur[0] - prev[0], cur[1] - prev[1])
+                pick = candidates[0]
+                for nb in candidates:
+                    if (nb[0] - cur[0], nb[1] - cur[1]) == straight:
+                        pick = nb
+                        break
+            else:
+                pick = candidates[0]
+            body.append(pick)
+            visited.add(pick)
+            prev = cur
+            cur = pick
 
         grid = [[CELL_EMPTY] * board.cols for _ in range(board.rows)]
         for r in range(board.rows):
@@ -229,16 +523,29 @@ class SnakeVision:
                 else:
                     grid[r][c] = CELL_EMPTY
 
+        head_pos = raw.head_pos
+        if head_pos is None:
+            head_pos = (float(head[1]), float(head[0]))
         return SnakeState(
             rows=board.rows,
             cols=board.cols,
             grid=grid,
             player_body=body,
             direction=int(direction),
-            invincible=False,  # 无敌状态由操作层按画面特征处理；这里保守按非无敌规划
+            invincible=False,  # 无敌状态后续按画面特征处理；这里保守按非无敌规划
             length=max(1, len(player_cells)),
             frame_id=raw.frame_id,
+            head_pos=(float(head_pos[0]), float(head_pos[1])),
         )
+
+    @staticmethod
+    def _player_neighbors(pos: tuple[int, int], cells: set[tuple[int, int]]) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        for dr, dc in DIR_VEC:
+            nb = (pos[0] + dr, pos[1] + dc)
+            if nb in cells:
+                out.append(nb)
+        return out
 
     @staticmethod
     def _neighbor_count(pos: tuple[int, int], cells: set[tuple[int, int]]) -> int:
@@ -247,6 +554,48 @@ class SnakeVision:
             if (pos[0] + dr, pos[1] + dc) in cells:
                 cnt += 1
         return cnt
+
+
+def _round_half_up(v: float) -> int:
+    return int(math.floor(v + 0.5))
+
+
+def _player_neighbor_count(labels: list[list[str]], r: int, c: int) -> int:
+    rows = len(labels)
+    cols = len(labels[0]) if rows else 0
+    cnt = 0
+    for dr, dc in DIR_VEC:
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < rows and 0 <= nc < cols and labels[nr][nc] == 'PLAYER':
+            cnt += 1
+    return cnt
+
+
+def _direction_from_neck(labels: list[list[str]], r: int, c: int, allowed: tuple[int, ...],
+                         prev_state: SnakeState | None) -> int | None:
+    """由「邻接蛇身格（脖子）在蛇头反方向」推出蛇头朝向。"""
+    rows = len(labels)
+    cols = len(labels[0]) if rows else 0
+    cands: list[int] = []
+    for d in allowed:
+        dr, dc = DIR_VEC[d]
+        nr, nc = r - dr, c - dc
+        if 0 <= nr < rows and 0 <= nc < cols and labels[nr][nc] == 'PLAYER':
+            cands.append(d)
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    if prev_state is not None:
+        if prev_state.player_body:
+            ph = prev_state.player_body[0]
+            for d in cands:
+                dr, dc = DIR_VEC[d]
+                if (r - dr, c - dc) == ph:
+                    return d
+        if prev_state.direction in cands:
+            return int(prev_state.direction)
+    return cands[0]
 
 
 def _grid_periodicity(profile: np.ndarray, pitch: float) -> float:

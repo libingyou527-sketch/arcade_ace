@@ -1,4 +1,4 @@
-"""蛇对蛇操作：等待棋盘 → 实时视觉解析 + SnakeBrain 决策 + 边沿按键 → 结算识别。"""
+"""蛇对蛇操作：高频逐帧闭环（白眼追踪蛇头 → 连续坐标判断相位 → 及时转向 → 结算识别）。"""
 
 from __future__ import annotations
 
@@ -12,32 +12,38 @@ from one_dragon.utils.log_utils import log
 
 from .. import const
 from ..core.frame_reader import save_debug_frame
-from ..vision.snake_vision import SnakeVision
+from ..vision.snake_vision import SnakeRawFrame, SnakeVision
 from .base import BaseArcadeGameOp, find_word_pos, ocr_words_with_pos
 from .score_parse import extract_score_from_words, has_any_keyword
-from .snake_brain import DIR_NAMES, SnakeAction, SnakeBrain, SnakeState
+from .snake_brain import DIR_NAMES, DIR_VEC, OPPOSITE, SnakeAction, SnakeBrain, SnakeState
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
-# 结算/继续提示关键词（避免使用「返回」：游戏内左下角常驻 ESC 返回提示，不是按钮）
+# 结算画面关键词（避免使用「返回」：游戏内左下角常驻 ESC 返回提示，不是按钮）
 END_WORDS: tuple[str, ...] = (
-    '点击空白处', '任意键继续', '本局成绩', '本次成绩', '最佳成绩', '最好成绩',
-    '再来一次', '本局得分', '挑战结束', '游戏结束', '成绩',
+    '本局成绩', '本次成绩', '本次分数', '本局分数', '最佳成绩', '最好成绩',
+    '再次挑战', '点击空白处', '任意键继续', '本局得分', '挑战结束', '游戏结束',
 )
-# 开局/过场若出现「点击空白处继续」类提示，先点掉再等待棋盘
+# 开局/过场若出现「点击空白处继续/任意键继续」提示，先处理掉再等待棋盘
 CONTINUE_WORDS: tuple[str, ...] = ('点击空白处继续', '点击空白处', '任意键继续')
-# 玩家蛇/棋盘消失后：持续这么久才开始 OCR 判定是否结算
-LOST_CHECK_DELAY_S = 0.5
-LOST_OCR_INTERVAL_S = 0.7
-# 画面持续无法识别玩家蛇的最大容忍时长，超过则按失败结束本局（不当作正常结算）
-LOST_FAIL_SECONDS = 12.0
-# 等待棋盘与玩家蛇出现的最大时长
-LOAD_TIMEOUT_SECONDS = 45.0
+# 结算成绩行所在区域（1920×1080 基准，按实际截图分辨率缩放）
+RESULT_SCORE_ROI: tuple[int, int, int, int] = (620, 505, 1340, 640)
+
+LOST_CHECK_DELAY_S = 0.35      # 丢失画面持续这么久后才开始 OCR 排查结算
+LOST_OCR_INTERVAL_S = 0.55     # 丢失期间 OCR 结算的间隔
+LOST_FAIL_SECONDS = 15.0       # 持续无法识别玩家蛇的最长容忍时间
+LOAD_TIMEOUT_SECONDS = 45.0    # 等待棋盘与玩家蛇出现的最大时长
+START_TIMEOUT_S = 8.0          # 按下启动方向后仍未观察到移动的最长时间
+
+START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
+TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（等画面反映上次输入）
+SAME_CELL_TURN_COOLDOWN_S = 0.16  # 同一格内重复发送转向的最小间隔
+TURN_PHASE_MIN = -0.32         # 蛇头沿当前方向越过格中心前 0.32 格后才允许转向（刚进格先等待）
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
-    """蛇对蛇一局：等待棋盘 → 逐帧解析橙色玩家蛇 → 决策转向/加速 → 结算识别。"""
+    """蛇对蛇一局：逐帧解析棋盘/橙色蛇身/白色眼睛 → 实时决策转向/加速 → 结算识别。"""
 
     def __init__(self, ctx: ZContext, config: Any) -> None:
         super().__init__(
@@ -55,10 +61,26 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self.brain: SnakeBrain = SnakeBrain(str(getattr(config, 'snake_profile', 'balanced')))
         self._playing: bool = False
         self._prev_state: SnakeState | None = None
-        self._last_decided_head: tuple[int, int] | None = None
+
+        # 启动/移动状态
+        self._play_started_at: float = 0.0
+        self._moving: bool = False
+        self._start_cell: tuple[int, int] | None = None
+        self._start_pos: tuple[float, float] | None = None
+        self._last_input_at: float = -1e9
+        self._last_input_cell: tuple[int, int] | None = None
+        self._last_input_dir: int | None = None
+        self._boost_down: bool = False
+
+        # 丢帧/结算状态
         self._lost_since: float = 0.0
         self._next_ocr_at: float = 0.0
+        self._next_continue_at: float = 0.0
         self._debug_flags: set[str] = set()
+        self._frame_count: int = 0
+        self._state_frames: int = 0
+        self._last_status_log_at: float = 0.0
+        self._hud_missing_since: float = 0.0
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -73,55 +95,98 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 return self.finish(False, 'no_frame')
             return self.tick_wait()
 
-        now = time.time()
+        now = time.monotonic()
+        self._frame_count += 1
         if not self._playing:
             return self._wait_board(screen, now)
         return self._play_step(screen, now)
 
     # ------------------------------------------------------------ 等待开局
     def _wait_board(self, screen: Any, now: float) -> OperationRoundResult:
-        raw = self.vision.analyze(screen)
+        raw = self.vision.analyze(screen, None)
         state = self.vision.build_state(raw, None) if raw.ok else None
-        if state is None:
+        # 开局必须由白色眼睛确认蛇头与朝向（不能猜「上」，否则可能反向撞死）
+        if state is None or raw.head_dir is None:
             if self.elapsed() > LOAD_TIMEOUT_SECONDS:
-                log.warning('蛇对蛇：等待棋盘与玩家蛇出现超时（%.1fs）', self.elapsed())
+                log.warning('蛇对蛇：等待棋盘与玩家蛇出现超时（%.1fs，棋盘=%s，蛇身格=%d）',
+                            self.elapsed(), raw.board is not None, raw.player_cell_count)
                 return self.finish(False, 'load_timeout')
-            if now >= self._next_ocr_at:
-                self._next_ocr_at = now + 1.0
+            if now >= self._next_continue_at:
+                self._next_continue_at = now + 1.0
                 words = ocr_words_with_pos(self.ctx, screen)
                 hit = find_word_pos(words, CONTINUE_WORDS)
                 if hit is not None:
-                    log.info('蛇对蛇：点击「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
-                    self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
-                    time.sleep(0.6)
+                    self._handle_continue(hit)
             return self.tick_wait()
 
-        # 首次识别到棋盘 + 玩家蛇：进入游玩阶段并立即发出第一个方向键（启动蛇的移动）
+        # 首次识别到棋盘 + 玩家蛇头：进入游玩阶段并立即点按当前朝向启动移动
         self._playing = True
         self._prev_state = state
-        self._last_decided_head = state.player_body[0]
+        self._moving = False
+        self._start_cell = state.player_body[0]
+        self._start_pos = state.head_pos
+        self._play_started_at = now
+        self._last_input_at = -1e9
+        self._last_input_cell = None
+        self._last_input_dir = None
         self._lost_since = 0.0
-        self._save_debug_once(screen, 'snake_board')
-        log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 方向=%s',
-                 state.cols, state.rows, len(state.player_body), DIR_NAMES[state.direction])
-        action = self.brain.decide(state)
-        self._apply_action(action, initial_dir=state.direction)
+        self._last_status_log_at = now
+        self._save_debug_once(screen, 'snake_board', force=False)
+        log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 蛇头=%s 朝向=%s 眼睛=%s',
+                 state.cols, state.rows, len(state.player_body), _fmt_cell(state.player_body[0]),
+                 DIR_NAMES[state.direction], raw.eyes_detected)
+        self._control(state, now)
         return self.tick_wait()
 
-    # ------------------------------------------------------------ 游玩中
+    # ------------------------------------------------------------ 游玩中（逐帧闭环）
     def _play_step(self, screen: Any, now: float) -> OperationRoundResult:
-        raw = self.vision.analyze(screen)
-        state = self.vision.build_state(raw, self._prev_state) if raw.ok else None
-        if state is None:
-            return self._on_state_lost(screen, now)
+        # 顶部计分板消失持续 0.3s 即视为对局已结束（即使青色结算面板被误检成棋盘也能兜住）
+        if SnakeVision.hud_playing(screen):
+            self._hud_missing_since = 0.0
+        elif self._hud_missing_since <= 0:
+            self._hud_missing_since = now
 
-        self._lost_since = 0.0
+        # 长时间丢失时不再用旧的上一帧状态参与蛇头配对打分，直接靠眼睛重新捕获
+        ref_state = self._prev_state if self._lost_since <= 0 else None
+        raw = self.vision.analyze(screen, ref_state)
+        state = self.vision.build_state(raw, ref_state) if raw.ok else None
+        hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
+        if state is None or hud_gone:
+            return self._on_state_lost(screen, now, raw, '计分板消失' if hud_gone and state is not None else None)
+
+        if self._lost_since > 0:
+            log.info('蛇对蛇：画面恢复（丢失 %.2fs，第 %d 帧重新捕获蛇头 %s）',
+                     now - self._lost_since, self._state_frames, _fmt_cell(state.player_body[0]))
+            self._lost_since = 0.0
+            self._next_ocr_at = 0.0
+        self._state_frames += 1
         self._prev_state = state
+
         head = state.player_body[0]
-        if head != self._last_decided_head:
-            self._last_decided_head = head
-            action = self.brain.decide(state)
-            self._apply_action(action)
+        if not self._moving:
+            moved_cell = head != self._start_cell
+            moved_pos = self._pos_distance(state.head_pos, self._start_pos) >= 0.35
+            if moved_cell or moved_pos:
+                self._moving = True
+                log.info('蛇对蛇：已检测到移动（%.2fs），蛇头=%s 朝向=%s，进入逐帧转向（帧间隔约 %.0fms）',
+                         now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
+                         self.tick_interval * 1000.0)
+
+        self._control(state, now)
+
+        if not self._moving and (now - self._play_started_at) >= START_TIMEOUT_S:
+            end = self._check_end_screen(screen)
+            if end is not None:
+                return end
+            log.warning('蛇对蛇：按键 %.1fs 后蛇仍未移动（朝向=%s），结束本局；请检查游戏窗口焦点与 WASD 键位配置',
+                        START_TIMEOUT_S, DIR_NAMES[state.direction])
+            return self.finish(False, 'not_moving')
+
+        if now - self._last_status_log_at >= 2.0:
+            self._last_status_log_at = now
+            log.debug('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 移动=%s 帧=%d/%d',
+                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
+                      len(state.player_body), self._moving, self._state_frames, self._frame_count)
 
         if self.timed_out():
             end = self._check_end_screen(screen)
@@ -130,10 +195,84 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return self.finish(True, 'timeout', score=0)
         return self.tick_wait()
 
-    def _on_state_lost(self, screen: Any, now: float) -> OperationRoundResult:
+    # ------------------------------------------------------------ 逐帧控制
+    def _control(self, state: SnakeState, now: float) -> None:
+        """每一帧都调用：未启动时反复点当前朝向；已移动后按蛇头相位决策转向。"""
+        head_r, head_c = state.player_body[0]
+        cur_dir = int(state.direction)
+
+        if not self._moving:
+            if now - self._last_input_at >= START_TAP_INTERVAL_S:
+                first = self._last_input_at < 0
+                self._send_direction(cur_dir, head_r, head_c, now)
+                if first:
+                    log.info('蛇对蛇：按 %s 启动移动（蛇头 %s，朝向=%s）',
+                             DIR_NAMES[cur_dir].upper(), _fmt_cell((head_r, head_c)), DIR_NAMES[cur_dir])
+                else:
+                    log.debug('蛇对蛇：等待蛇移动，再次点按 %s', DIR_NAMES[cur_dir].upper())
+            return
+
+        action: SnakeAction = self.brain.decide(state)
+        desired = int(action.turn_to) if action.turn_to is not None else cur_dir
+        self._apply_boost(bool(action.boost))
+
+        if desired == cur_dir:
+            return
+        if desired == OPPOSITE[cur_dir]:
+            return  # 视觉异常时的保护：绝不反向
+
+        if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
+            return
+        if self._last_input_cell == (head_r, head_c) and (now - self._last_input_at) < SAME_CELL_TURN_COOLDOWN_S:
+            return
+
+        # 蛇头在格内的前进相位（+0.5 表示即将离开本格，-0.5 表示刚进入本格）
+        head_pos = state.head_pos or (float(head_c), float(head_r))
+        cur_dr, cur_dc = DIR_VEC[cur_dir]
+        phase = (head_pos[0] - head_c) * cur_dc + (head_pos[1] - head_r) * cur_dr
+        if phase < TURN_PHASE_MIN:
+            return
+
+        self._send_direction(desired, head_r, head_c, now)
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f）',
+                 now - self._play_started_at, head_r, head_c,
+                 DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
+                 len(state.player_body), phase)
+
+    def _send_direction(self, direction: int, head_r: int, head_c: int, now: float) -> None:
+        self.tap_dir(DIR_NAMES[direction])
+        self._last_input_at = now
+        self._last_input_cell = (head_r, head_c)
+        self._last_input_dir = int(direction)
+
+    def _apply_boost(self, boost: bool) -> None:
+        attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
+        try:
+            if boost and not self._boost_down:
+                self.driver.key_down(attack_key)
+                self._boost_down = True
+            elif not boost and self._boost_down:
+                self.driver.key_up(attack_key)
+                self._boost_down = False
+        except Exception:
+            log.error('蛇对蛇：切换加速键失败', exc_info=True)
+
+    # ------------------------------------------------------------ 丢帧/结算
+    def _on_state_lost(self, screen: Any, now: float, raw: SnakeRawFrame,
+                       forced_reason: str | None = None) -> OperationRoundResult:
         if self._lost_since <= 0:
             self._lost_since = now
-            log.info('蛇对蛇：画面中暂时丢失玩家蛇，等待恢复或结算')
+            self._release_boost()
+            if forced_reason is not None:
+                reason = forced_reason
+            elif raw.board is None:
+                reason = '未检测到棋盘'
+            elif raw.player_cell_count < 2:
+                reason = f'玩家蛇身格数不足({raw.player_cell_count})'
+            else:
+                reason = '未确认蛇头朝向（白色眼睛/蛇身端点均未匹配）'
+            log.info('蛇对蛇：画面中暂时丢失玩家蛇（%s），等待恢复或结算', reason)
+            self._save_debug_once(screen, 'snake_lost', force=True)
         lost_for = now - self._lost_since
 
         # 丢失持续一小段时间后才做结算 OCR（可能是特效/闪烁/过场）
@@ -157,21 +296,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return self.finish(True, 'timeout', score=0)
         return self.tick_wait()
 
-    # ------------------------------------------------------------ 辅助
-    def _apply_action(self, action: SnakeAction, initial_dir: int | None = None) -> None:
-        direction = action.turn_to
-        if direction is None and initial_dir is not None:
-            direction = initial_dir
-        if direction is not None and 0 <= direction < len(DIR_NAMES):
-            self.tap_dir(DIR_NAMES[direction])
-        attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
-        try:
-            if action.boost:
-                self.driver.key_down(attack_key)
-            else:
+    def _release_boost(self) -> None:
+        if self._boost_down:
+            try:
+                attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
                 self.driver.key_up(attack_key)
-        except Exception:
-            log.error('蛇对蛇：切换加速键失败', exc_info=True)
+            except Exception:
+                log.error('蛇对蛇：松开加速键失败', exc_info=True)
+            self._boost_down = False
 
     def _check_end_screen(self, screen: Any) -> OperationRoundResult | None:
         """OCR 检测真正的结算画面；命中才结束本局并解析成绩。"""
@@ -182,14 +314,67 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if not has_any_keyword(texts, END_WORDS):
             return None
         score = extract_score_from_words(words)
-        self._save_debug_once(screen, 'snake_end')
+        roi_words: list[tuple[str, float, float]] = []
+        if score <= 0:
+            # 结算成绩行单独再 OCR 一次（整屏 OCR 偶尔漏读艺术字/数字）
+            roi = self._scaled_roi(screen, RESULT_SCORE_ROI)
+            roi_words = ocr_words_with_pos(self.ctx, screen, roi=roi)
+            score2 = extract_score_from_words(roi_words)
+            if score2 > 0:
+                score = score2
+        log.info('蛇对蛇：结算 OCR 词 %s；成绩区词 %s',
+                 _fmt_words(words), _fmt_words(roi_words))
+        self._save_debug_once(screen, 'snake_end', force=False)
         log.info('蛇对蛇：识别到结算画面，本局得分=%d', score)
         return self.finish(True, 'ended', score=score)
 
-    def _save_debug_once(self, screen: Any, name: str) -> None:
+    # ------------------------------------------------------------ 辅助
+    def _handle_continue(self, hit: tuple[str, float, float]) -> None:
+        text, cx, cy = hit
+        if '任意键' in text:
+            log.info('蛇对蛇：按空格处理「%s」', text)
+            try:
+                self.driver.tap('space')
+            except Exception:
+                log.error('蛇对蛇：按空格失败', exc_info=True)
+        else:
+            log.info('蛇对蛇：点击「%s」(%d, %d)', text, int(cx), int(cy))
+            self.ctx.controller.click(Point(int(cx), int(cy)))
+        time.sleep(0.5)
+
+    def _save_debug_once(self, screen: Any, name: str, force: bool = False) -> None:
         if name in self._debug_flags:
             return
-        if not bool(getattr(self.config, 'debug_save_frames', False)):
+        if not force and not bool(getattr(self.config, 'debug_save_frames', False)):
             return
         self._debug_flags.add(name)
         save_debug_frame(self.ctx, screen, name)
+
+    @staticmethod
+    def _scaled_roi(screen: Any, roi: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        try:
+            h, w = screen.shape[:2]
+        except Exception:
+            return roi
+        sx = float(w) / 1920.0
+        sy = float(h) / 1080.0
+        x1, y1, x2, y2 = roi
+        return (int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy))
+
+    @staticmethod
+    def _pos_distance(a: tuple[float, float] | None, b: tuple[float, float] | None) -> float:
+        if a is None or b is None:
+            return 0.0
+        return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _fmt_cell(cell: tuple[int, int]) -> str:
+    return f'({cell[0]},{cell[1]})'
+
+
+def _fmt_words(words: list[tuple[str, float, float]], limit: int = 40) -> str:
+    if not words:
+        return '[]'
+    texts = [str(t) for t, _, _ in words[:limit]]
+    more = '' if len(words) <= limit else f'...(+{len(words) - limit})'
+    return '[' + ' | '.join(texts) + ']' + more

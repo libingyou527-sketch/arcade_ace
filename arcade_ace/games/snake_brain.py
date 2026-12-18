@@ -62,6 +62,8 @@ class SnakeState:
     invincible: bool = False
     length: int = 0
     frame_id: int = 0
+    # 连续蛇头坐标（x=列, y=行，格子中心为整数）；视觉层由白色眼睛还原，供操作层判断转向时机
+    head_pos: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         if self.length <= 0:

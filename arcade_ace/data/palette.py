@@ -19,6 +19,14 @@ OCCUPIED_FRACTION = 0.22
 # ============================================================ 蛇对蛇
 # 棋盘底色：青蓝色高饱和高亮（中心有浅色高光但色相仍在青蓝区间）
 SNAKE_BOARD_HSV: HSV = ((80, 80, 110), (105, 255, 255))
+# 肉眼/棋盘短暂被特效遮挡时，沿用上一次棋盘定位的最长时间（秒）
+SNAKE_BOARD_CACHE_SECONDS = 0.8
+# 对局中顶部计分板区域（1920×1080 基准）：深色底 + 青色数码管数字，用于区分对局与结算画面
+SNAKE_HUD_ROI: tuple[int, int, int, int] = (490, 46, 1428, 123)
+SNAKE_HUD_INK_RGB = ((0, 138, 145), (112, 255, 255))   # (r_lo,g_lo,b_lo),(r_hi,g_hi,b_hi)
+SNAKE_HUD_DARK_RGB = ((0, 0, 0), (55, 85, 95))
+SNAKE_HUD_INK_MIN_RATIO = 0.05
+SNAKE_HUD_DARK_MIN_RATIO = 0.42
 # 棋盘最小面积占整屏比例（低于此值视为误检）
 SNAKE_BOARD_MIN_AREA_RATIO = 0.28
 # 棋盘外接框的几何校验（归一化比例，按真机 1920×1080 实测：x≈0.25~0.75、y≈0.18~0.98）
@@ -37,6 +45,24 @@ SNAKE_CELL_MARGIN = 0.18
 
 # 单人模式玩家蛇：橙色（实测 HSV H≈4~15, S≈210~253, V≈248~255）
 SNAKE_PLAYER_HSV: HSV = ((3, 150, 170), (18, 255, 255))
+# 玩家蛇 RGB 辅助门槛：排除红色敌蛇（G 很低）、黄色敌蛇/金豆（G 很高）与粉色敌蛇（B 高）
+SNAKE_PLAYER_RGB_MIN_R = 170
+SNAKE_PLAYER_RGB_MIN_G = 35
+SNAKE_PLAYER_RGB_MAX_G = 170
+SNAKE_PLAYER_RGB_MAX_B = 170
+SNAKE_PLAYER_RGB_MIN_RG = 55
+# 玩家蛇白色眼睛（参考实测 RGB≈(255,245,236) / (254,243,215)）
+SNAKE_EYE_RGB_LO = (212, 198, 188)
+# 眼睛连通域面积 = cell 面积 × 比例；宽高上限 = cell 尺寸 × 比例
+SNAKE_EYE_AREA_MIN_RATIO = 0.006
+SNAKE_EYE_AREA_MAX_RATIO = 0.11
+SNAKE_EYE_MAX_DIM_RATIO = 0.55
+# 双眼间距（按格归一化）：沿行进方向的法线方向排布，短边几乎对齐
+SNAKE_EYE_GAP_MIN_RATIO = 0.24
+SNAKE_EYE_GAP_MAX_RATIO = 0.60
+SNAKE_EYE_ALIGN_RATIO = 0.11
+# 眼睛位置比格中心靠前约 0.12 格，用于还原连续蛇头坐标（控制转向时机）
+SNAKE_EYE_FORWARD_BIAS = 0.12
 # 魔豆/金钻：金黄~橙黄（H≈19~38）
 SNAKE_FOOD_HSV: tuple[HSV, ...] = (
     ((19, 120, 150), (38, 255, 255)),

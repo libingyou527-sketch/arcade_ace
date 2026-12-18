@@ -41,7 +41,7 @@ AREA_SNAKE_LOADED = '蛇对蛇-加载完成'
 
 # ---------------------------------------------------------------- 运行期常量
 # 实时循环的默认节拍（秒）
-TICK_SNAKE = 0.035
+TICK_SNAKE = 0.01
 TICK_HOUNDS = 0.05
 TICK_MACH25 = 0.035
 TICK_BRIGADE_BATTLE = 0.06
