@@ -18,10 +18,13 @@ DIR_VEC: tuple[tuple[int, int], ...] = ((-1, 0), (0, 1), (1, 0), (0, -1))
 DIR_NAMES: tuple[str, ...] = ('up', 'right', 'down', 'left')
 OPPOSITE: tuple[int, ...] = (2, 3, 0, 1)
 
-PHASE_TURN_MIN = 0.42          # 允许发转向的相位下限（0=刚进格，1=即将出格）
-PHASE_TURN_MAX = 0.95          # 上限：太晚发的键可能被算到下一格
-RESYNC_MISMATCH_FRAMES = 6     # 视觉连续对不上这么多帧才硬同步（防食物/敌蛇误识别带偏）
+PHASE_TURN_MIN = 0.30          # 允许发转向的相位下限（0=刚进格，1=即将出格）
+# 上限：太晚发的键会被算到下一格（真机 15.38s 相位 0.87 才发 RIGHT，撞底墙）。提前到 0.82：
+# 视觉 t0 一般滞后半帧，模型相位偏小；再晚就只剩几十毫秒，50ms 按住发键根本来不及在边界前落地。
+PHASE_TURN_MAX = 0.82
+RESYNC_MISMATCH_FRAMES = 4     # 视觉连续对不上这么多帧才硬同步（防食物/敌蛇误识别带偏）
 MAX_ADVANCE_PER_UPDATE = 3     # 单次更新最多推进的格数（防卡顿后跳一大截）
+TRAIL_LEN = 12                 # 记住模型最近走过的格：视觉滞后在这些格上时绝不回滚
 
 
 class SnakeTracker:
@@ -38,6 +41,11 @@ class SnakeTracker:
         self._synced: bool = True
         self._rows: int = 0               # 棋盘行数（0=未知，不做边界拦截）
         self._cols: int = 0
+        # 最近走过的蛇头格（含当前格，新→旧）：视觉帧滞后时蛇头还停在这些格上，
+        # 旧版 _resync 会把它当「真相」把模型倒回上一格并清掉 pending，
+        # 真机 14.81s 就是这样倒回 (23,0) 朝 LEFT 后又发 UP，实际蛇已朝 DOWN 于 15s 撞底墙。
+        self._trail: list[tuple[int, int]] = []
+        self._blocked_frames: int = 0     # 模型顶在盘边（下一格出界）后累计的帧数
 
     # ------------------------------------------------------------ 状态
     def reset(self) -> None:
@@ -48,6 +56,8 @@ class SnakeTracker:
         self._pending = None
         self._mismatch = 0
         self._synced = True
+        self._trail = []
+        self._blocked_frames = 0
 
     @property
     def ready(self) -> bool:
@@ -97,29 +107,53 @@ class SnakeTracker:
 
         # 1) 时间推进：每过一个格周期前进 1 格，pending 转向在格边界生效
         guard = 0
+        blocked = False
         while (now - self._t0) >= self._cell_dt and guard < MAX_ADVANCE_PER_UPDATE:
             if not self._advance_one():
-                # 已经顶到盘边：不再推进，时钟对齐到当前，等视觉/结算纠正
+                # 已经顶到盘边：不再推进，时钟对齐到当前，交给紧急转向/视觉纠正
                 self._t0 = now
                 self._mismatch += 1
-                self._synced = False
-                return
+                blocked = True
+                break
             self._t0 += self._cell_dt
             guard += 1
         if (now - self._t0) > self._cell_dt * 3:
             # 明显卡顿/暂停：把时钟拉回当前，避免下一帧连跳多格
             self._t0 = now
+        if blocked:
+            self._synced = False
+            self._blocked_frames += 1
+            # 模型说自己顶在墙边，但视觉给出了另一个（不在身后轨迹里的）蛇头：
+            # 说明模型多走了一格 / 没跟上转向，连续几帧都是这样才硬同步
+            if (head != self._head and head not in self._trail and self._steps_ahead(head) is None
+                    and self._blocked_frames >= RESYNC_MISMATCH_FRAMES):
+                self._resync(head, direction, body, now)
+            return
+        self._blocked_frames = 0
 
         # 2) 视觉校正
         if head == self._head:
             self._mismatch = 0
             self._synced = True
             return
+        if head in self._trail:
+            # 视觉滞后：蛇头还停在模型刚走过的格子上（模型已前进 1 格以上）。
+            # 绝不能回滚——回滚会把刚发的 pending 一起清掉，下一帧就会对着旧朝向发反向键。
+            self._mismatch = 0
+            self._synced = False
+            return
         steps = self._steps_ahead(head)
         if steps is not None and 1 <= steps <= 2:
-            for _ in range(steps):
-                if not self._advance_one():
-                    break
+            if self._pending is not None and self._pending != self._dir:
+                # 视觉显示蛇还沿「旧方向」多走了一格：说明这次转向在游戏里还没生效（发键偏晚）。
+                # 这一格按旧方向补上，pending 继续保留到下一次格边界生效，别把转向吞掉。
+                for _ in range(steps):
+                    if not self._advance_one(apply_pending=False):
+                        break
+            else:
+                for _ in range(steps):
+                    if not self._advance_one():
+                        break
             self._t0 = now
             self._mismatch = 0
             self._synced = True
@@ -140,6 +174,8 @@ class SnakeTracker:
         self._pending = None
         self._mismatch = 0
         self._synced = True
+        self._trail = [head]
+        self._blocked_frames = 0
 
     def _resync(self, head: tuple[int, int], direction: int,
                 body: list[tuple[int, int]] | None, now: float) -> None:
@@ -158,6 +194,8 @@ class SnakeTracker:
         self._pending = None
         self._mismatch = 0
         self._synced = True
+        self._trail = [head]
+        self._blocked_frames = 0
 
     def _steps_ahead(self, head: tuple[int, int]) -> int | None:
         """视觉蛇头是否正好在模型朝向的前 1~2 格。"""
@@ -169,10 +207,10 @@ class SnakeTracker:
                 return k
         return None
 
-    def _advance_one(self) -> bool:
+    def _advance_one(self, apply_pending: bool = True) -> bool:
         if self._head is None:
             return False
-        if self._pending is not None:
+        if apply_pending and self._pending is not None:
             self._dir = self._pending
             self._pending = None
         dr, dc = DIR_VEC[self._dir]
@@ -180,9 +218,13 @@ class SnakeTracker:
         if self._rows > 0 and self._cols > 0:
             if not (0 <= new_head[0] < self._rows and 0 <= new_head[1] < self._cols):
                 # 撞墙：真机里这一下就是「蛇头顶到最上面那行还在 UP」的原因，直接拒绝推演
-                self._pending = None
+                if apply_pending:
+                    self._pending = None
                 return False
         self._head = new_head
+        self._trail.insert(0, new_head)
+        if len(self._trail) > TRAIL_LEN:
+            del self._trail[TRAIL_LEN:]
         if self._body:
             self._body = [new_head] + self._body[:-1]
         else:

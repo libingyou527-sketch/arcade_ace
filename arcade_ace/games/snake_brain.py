@@ -90,6 +90,31 @@ def _passable(cell: int) -> bool:
     return cell in (int(Cell.EMPTY), int(Cell.FOOD), int(Cell.POWER))
 
 
+def next_cell_blocked(state: SnakeState, direction: int) -> bool:
+    """沿 direction 的下一格是否「不可进入」：出界 / 障碍 / 自己身体（尾巴即将腾出的格除外）。
+
+    操作层用它判定「紧急转向」：下一格就是墙或身子时不能再等相位窗口，必须立刻发键并重复发直到生效。
+    """
+    if not state.player_body:
+        return False
+    rows, cols = state.rows, state.cols
+    hr, hc = state.player_body[0]
+    dr, dc = DIR_VEC[int(direction)]
+    nr, nc = hr + dr, hc + dc
+    if not (0 <= nr < rows and 0 <= nc < cols):
+        return True
+    if state.invincible:
+        return False          # 无敌态撞障碍只削长度不致命，不当作紧急
+    cell = int(state.grid[nr][nc])
+    if cell == int(Cell.SOLID):
+        return True
+    if cell == int(Cell.PLAYER):
+        if len(state.player_body) > 2 and (nr, nc) == state.player_body[-1]:
+            return False      # 尾巴这一拍会腾出来
+        return True
+    return False
+
+
 class SnakeBrain:
     """基于「可达空间 + 道具寻路 + 危险邻接 + 贴边环游」的贪吃蛇策略。"""
 

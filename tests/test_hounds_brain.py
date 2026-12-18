@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.hounds_brain import HoundCell, HoundsBrain, HoundsState
+from arcade_ace.games.hounds_brain import HoundCell, HoundsBrain, HoundsState, grid_hard_ratio
 
 
 def make_grid(rows: int, cols: int, default: int = int(HoundCell.EMPTY)) -> list[list[int]]:
@@ -327,6 +327,98 @@ class TestHoundsBrain(unittest.TestCase):
         action = HoundsBrain('depth', energy_warn_seconds=18).decide(state)
         self.assertEqual(action.kind, 'dig_down')
         self.assertEqual(action.reason, 'energy_dig')
+
+    def test_unstable_frames_continue_spartan_combo(self) -> None:
+        # 真机「打两下不打了」：不稳定帧分支完全不处理斯巴达 → 每帧 wait，游戏里 5 连击被空拍清零。
+        grid = make_grid(6, 5)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=True)
+        self.assertEqual(brain.decide(state).reason, 'hit_spartan')
+        brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        brain.note_dig_executed(2, 2, int(HoundCell.SPARTAN))
+        # 之后棋盘抖动（不稳定帧，且视觉把块改判成 HARD）：仍要 dig_down 继续连击，绝不 wait
+        grid[2][2] = int(HoundCell.HARD)
+        unstable = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(1, 2), stable=False)
+        action = brain.decide(unstable)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'unstable_spartan')
+        # 不稳定帧里下方首次识别成斯巴达块也要直接开打
+        grid2 = make_grid(6, 5)
+        grid2[2][2] = int(HoundCell.SPARTAN)
+        state2 = HoundsState(rows=6, cols=5, grid=grid2, dog_pos=(1, 2), stable=False)
+        self.assertEqual(HoundsBrain('depth').decide(state2).reason, 'unstable_spartan')
+
+    def test_stuck_counter_ignores_active_digging(self) -> None:
+        # 原地连续挖掘（斯巴达 5 连击）不是「卡死」：旧版 22 帧就 breakout 把第 3~5 下拦腰截断
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[3][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=True)
+        last = None
+        for _ in range(40):
+            last = brain.decide(state)
+            self.assertEqual(last.kind, 'dig_down')
+            self.assertNotIn(last.reason, ('breakout_dig', 'breakout_side', 'breakout_jump'))
+            brain.note_action(last)
+        self.assertEqual(last.reason, 'hit_spartan')
+
+    def test_clear_above_does_not_interrupt_spartan_combo(self) -> None:
+        # 头顶砸着软块、下方是打了一半的斯巴达：先打完 5 连击，绝不分心抬头
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[1][2] = int(HoundCell.BLOCK_RED)
+        grid[3][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        brain.note_dig_executed(3, 2, int(HoundCell.SPARTAN))
+        brain.note_dig_executed(3, 2, int(HoundCell.SPARTAN))
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=True, idle_seconds=1.5)
+        action = brain.decide(state)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'hit_spartan')
+
+    def test_spartan_combo_survives_one_cell_side_step(self) -> None:
+        # 连击途中侧移一格躲落石再回来：打了一半的次数不能清零
+        grid = make_grid(8, 7)
+        grid[3][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        brain.note_dig_executed(3, 2, int(HoundCell.SPARTAN))
+        brain.note_dig_executed(3, 2, int(HoundCell.SPARTAN))
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 1), stable=True)
+        brain.decide(state)
+        self.assertEqual(brain._spartan_hits, 2)
+
+    def test_exhausted_spartan_can_still_dig_side_spartan(self) -> None:
+        # 下方斯巴达打满 5 下仍是块（拉黑当硬块）→ 侧边斯巴达也是路，不能原地 jump 等死
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[3][2] = int(HoundCell.EMPTY)
+        grid[4][2] = int(HoundCell.SPARTAN)
+        grid[3][1] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        brain._exhausted.add((4, 2))
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        action = brain.decide(state)
+        self.assertEqual(action.kind, 'dig_left')
+        self.assertIn(action.reason, ('dig_spartan_1', 'combat_spartan', 'dig_col_1'))
+
+    def test_spartan_above_gets_dug_up_when_below_hard(self) -> None:
+        # 「头上有物块 → 只会 jump 死循环」的出口：下方硬块、两侧无路时抬头把斯巴达吸掉
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[3][2] = int(HoundCell.EMPTY)
+        grid[2][2] = int(HoundCell.SPARTAN)
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_up')
+        self.assertEqual(action.reason, 'eat_upward')
+
+    def test_grid_hard_ratio(self) -> None:
+        grid = make_grid(4, 5, default=int(HoundCell.HARD))
+        self.assertAlmostEqual(grid_hard_ratio(grid), 1.0)
+        grid[1][1] = int(HoundCell.EMPTY)
+        grid[1][2] = int(HoundCell.BLOCK_RED)
+        self.assertAlmostEqual(grid_hard_ratio(grid), 18.0 / 20.0)
+        self.assertAlmostEqual(grid_hard_ratio([]), 0.0)
 
 
 if __name__ == '__main__':

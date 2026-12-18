@@ -13,10 +13,10 @@ from one_dragon.utils.log_utils import log
 from .. import const
 from ..core.frame_reader import save_debug_frame
 from ..vision.snake_vision import SnakeRawFrame, SnakeVision
-from .base import BaseArcadeGameOp, find_word_pos, ocr_words_with_pos
+from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, rel_roi
 from .score_parse import extract_score_from_words, has_any_keyword
-from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, DIR_NAMES, OPPOSITE,
-                          SnakeAction, SnakeBrain, SnakeState)
+from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, DIR_NAMES, DIR_VEC, OPPOSITE,
+                          SnakeAction, SnakeBrain, SnakeState, next_cell_blocked)
 from .snake_tracker import SnakeTracker
 
 if TYPE_CHECKING:
@@ -31,9 +31,12 @@ END_WORDS: tuple[str, ...] = (
 CONTINUE_WORDS: tuple[str, ...] = ('点击空白处继续', '点击空白处', '任意键继续')
 # 结算成绩行所在区域（1920×1080 基准，按实际截图分辨率缩放）
 RESULT_SCORE_ROI: tuple[int, int, int, int] = (620, 505, 1340, 640)
+# 结算/提示面板所在的中央带（相对坐标）：ROI 优先 OCR 用它，比整屏小 5~10 倍
+RESULT_PANEL_ROI: tuple[float, float, float, float] = (0.18, 0.28, 0.82, 0.88)
 
 LOST_CHECK_DELAY_S = 0.35      # 丢失画面持续这么久后才开始 OCR 排查结算
-LOST_OCR_INTERVAL_S = 0.55     # 丢失期间 OCR 结算的间隔
+LOST_OCR_INTERVAL_S = 0.55     # 丢失期间 OCR 结算的间隔（ROI 优先）
+FULL_OCR_INTERVAL_S = 2.2      # 整屏兜底 OCR 的最小间隔（ROI 没命中时才跑，很贵）
 LOST_FAIL_SECONDS = 15.0       # 持续无法识别玩家蛇的最长容忍时间
 LOST_MODEL_DRIVE_S = 6.0       # 丢失视觉期间仍用运动模型继续避障的时长
 LOAD_TIMEOUT_SECONDS = 45.0    # 等待棋盘与玩家蛇出现的最大时长
@@ -41,6 +44,8 @@ START_TIMEOUT_S = 8.0          # 按下启动方向后仍未观察到移动的�
 
 START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
 TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（防止按键在队列里堆积）
+URGENT_TURN_COOLDOWN_S = 0.10  # 紧急转向（下一格是墙/身子）的重复发键间隔：大于 50ms 按住时长，不堆积队列
+URGENT_PHASE_MIN = 0.10        # 紧急转向允许的最早相位：刚过格边界 10%，避免把上一格的转向覆盖掉
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
@@ -83,6 +88,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._state_frames: int = 0
         self._last_status_log_at: float = 0.0
         self._hud_missing_since: float = 0.0
+        # OCR 节流：结算面板 ROI 优先（4 个热路径都走 RoiOcr 缓存），整屏只在兜底时限频跑
+        self._ocr_panel: RoiOcr = RoiOcr('snake_panel', change_tol=1.5, ttl=2.5)
+        self._ocr_full: RoiOcr = RoiOcr('snake_full', change_tol=1.2, ttl=1.0)
+        self._last_full_ocr_at: float = -1e9
+        # 紧急转向计数（日志/诊断）
+        self._urgent_turns: int = 0
+        self._last_urgent_log_at: float = -1e9
         # 真实帧间隔统计（区别于 tick_interval 这个最小节拍）
         self._last_frame_at: float = 0.0
         self._frame_dt_ema: float = 0.0
@@ -135,7 +147,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 return self.finish(False, 'load_timeout')
             if now >= self._next_continue_at:
                 self._next_continue_at = now + 1.0
-                words = ocr_words_with_pos(self.ctx, screen)
+                # ROI 优先：开局提示只会在中间面板，整屏 OCR 没必要
+                words = self._ocr_panel.words(self.ctx, screen, rel_roi(screen, RESULT_PANEL_ROI), now=now)
                 hit = find_word_pos(words, CONTINUE_WORDS)
                 if hit is not None:
                     self._handle_continue(hit)
@@ -220,7 +233,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._control(state, now)
 
         if not self._moving and (now - self._play_started_at) >= START_TIMEOUT_S:
-            end = self._check_end_screen(screen)
+            end = self._check_end_screen(screen, now)
             if end is not None:
                 return end
             log.warning('蛇对蛇：按键 %.1fs 后蛇仍未移动（朝向=%s，每次按住 50ms），结束本局；请检查游戏窗口焦点与 WASD 键位配置',
@@ -231,15 +244,16 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._last_status_log_at = now
             dt_ms = self._frame_dt_ema * 1000.0
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
-                     ' 格周期=%.0fms 视觉=%s',
+                     ' 格周期=%.0fms 视觉=%s 紧急=%d %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
                      (self._cell_dt_ema * 1000.0) if self._cell_dt_ema > 0 else 0.0,
-                     '偏离模型' if not self.tracker.synced else '与模型一致')
+                     '偏离模型' if not self.tracker.synced else '与模型一致',
+                     self._urgent_turns, self._ocr_panel.stat())
 
         if self.timed_out():
-            end = self._check_end_screen(screen)
+            end = self._check_end_screen(screen, now)
             if end is not None:
                 return end
             return self.finish(True, 'timeout', score=0)
@@ -303,18 +317,35 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return
         if desired == OPPOSITE[cur_dir]:
             return  # 视觉异常时的保护：绝不反向
-        if not self.tracker.can_turn(now):
-            return
-        if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
-            return
+        # 紧急转向：沿当前朝向的下一格就是墙/障碍/自己身子 → 不能再等相位窗口，也不受「一格一转向」
+        # 的 pending 限制：按最小间隔重复发，直到模型/视觉确认方向已经转过去（真机撞墙的直接原因就是
+        # 下一格是墙时还在等窗口，相位 0.87 才发键，键落地时蛇已经撞上去了）。
+        urgent = next_cell_blocked(state, cur_dir)
+        if urgent:
+            if now - self._last_input_at < URGENT_TURN_COOLDOWN_S:
+                return
+            # 相位太低（刚到格边界）也不发：此刻上一格的转向可能还没被游戏消费，抢发会把上一个键覆盖掉
+            if self.tracker.phase(now) < URGENT_PHASE_MIN:
+                return
+            self._urgent_turns += 1
+        else:
+            if not self.tracker.can_turn(now):
+                return
+            if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
+                return
 
         phase = self.tracker.phase(now)
         self._send_direction(desired, head_r, head_c, now)
         self.tracker.commit_turn(desired)
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s）',
+        if urgent and now - self._last_urgent_log_at < 0.4:
+            return   # 紧急连发时压低日志：每 0.4s 只打一条
+        if urgent:
+            self._last_urgent_log_at = now
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
                  len(state.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
+                 '，紧急转向' if urgent else '',
                  '' if self.tracker.synced else '，视觉偏离-按模型')
 
     def _model_state(self, state: SnakeState) -> SnakeState:
@@ -410,19 +441,19 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 丢失持续一小段时间后才做结算 OCR（可能是特效/闪烁/过场）
         if lost_for >= LOST_CHECK_DELAY_S and now >= self._next_ocr_at:
             self._next_ocr_at = now + LOST_OCR_INTERVAL_S
-            end = self._check_end_screen(screen)
+            end = self._check_end_screen(screen, now)
             if end is not None:
                 return end
 
         if lost_for >= LOST_FAIL_SECONDS:
-            end = self._check_end_screen(screen)
+            end = self._check_end_screen(screen, now)
             if end is not None:
                 return end
             log.warning('蛇对蛇：超过 %.0fs 无法识别玩家蛇，结束本局', LOST_FAIL_SECONDS)
             return self.finish(False, 'player_lost')
 
         if self.timed_out():
-            end = self._check_end_screen(screen)
+            end = self._check_end_screen(screen, now)
             if end is not None:
                 return end
             return self.finish(True, 'timeout', score=0)
@@ -437,14 +468,21 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 log.error('蛇对蛇：松开加速键失败', exc_info=True)
             self._boost_down = False
 
-    def _check_end_screen(self, screen: Any) -> OperationRoundResult | None:
-        """OCR 检测真正的结算画面；命中才结束本局并解析成绩。"""
-        words = ocr_words_with_pos(self.ctx, screen)
-        if not words:
-            return None
-        texts = [t for t, _, _ in words]
-        if not has_any_keyword(texts, END_WORDS):
-            return None
+    def _check_end_screen(self, screen: Any, now: float | None = None) -> OperationRoundResult | None:
+        """OCR 检测真正的结算画面；命中才结束本局并解析成绩。
+
+        ROI 优先：先 OCR 中央面板带（结算面板文字都在这里，面积只有整屏约 1/4，还带指纹缓存）；
+        没命中才按 FULL_OCR_INTERVAL_S 节流跑一次整屏兜底，避免丢帧期间每 0.55s 跑一次 1080p 整屏 OCR。
+        """
+        now = time.monotonic() if now is None else float(now)
+        words = self._ocr_panel.words(self.ctx, screen, rel_roi(screen, RESULT_PANEL_ROI), now=now)
+        if not has_any_keyword([t for t, _, _ in words], END_WORDS):
+            if now - self._last_full_ocr_at < FULL_OCR_INTERVAL_S:
+                return None
+            self._last_full_ocr_at = now
+            words = self._ocr_full.words(self.ctx, screen, None, now=now)
+            if not has_any_keyword([t for t, _, _ in words], END_WORDS):
+                return None
         score = extract_score_from_words(words)
         roi_words: list[tuple[str, float, float]] = []
         if score <= 0:
@@ -454,8 +492,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
             score2 = extract_score_from_words(roi_words)
             if score2 > 0:
                 score = score2
-        log.info('蛇对蛇：结算 OCR 词 %s；成绩区词 %s',
-                 _fmt_words(words), _fmt_words(roi_words))
+        log.info('蛇对蛇：结算 OCR 词 %s；成绩区词 %s（%s / %s）',
+                 _fmt_words(words), _fmt_words(roi_words), self._ocr_panel.stat(), self._ocr_full.stat())
         self._save_debug_once(screen, 'snake_end', force=False)
         log.info('蛇对蛇：识别到结算画面，本局得分=%d', score)
         return self.finish(True, 'ended', score=score)

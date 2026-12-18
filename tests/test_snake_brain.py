@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.snake_brain import Cell, Dir, SnakeBrain, SnakeState
+from arcade_ace.games.snake_brain import Cell, Dir, SnakeBrain, SnakeState, next_cell_blocked
 
 
 def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
@@ -99,6 +99,27 @@ class TestSnakeBrain(unittest.TestCase):
         state = make_state(40, 30, [(20, 10), (20, 9), (20, 8)], Dir.RIGHT, invincible=True)
         self.assertFalse(SnakeBrain('boost_marathon').decide(state).boost)
         self.assertFalse(SnakeBrain('balanced').decide(state).boost)
+
+    def test_next_cell_blocked_wall_and_body(self) -> None:
+        # 下一格就是墙 → 紧急（不能再等相位窗口）
+        state = make_state(25, 29, [(24, 0), (23, 0), (22, 0)], Dir.DOWN)
+        self.assertTrue(next_cell_blocked(state, int(Dir.DOWN)))
+        self.assertTrue(next_cell_blocked(state, int(Dir.LEFT)))
+        self.assertFalse(next_cell_blocked(state, int(Dir.RIGHT)))
+        # 下一格是自己的身体（非尾格）→ 紧急
+        body = [(5, 5), (5, 4), (4, 4), (4, 5), (4, 6)]
+        state2 = make_state(10, 10, body, Dir.LEFT)
+        self.assertTrue(next_cell_blocked(state2, int(Dir.LEFT)))
+        # 下一格是尾巴（这一拍会腾出来）→ 不算堵
+        state3 = make_state(10, 10, [(5, 5), (6, 5), (6, 4), (5, 4)], Dir.LEFT)
+        self.assertFalse(next_cell_blocked(state3, int(Dir.LEFT)))
+        # 无敌态撞障碍不致命 → 不算紧急
+        state4 = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT,
+                            extra={(5, 6): int(Cell.SOLID)}, invincible=True)
+        self.assertFalse(next_cell_blocked(state4, int(Dir.RIGHT)))
+        state5 = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT,
+                            extra={(5, 6): int(Cell.SOLID)})
+        self.assertTrue(next_cell_blocked(state5, int(Dir.RIGHT)))
 
 
 if __name__ == '__main__':

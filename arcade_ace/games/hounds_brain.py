@@ -84,6 +84,18 @@ def is_spike(cell: int) -> bool:
     return int(cell) == int(HoundCell.SPIKE)
 
 
+def grid_hard_ratio(grid: list[list[int]]) -> float:
+    """盘面里 HARD（不可识别占格）的比例：结算/遮罩画面会让整个盘面几乎全变成 HARD。"""
+    total = 0
+    hard = 0
+    for row in grid:
+        for cell in row:
+            total += 1
+            if int(cell) == int(HoundCell.HARD):
+                hard += 1
+    return (hard / total) if total > 0 else 0.0
+
+
 @dataclass
 class HoundsState:
     """一帧噬魂犬棋盘的抽象状态。"""
@@ -163,10 +175,17 @@ class HoundsBrain:
                 self._remember_lateral(escape)
                 return escape
 
-        # 卡住检测：同一格连续 22 帧（约 1.5s）没有任何位移 → 之前记的「打不动」很可能是误判
+        # 卡住检测：同一格连续 22 帧没有任何位移 → 之前记的「打不动」很可能是误判
         # （视觉把普通块看成硬块、或斯巴达没打满），清空黑名单并强制破局，别在原地打转。
+        # 注意：正在连续挖掘（dig_down/dig_up/dig_left/dig_right）不算卡死——原地连击斯巴达 5 下
+        # 本来就要 0.5s+，旧版 22 帧就 breakout 会把第 3~5 下拦腰截断（真机「打两下不打了」）。
         if state.dog_pos == self._last_dog_cell:
-            self._stuck_frames += 1
+            actively_digging = (self._resume_action is not None
+                                and self._resume_action.kind.startswith('dig'))
+            if actively_digging:
+                self._stuck_frames = 0
+            else:
+                self._stuck_frames += 1
         else:
             self._last_dog_cell = state.dog_pos
             self._stuck_frames = 0
@@ -187,6 +206,17 @@ class HoundsBrain:
             # 不稳定 = 方块正在下落。此时原地干等最危险：天花板掉块会连续砸中不动的狗。
             # 所以保持推进：优先向下挖/自然下落，下方堵死才沿用上一步横移。
             below_u = self._cell_type(grid, rows, cols, r + 1, c)
+            # 斯巴达 5 连击绝不能被打断（规则是「连续吸取 5 次」，中间空一拍游戏里就清零）：
+            # 不稳定帧照样打下去——这是旧版「打两下不打了 / 被斯巴达堵住就逻辑冲突」的最大来源。
+            if (self._spartan_pos == (r + 1, c) and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK
+                    and (r + 1, c) not in self._exhausted and not is_walkable(int(below_u))):
+                self._prev_move_dir = 0
+                return HoundsAction('dig_down', 'unstable_spartan')
+            if (r + 1 < rows and int(below_u) == int(HoundCell.SPARTAN)
+                    and (r + 1, c) not in self._exhausted and (r + 1, c) not in self._invincible):
+                self._prev_move_dir = 0
+                self._spartan_hit_count(r + 1, c)
+                return HoundsAction('dig_down', 'unstable_spartan')
             if (r + 1 < rows and is_diggable_once(int(below_u))
                     and (r + 1, c) not in self._blocked_layers
                     and (r + 1, c) not in self._invincible):
@@ -216,11 +246,17 @@ class HoundsBrain:
                            and self.profile != 'pomegranate')
 
         # 顶部掉块自保（优先级仅次于激光）：头顶与方块之间有空隙 = 那块正在/即将砸下来，
-        # 往下挖只会让它跟着砸，正确做法是横移出本列。斯巴达连击中若还有 2 格余量，先打满再躲。
+        # 往下挖只会让它跟着砸，正确做法是横移出本列。斯巴达连击中只要还有 1 格余量就先把连击打完
+        # （旧版要求 ≥2 格，1 格余量就撤 → 连击中断 → 永远打不满 5 下）。
         gap_above, _above_cell = self._gap_above(grid, r, c)
         spartan_combo = (self._spartan_pos == (r + 1, c)
-                         and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK)
-        if self._falling_threat(grid, r, c) and not (spartan_combo and gap_above >= 2):
+                         and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK
+                         and (r + 1, c) not in self._exhausted)
+        # 「正在处理斯巴达」= 连击进行中，或脚下就是一块没拉黑的斯巴达（下一步就要开打）
+        spartan_in_progress = spartan_combo or (
+            int(below_type) == int(HoundCell.SPARTAN)
+            and (r + 1, c) not in self._exhausted and (r + 1, c) not in self._invincible)
+        if self._falling_threat(grid, r, c) and not (spartan_combo and gap_above >= 1):
             dodge = self._dodge_drop(state, side_only=True)
             if dodge is not None:
                 self._remember_lateral(dodge)
@@ -228,8 +264,6 @@ class HoundsBrain:
 
         # 天花板掉块自保：本列上方全空（没有块压着当盾）且已经停滞 → 先挪到有盖的列。
         # 但正在打斯巴达连击时不躲：中途撤退会把 5 连击打断（就是「打两下不打了」的另一种表现）。
-        spartan_in_progress = (self._spartan_pos == (r + 1, c)
-                               and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK)
         if (state.idle_seconds >= 1.2 and self._open_overhead(grid, r, c)
                 and not spartan_in_progress
                 and not (energy_critical and is_soft(int(below_type)))):
@@ -277,12 +311,14 @@ class HoundsBrain:
 
         # 头顶刚砸下来的块也要打掉：下方是硬块/斯巴达打不动、人又已经停滞 ≥0.9s 时，
         # 干等就是被上面那块反复砸。向上吸碎它，既消威胁又能腾出上方空间。
+        # 但斯巴达连击进行中绝不抬头（一分心连击清零，等于白打）。
         above_cell = self._cell_type(grid, rows, cols, r - 1, c)
         if (r - 1 >= 0 and is_diggable_once(int(above_cell))
                 and (r - 1, c) not in self._blocked_layers
                 and (r - 1, c) not in self._invincible
                 and state.idle_seconds >= 0.9
-                and (below_hard or below_spartan)):
+                and (below_hard or below_spartan)
+                and not spartan_combo):
             self._prev_move_dir = 0
             return HoundsAction('dig_up', 'clear_above')
 
@@ -326,14 +362,10 @@ class HoundsBrain:
             self._prev_move_dir = 0
             return HoundsAction('dig_down', 'dig_soft')
 
-        # 2) 斯巴达灵魂块（坚固块）：必须连续攻击 5 次；头顶有落石风险时先撤离
+        # 2) 斯巴达灵魂块（坚固块）：必须连续攻击 5 次，中途不能撤——撤了连击清零等于白打。
+        #    落石威胁已由顶部 `_falling_threat` 分支处理（连击且 gap≥1 才豁免），这里不再打断。
         if below_spartan and (r + 1, c) not in self._exhausted:
             hits = self._spartan_hit_count(r + 1, c)
-            if hanging and hits < SPARTAN_HITS_TO_BREAK - 1:
-                evac = self._evacuate(state)
-                if evac is not None:
-                    self._remember_lateral(evac)
-                    return evac
             self._prev_move_dir = 0
             if hits + 1 >= SPARTAN_HITS_TO_BREAK:
                 return HoundsAction('dig_down', 'break_spartan')
@@ -360,7 +392,11 @@ class HoundsBrain:
             if side is not None:
                 self._remember_lateral(side)
                 return side
-            if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
+            # 头顶压着软块或斯巴达块：抬头把它吸碎（「头上有物块 → 原地 jump 死循环」的出口）
+            if r - 1 >= 0 and (is_soft(int(grid[r - 1][c]))
+                               or (int(grid[r - 1][c]) == int(HoundCell.SPARTAN)
+                                   and (r - 1, c) not in self._exhausted
+                                   and (r - 1, c) not in self._invincible)):
                 self._prev_move_dir = 0
                 return HoundsAction('dig_up', 'eat_upward')
             self._prev_move_dir = 0
@@ -476,12 +512,13 @@ class HoundsBrain:
 
     def _reset_stale_tracking(self, rows: int, cols: int, grid: list[list[int]],
                               dog_r: int, dog_c: int) -> None:
-        # 斯巴达：只有「已打穿（变空/可走）」或「已不在狗脚下」才清零，
-        # 视觉把它看成普通块/硬块时不清零（否则永远打不满 5 下）
+        # 斯巴达：只有「已打穿（变空/可走）」或「已经离得很远（>2 格）」才清零，
+        # 视觉把它看成普通块/硬块时不清零（否则永远打不满 5 下）。
+        # 邻接放宽到 2：旧版 ≤1 在「连击中途侧移一格躲落石 → 回来」时会把打了一半的连击清掉。
         if self._spartan_pos is not None:
             sr, sc = self._spartan_pos
             tgt = self._cell_type(grid, rows, cols, sr, sc)
-            adjacent = abs(sr - dog_r) + abs(sc - dog_c) <= 1
+            adjacent = abs(sr - dog_r) + abs(sc - dog_c) <= 2
             if is_walkable(tgt) or not adjacent:
                 self._reset_spartan()
             elif self._spartan_hits >= SPARTAN_HITS_TO_BREAK:
@@ -727,7 +764,9 @@ class HoundsBrain:
             cell = int(grid[r][nc])
             if (r, nc) in self._invincible:
                 continue
-            if not (is_walkable(cell) or is_soft(cell)):
+            # 侧边斯巴达块也能破（5 连击）：被斯巴达三面堵死时它是唯一出路，不能当墙
+            side_spartan = (cell == int(HoundCell.SPARTAN) and (r, nc) not in self._exhausted)
+            if not (is_walkable(cell) or is_soft(cell) or side_spartan):
                 continue
             below = self._cell_type(grid, rows, cols, r + 1, nc)
             below_blocked = (r + 1, nc) in self._blocked_layers
@@ -753,6 +792,12 @@ class HoundsBrain:
                     continue
                 score = 1.6 + (1.0 if below_progress else 0.4)
                 act = HoundsAction(move_name, f'switch_col_{nc}')
+            elif side_spartan:
+                # 得分刻意低于软块/空格：有别的路先走别的，但比原地 jump 强
+                score = 0.85
+                if below_progress:
+                    score += 0.25
+                act = HoundsAction(dig_name, f'dig_spartan_{nc}')
             else:
                 score = 1.15
                 score += 0.15 * min(4, self._cluster_size(grid, rows, cols, r, nc))
@@ -800,8 +845,14 @@ class HoundsBrain:
                 if is_soft(cell):
                     sc += 0.25 * min(6, self._cluster_size(grid, rows, cols, r, nc))
                 options.append((sc, HoundsAction('dig_left' if step < 0 else 'dig_right', 'evac_dig')))
+            elif cell == int(HoundCell.SPARTAN) and (r, nc) not in self._exhausted:
+                # 侧边是斯巴达块：实在没路时也能靠 5 连击开一条路（低于所有软块/空格备选）
+                options.append((0.6, HoundsAction('dig_left' if step < 0 else 'dig_right', 'evac_dig_spartan')))
         if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
             options.append((1.5, HoundsAction('dig_up', 'evac_eat_up')))
+        elif (r - 1 >= 0 and int(grid[r - 1][c]) == int(HoundCell.SPARTAN)
+              and (r - 1, c) not in self._exhausted and (r - 1, c) not in self._invincible):
+            options.append((0.9, HoundsAction('dig_up', 'evac_dig_up_spartan')))
         if not options:
             return None
         options.sort(key=lambda x: x[0], reverse=True)

@@ -91,6 +91,45 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertLessEqual(abs(t.head[0] - 10), 3)
         self.assertLess(t.phase(1.0), 0.5)
 
+    def test_vision_lag_never_rolls_back(self) -> None:
+        # 真机 14.81s：视觉还停在上一格（(23,0) LEFT），旧版 _resync 把模型倒回去并清掉 pending，
+        # 下一帧就对着旧朝向发了反向键 → 15s 撞墙。现在视觉滞后（蛇头在身后轨迹里）绝不回滚。
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((23, 0), 3, _body((23, 0), 4, 3), now=0.0, cell_dt=0.10)
+        t.commit_turn(2)                                  # 发 DOWN
+        t.update((23, 0), 3, _body((23, 0), 4, 3), now=0.11, cell_dt=0.10)
+        self.assertEqual(t.head, (24, 0))                 # 格边界生效：向下走一格
+        self.assertEqual(t.dir, 2)
+        for i in range(8):                                # 视觉连续 8 帧还报旧格 (23,0) LEFT
+            t.update((23, 0), 3, _body((23, 0), 4, 3), now=0.13 + i * 0.02, cell_dt=0.10)
+        self.assertEqual(t.head, (24, 0))                 # 不倒回
+        self.assertEqual(t.dir, 2)
+
+    def test_pending_turn_survives_late_vision_step(self) -> None:
+        # 视觉显示蛇还沿「旧方向」多走了一格 = 这次转向在游戏里还没生效（发键偏晚）：
+        # 按旧方向补这一格，pending 保留到下一次格边界，不能把转向吞掉
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        t.commit_turn(1)                                  # 想右转
+        t.update((9, 5), 0, _body((9, 5), 4), now=0.06, cell_dt=0.10)
+        self.assertEqual(t.head, (9, 5))
+        self.assertEqual(t.dir, 0)                        # 还朝上
+        self.assertEqual(t.pending, 1)                    # 转向没被吞
+        t.update((9, 5), 0, _body((9, 5), 4), now=0.17, cell_dt=0.10)
+        self.assertEqual(t.dir, 1)                        # 下一次格边界生效
+        self.assertEqual(t.head, (9, 6))
+
+    def test_wall_blocked_resyncs_to_fresh_vision_head(self) -> None:
+        # 模型顶在盘边（下一格出界）而视觉持续给出另一个不在轨迹里的新蛇头 → 才硬同步
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((0, 5), 0, _body((0, 5), 4), now=0.0, cell_dt=0.10)
+        for i in range(4):
+            t.update((0, 4), 3, _body((0, 4), 4, 3), now=0.11 + i * 0.02, cell_dt=0.10)
+        self.assertEqual(t.head, (0, 4))
+        self.assertEqual(t.dir, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -12,17 +12,29 @@ from one_dragon.utils.log_utils import log
 from .. import const
 from ..core.frame_reader import save_debug_frame
 from ..vision.hounds_vision import HoundsRawFrame, HoundsVision, parse_hounds_hud
-from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .hounds_brain import Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState
+from .base import BaseArcadeGameOp, RoiOcr, parse_score_text, rel_roi
+from .hounds_brain import Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState, grid_hard_ratio
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
-END_WORDS: tuple[str, ...] = ('点击空白处', '本局成绩', '最佳成绩', '再来一次', '任意键继续', '本局得分', '挑战结束', '成绩')
+# 结算关键词（与蛇对蛇对齐：本次成绩/最好成绩/再次挑战 这些同店结算面板用词旧版全漏了）
+END_WORDS: tuple[str, ...] = (
+    '点击空白处', '本局成绩', '本次成绩', '本次分数', '本局分数', '最佳成绩', '最好成绩',
+    '再来一次', '再次挑战', '任意键继续', '本局得分', '挑战结束', '游戏结束', 'GAME OVER',
+)
 # HUD 右侧栏归一化 ROI（能量/生命/深度/分数所在的右侧信息栏，避开最右按键区）
 _HUD_ROI = (0.69, 0.05, 0.88, 0.96)
 _HUD_INTERVAL_S = 3.0
 _END_CHECK_INTERVAL_S = 1.6    # 终局 OCR 间隔：死亡画面棋盘仍在时靠它出局换下一款
+_END_SUSPECT_INTERVAL_S = 0.8  # 盘面已不像棋盘（疑似结算）时的加密 OCR 间隔
+_END_PANEL_ROI = (0.16, 0.24, 0.84, 0.90)   # 结算面板所在中央带（相对坐标），ROI 优先 OCR
+_END_FULL_INTERVAL_S = 4.8     # 整屏兜底 OCR 的最小间隔（ROI 没命中时才跑）
+# 盘面失效判定：真机结算/遮罩画面整块 ROI 不再匹配紫色底色 → 几乎全被判成 HARD。
+# 实战（21:09~21:12 全程 956 条状态）硬格占比 0~2%（偶发 21%），死亡后立刻 70~95% → 55% 阈值很安全。
+_BOARD_INVALID_HARD_RATIO = 0.55
+_BOARD_INVALID_SECONDS = 1.2   # 持续这么久的「全 H 盘」才进入疑似结算
+_BOARD_INVALID_END_S = 4.5     # 疑似结算持续这么久（OCR 也没命中）也直接判结束
 # 操作节奏：方向/攻击 async 排队（每次按住 40ms），连续挖块/五连击间隔 110ms（约 7~9 次/秒），
 # 下落时每 120ms 补点一次「下」加速下落并触发下落攻击；横移失败才重试/反向，不再乱跳。
 HOUNDS_TAP_TIME_S = 0.04
@@ -78,6 +90,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_logged_reason: str = ''
         self._last_wait_reason: str = ''
         self._next_state_log_at: float = 0.0
+        # OCR 节流：HUD / 结算面板 ROI 优先 + 画面指纹缓存；整屏只做低频兜底
+        self._ocr_hud: RoiOcr = RoiOcr('hounds_hud', change_tol=1.5, ttl=1.0)
+        self._ocr_panel: RoiOcr = RoiOcr('hounds_panel', change_tol=1.5, ttl=2.0)
+        self._ocr_full: RoiOcr = RoiOcr('hounds_full', change_tol=1.2, ttl=1.0)
+        self._last_full_end_ocr_at: float = -1e9
+        # 盘面失效（疑似结算）计时
+        self._invalid_since: float = 0.0
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -99,17 +118,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
         now = time.time()
         if now - self._last_hud_at >= _HUD_INTERVAL_S:
             self._last_hud_at = now
-            self._update_hud(screen)
+            self._update_hud(screen, now)
             if self._lives is not None and self._lives <= 0:
                 return self.finish(True, 'no_lives', score=self._score)
-
-        # 结算判定不能只依赖「棋盘消失」：真机上死亡瞬间棋盘是静止画面，视觉仍认为棋盘在，
-        # 于是永远不进 _on_visual_lost，看起来就是「打死不出局、循环打同一款」。
-        if now - self._last_end_check_at >= _END_CHECK_INTERVAL_S:
-            self._last_end_check_at = now
-            end = self._check_end_once(screen, now)
-            if end is not None:
-                return end
 
         raw = self.vision.analyze(screen)
         if not raw.ok or raw.board is None:
@@ -117,6 +128,35 @@ class SoulHoundsOp(BaseArcadeGameOp):
 
         self._board_lost_since = 0.0
         grid = raw.grid
+
+        # 盘面失效 = 结算/遮罩画面：整块 ROI 的紫色底色不见了，网格几乎全是 HARD。
+        # 真机死亡后就是这种「全 H 静止画面」，棋盘/狗都还能被硬凑出来，所以必须单独兜底。
+        hard_ratio = grid_hard_ratio(grid)
+        if hard_ratio >= _BOARD_INVALID_HARD_RATIO:
+            if self._invalid_since <= 0:
+                self._invalid_since = now
+        else:
+            self._invalid_since = 0.0
+        suspect = self._invalid_since > 0 and (now - self._invalid_since) >= _BOARD_INVALID_SECONDS
+
+        # 结算判定不能只依赖「棋盘消失」：真机上死亡瞬间棋盘是静止画面，视觉仍认为棋盘在，
+        # 于是永远不进 _on_visual_lost，看起来就是「打死不出局、循环打同一款」。
+        end_interval = _END_SUSPECT_INTERVAL_S if suspect else _END_CHECK_INTERVAL_S
+        if now - self._last_end_check_at >= end_interval:
+            self._last_end_check_at = now
+            end = self._check_end_once(screen, now, thorough=suspect)
+            if end is not None:
+                return end
+
+        if suspect:
+            # 盘面持续不像棋盘：OCR 命中就上面结束了；OCR 一直读不到文字（艺术字结算屏）也不能无限打
+            if now - self._invalid_since >= _BOARD_INVALID_END_S:
+                log.info('噬魂犬3：盘面持续 %.1fs 失效（硬格占比 %.0f%%），判定本局已结束；%s',
+                         now - self._invalid_since, hard_ratio * 100.0, self._ocr_panel.stat())
+                save_debug_frame(self.ctx, screen, 'hounds_end')
+                return self.finish(True, 'ended', score=self._score)
+            return self.tick_wait()   # 疑似结算画面：不再发动作去干扰画面
+
         # 稳定判定只看「结构格」，且把狗自身格归一化：狗转头/走路动画的单格抖动
         # 曾让整盘永远 stable=False，狗只能站桩等，被天花板掉块连续砸中。
         sig = tuple(int(v) if int(v) != int(HoundCell.DOG) else 0 for row in grid for v in row)
@@ -196,10 +236,11 @@ class SoulHoundsOp(BaseArcadeGameOp):
                      _grid_brief(raw.grid))
 
     # ------------------------------------------------------------ HUD
-    def _update_hud(self, screen: Any) -> None:
+    def _update_hud(self, screen: Any, now: float | None = None) -> None:
         h, w = screen.shape[:2]
         roi = (int(w * _HUD_ROI[0]), int(h * _HUD_ROI[1]), int(w * _HUD_ROI[2]), int(h * _HUD_ROI[3]))
-        words = ocr_words_with_pos(self.ctx, screen, roi)
+        # 走 RoiOcr：同一帧（右侧栏没变）直接复用上次结果，不再每 3s 白跑一次检测+识别
+        words = self._ocr_hud.words(self.ctx, screen, roi, now=now)
         if not words:
             return
         hud = parse_hounds_hud(words)
@@ -332,18 +373,25 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # wait：不按键
 
     # ------------------------------------------------------------ 终局
-    _END_STRONG: tuple[str, ...] = (
-        '点击空白处', '本局成绩', '最佳成绩', '再来一次', '任意键继续', '本局得分', '挑战结束',
-    )
+    @staticmethod
+    def _end_hits_in(words: list[tuple[str, float, float]]) -> list[str]:
+        return [t for t, _, _ in words if any(kw in t for kw in END_WORDS)]
 
-    def _check_end_once(self, screen: Any, now: float) -> OperationRoundResult | None:
-        """每 1.6s 一次的终局 OCR：死亡画面的棋盘还在，靠这一步才能及时换下一款。"""
+    def _check_end_once(self, screen: Any, now: float, thorough: bool = False) -> OperationRoundResult | None:
+        """终局 OCR：ROI 优先（中央面板，带画面指纹缓存），thorough 时限频整屏兜底。
+
+        旧版每 1.6s 整屏 OCR 一次（每次数百毫秒，把 0.02s 的决策节拍直接卡出 1.3s 断档），
+        而且关键词表缺「本次成绩/最好成绩/再次挑战」等同店结算面板用词。
+        """
         try:
-            words = ocr_words_with_pos(self.ctx, screen)
+            words = self._ocr_panel.words(self.ctx, screen, rel_roi(screen, _END_PANEL_ROI), now=now)
+            hits = self._end_hits_in(words)
+            if not hits and thorough and now - self._last_full_end_ocr_at >= _END_FULL_INTERVAL_S:
+                self._last_full_end_ocr_at = now
+                words = self._ocr_full.words(self.ctx, screen, None, now=now)
+                hits = self._end_hits_in(words)
         except Exception:
             return None
-        texts = [t for t, _, _ in words]
-        hits = [t for t in texts if any(kw in t for kw in self._END_STRONG)]
         if not hits:
             self._end_hits = 0
             return None
@@ -357,7 +405,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
             if val is not None:
                 score = max(score, val)
         save_debug_frame(self.ctx, screen, 'hounds_end')
-        log.info('噬魂犬：识别到结算画面（%s），本局结束', '／'.join(hits)[:60])
+        log.info('噬魂犬3：识别到结算画面（%s），本局结束；%s', '／'.join(hits)[:60], self._ocr_panel.stat())
         return self.finish(True, 'ended', score=score)
 
     def _on_visual_lost(self, screen: Any, now: float) -> OperationRoundResult:
@@ -367,13 +415,16 @@ class SoulHoundsOp(BaseArcadeGameOp):
         if now - self._board_lost_since >= 2.0:
             score = self._score
             try:
-                words = ocr_words_with_pos(self.ctx, screen)
-                texts = [t for t, _, _ in words]
-                if any(kw in t for kw in END_WORDS for t in texts):
+                words = self._ocr_panel.words(self.ctx, screen, rel_roi(screen, _END_PANEL_ROI), now=now)
+                if not self._end_hits_in(words) and now - self._last_full_end_ocr_at >= _END_FULL_INTERVAL_S:
+                    self._last_full_end_ocr_at = now
+                    words = self._ocr_full.words(self.ctx, screen, None, now=now)
+                if self._end_hits_in(words):
                     for text, _, _ in words:
                         val = parse_score_text(text)
                         if val is not None:
                             score = max(score, val)
+                    save_debug_frame(self.ctx, screen, 'hounds_end')
                     return self.finish(True, 'ended', score=score)
             except Exception:
                 pass
