@@ -425,7 +425,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return   # 紧急连发时压低日志：每 0.4s 只打一条
         if urgent:
             self._last_urgent_log_at = now
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s%s%s）',
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
                  len(state.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
