@@ -47,6 +47,11 @@ ALL_BLOCKS = SOFT_BLOCKS + (HoundCell.SPARTAN, HoundCell.HARD, HoundCell.LAYER)
 PROFILES: tuple[str, ...] = ('depth', 'pomegranate', 'safe')
 SPARTAN_HITS_TO_BREAK = 5
 LAYER_MAX_ATTEMPTS = 2  # 距离层/暗蓝花纹块攻击尝试上限：2 次仍未消失视为不可破坏，绕路
+# 距离层只在「百层整」附近出现（depth 100/200/…）：其它位置的同类花纹块是不可破坏的无敌块，
+# 直接绕开而不是去打（真机日志里出现过一直对着无敌块攻击）。
+LAYER_DEPTH_WINDOW = 3
+# 同一格连挖这么多次仍不消失 → 判为无敌块，永久绕开（覆盖视觉把无敌块看成普通块的漏判）
+INVINCIBLE_DIG_LIMIT = 4
 
 
 def is_soft(cell: int) -> bool:
@@ -114,6 +119,10 @@ class HoundsBrain:
         self._prev_move_dir: int = 0
         # 打满 5 下仍不消失的「伪斯巴达」（其实是硬块）拉黑，避免无限连击
         self._exhausted: set[tuple[int, int]] = set()
+        # 通用「无敌块」判定：同一格连挖多次不消失 → 永不攻击
+        self._dig_pos: tuple[int, int] | None = None
+        self._dig_hits: int = 0
+        self._invincible: set[tuple[int, int]] = set()
         # 不稳定帧续行记忆：方块下落动画期间也要保持推进，不能原地干等挨砸
         self._resume_action: HoundsAction | None = None
 
@@ -135,7 +144,8 @@ class HoundsBrain:
             # 所以保持推进：优先向下挖/自然下落，下方堵死才沿用上一步横移。
             below_u = self._cell_type(grid, rows, cols, r + 1, c)
             if (r + 1 < rows and is_diggable_once(int(below_u))
-                    and (r + 1, c) not in self._blocked_layers):
+                    and (r + 1, c) not in self._blocked_layers
+                    and (r + 1, c) not in self._invincible):
                 return HoundsAction('dig_down', 'unstable_dig')
             if r + 1 < rows and is_walkable(int(below_u)):
                 return HoundsAction('drop', 'unstable_drop')
@@ -150,6 +160,17 @@ class HoundsBrain:
 
         below_type = self._cell_type(grid, rows, cols, r + 1, c)
         self._reset_stale_tracking(rows, cols, grid, r, c)
+
+        # 顶部掉块自保（优先级仅次于激光）：头顶与方块之间有空隙 = 那块正在/即将砸下来，
+        # 往下挖只会让它跟着砸，正确做法是横移出本列。斯巴达连击中若还有 2 格余量，先打满再躲。
+        gap_above, _above_cell = self._gap_above(grid, r, c)
+        spartan_combo = (self._spartan_pos == (r + 1, c)
+                         and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK)
+        if self._falling_threat(grid, r, c) and not (spartan_combo and gap_above >= 2):
+            dodge = self._dodge_drop(state, side_only=True)
+            if dodge is not None:
+                self._remember_lateral(dodge)
+                return dodge
 
         # 天花板掉块自保：本列上方全空（没有块压着当盾）且已经停滞 → 先挪到有盖的列。
         # 但正在打斯巴达连击时不躲：中途撤退会把 5 连击打断（就是「打两下不打了」的另一种表现）。
@@ -177,12 +198,19 @@ class HoundsBrain:
                 self._remember_lateral(step)
                 return step
 
-        below_soft = is_soft(int(below_type))
-        below_spartan = int(below_type) == int(HoundCell.SPARTAN)
-        below_layer = is_layer(int(below_type)) and (r + 1, c) not in self._blocked_layers
-        blocked_layer = is_layer(int(below_type)) and (r + 1, c) in self._blocked_layers
+        below_invincible = (r + 1, c) in self._invincible
+        layer_real = self._layer_window_ok(state.depth)
+        below_soft = is_soft(int(below_type)) and not below_invincible
+        below_spartan = int(below_type) == int(HoundCell.SPARTAN) and not below_invincible
+        below_layer = (is_layer(int(below_type)) and layer_real
+                       and (r + 1, c) not in self._blocked_layers)
+        blocked_layer = (is_layer(int(below_type))
+                         and ((r + 1, c) in self._blocked_layers or not layer_real))
+        if blocked_layer:
+            # 非「百层整」位置的同类花纹块是不可破坏的无敌块：直接记死，别再去打
+            self._blocked_layers.add((r + 1, c))
         below_hard = ((int(below_type) == int(HoundCell.HARD)) or (r + 1 >= rows) or blocked_layer
-                      or (below_spartan and (r + 1, c) in self._exhausted))
+                      or below_invincible or (below_spartan and (r + 1, c) in self._exhausted))
         hanging = self._has_hanging_block(grid, r, c)
 
         # 0.5) 斯巴达续击：受击后块会龟裂变暗，视觉上常被重新分类成普通块甚至硬块，
@@ -293,6 +321,8 @@ class HoundsBrain:
             if nc < 0 or nc >= cols:
                 continue
             cell = int(grid[r][nc])
+            if (r, nc) in self._invincible:
+                continue
             if not (is_walkable(cell) or is_soft(cell)):
                 continue
             below = self._cell_type(grid, rows, cols, r + 1, nc)
@@ -339,6 +369,18 @@ class HoundsBrain:
         if action.kind != 'wait':
             self._resume_action = action
 
+    @staticmethod
+    def _layer_window_ok(depth: int) -> bool:
+        """距离层只在「百层整」附近出现；其它位置同花纹块是无敌块，不能打。"""
+        try:
+            d = int(depth or 0)
+        except (TypeError, ValueError):
+            return True
+        if d <= 0:
+            return True   # 深度未知（开局/OCR 未读到）：保守允许，仍受 2 次尝试上限保护
+        m = d % 100
+        return m <= LAYER_DEPTH_WINDOW or m >= 100 - LAYER_DEPTH_WINDOW
+
     def _reset_stale_tracking(self, rows: int, cols: int, grid: list[list[int]],
                               dog_r: int, dog_c: int) -> None:
         # 斯巴达：只有「已打穿（变空/可走）」或「已不在狗脚下」才清零，
@@ -355,6 +397,20 @@ class HoundsBrain:
                 self._reset_spartan()
         if self._layer_pos is not None and self._cell_type(grid, rows, cols, *self._layer_pos) != int(HoundCell.LAYER):
             self._reset_layer()
+        # 通用无敌块记账：同一格连挖多下不消失 → 拉黑，永不攻击
+        if self._dig_pos is not None:
+            if is_walkable(self._cell_type(grid, rows, cols, *self._dig_pos)):
+                self._dig_pos = None
+                self._dig_hits = 0
+            elif self._dig_hits >= INVINCIBLE_DIG_LIMIT:
+                self._invincible.add(self._dig_pos)
+                self._dig_pos = None
+                self._dig_hits = 0
+        if self._invincible:
+            self._invincible = {
+                pos for pos in self._invincible
+                if not is_walkable(self._cell_type(grid, rows, cols, *pos))
+            }
         if self._blocked_layers:
             self._blocked_layers = {
                 pos for pos in self._blocked_layers
@@ -417,6 +473,14 @@ class HoundsBrain:
             else:
                 self._layer_pos = (r, c)
                 self._layer_hits = 1
+        elif int(cell_type) not in (int(HoundCell.EMPTY), int(HoundCell.POMEGRANATE),
+                                    int(HoundCell.OTHER), int(HoundCell.DOG)):
+            # 普通块/误判成普通块的无敌块：按格累计，挖不动就拉黑
+            if self._dig_pos == (r, c):
+                self._dig_hits += 1
+            else:
+                self._dig_pos = (r, c)
+                self._dig_hits = 1
 
     # ------------------------------------------------------------ 基础判定
     @staticmethod
@@ -441,7 +505,26 @@ class HoundsBrain:
                 return False
         return True
 
-    def _dodge_drop(self, state: HoundsState) -> HoundsAction | None:
+    def _falling_threat(self, grid: list[list[int]], r: int, c: int) -> bool:
+        """本列头顶是否有「悬空可落块」：狗与上方最近实体块之间夹着空格（块正悬着，随时砸下来）。
+
+        贴着狗（空隙 0）的方块是压住的，不会砸；空隙 ≥1 才会落。
+        """
+        gap, cell = self._gap_above(grid, r, c)
+        return gap >= 1 and (is_soft(cell) or cell == int(HoundCell.SPARTAN))
+
+    def _gap_above(self, grid: list[list[int]], r: int, c: int) -> tuple[int, int]:
+        """返回 (狗与上方最近实体块之间的空格数, 该块类型)；上方全空返回 (-1, EMPTY)。"""
+        gap = 0
+        for rr in range(r - 1, -1, -1):
+            cell = int(grid[rr][c])
+            if is_walkable(cell):
+                gap += 1
+                continue
+            return gap, cell
+        return -1, int(HoundCell.EMPTY)
+
+    def _dodge_drop(self, state: HoundsState, side_only: bool = False) -> HoundsAction | None:
         """躲天花板掉块：优先横移到「上方有盖」的列，其次向下推进让位。"""
         rows, cols, grid = state.rows, state.cols, state.grid
         r, c = state.dog_pos  # type: ignore[misc]
@@ -455,11 +538,15 @@ class HoundsBrain:
                 continue
             if cell == int(HoundCell.LAYER) and (r, nc) in self._blocked_layers:
                 continue
+            if (r, nc) in self._invincible:
+                continue
             score = 1.0 if is_walkable(cell) else 0.4
             if not self._open_overhead(grid, r, nc):
                 # 上方有块压着 = 有盾：天花板掉块先砸那块，自己更安全
                 hard_cover = any(int(grid[rr][nc]) == int(HoundCell.HARD) for rr in range(0, r))
                 score += 1.8 if hard_cover else 0.9
+            if self._falling_threat(grid, r, nc):
+                score -= 2.5      # 目标列也不能是悬空块底下
             if self._prev_move_dir == step:
                 score += 0.35
             elif self._prev_move_dir == -step:
@@ -468,6 +555,8 @@ class HoundsBrain:
                 best = (score, HoundsAction(move_name if is_walkable(cell) else dig_name, 'dodge_drop'))
         if best is not None:
             return best[1]
+        if side_only:
+            return None       # 悬空块正上方时不能往下钻（会一路被跟着砸）
         below = self._cell_type(grid, rows, cols, r + 1, c)
         if r + 1 < rows and is_diggable_once(int(below)) and (r + 1, c) not in self._blocked_layers:
             return HoundsAction('dig_down', 'dodge_dig')
@@ -517,6 +606,8 @@ class HoundsBrain:
             if nc < 0 or nc >= cols:
                 continue
             cell = int(grid[r][nc])
+            if (r, nc) in self._invincible:
+                continue
             if not (is_walkable(cell) or is_soft(cell)):
                 continue
             below = self._cell_type(grid, rows, cols, r + 1, nc)

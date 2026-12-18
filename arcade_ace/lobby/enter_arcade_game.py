@@ -285,8 +285,13 @@ class EnterArcadeGameOperation(ZOperation):
         return is_locked_vehicle_texts([t for t, _, _ in words])
 
     def _prepare_mach25_vehicle(self, info: PageInfo) -> bool:
-        """在 25 马赫选车界面完成配置切换次数，并确保最终停在已解锁车辆上。"""
+        """在 25 马赫选车界面完成配置切换次数，并确保最终停在已解锁车辆上。
+
+        原则：**未解锁车辆一律不选**；只在已解锁车辆里挑（配置了偏好车名则优先它，
+        否则停在第一辆已解锁车）。真机日志里出现过反复切到未解锁车后直接开始的问题。
+        """
         desired = int(getattr(self.config, 'mach25_switch_times', 0) or 0) if self.config is not None else 0
+        prefer = str(getattr(self.config, 'mach25_vehicle', '') or '').strip()
         if desired > 0 and not self._vehicle_switch_done:
             log.info('25马赫：选车界面执行 %d 次切换（选择困难症）', desired)
             # 左右交替切换：即使车辆列表到头不循环，每一次按键也都真实换车并累计次数
@@ -297,22 +302,23 @@ class EnterArcadeGameOperation(ZOperation):
             time.sleep(0.2)
 
         locked = self._vehicle_locked_now() or info.locked_vehicle
+        if not locked:
+            log.info('25马赫：当前车辆已解锁，直接使用%s', f'（偏好：{prefer}）' if prefer else '')
+            return True
+
+        # 扫描一圈已解锁车辆：先向右扫 6 辆，再向左扫 8 辆（列表不循环时也能兜住）
         cycles = 0
-        max_cycles = 8
-        while locked and cycles < max_cycles:
-            cycles += 1
-            # 前 4 次向右找出口；若右端不循环卡在锁定车，后 4 次向左扫回默认可用车
-            direction = 'right' if cycles <= 4 else 'left'
-            log.warning('25马赫：当前车辆未解锁，向%s切换到下一辆（第 %d 次）',
-                        '右' if direction == 'right' else '左', cycles)
-            self._tap_vehicle_key(direction)
-            time.sleep(0.36)
-            locked = self._vehicle_locked_now()
-        if cycles > 0 and not locked:
-            log.info('25马赫：已切换到可用车辆（未解锁车辆跳过 %d 次）', cycles)
-        elif locked:
-            log.warning('25马赫：连续 %d 次切换后仍识别到未解锁说明，将尝试开始并校验', max_cycles)
-        return not locked
+        for direction, limit in (('right', 6), ('left', 8)):
+            for _ in range(limit):
+                cycles += 1
+                self._tap_vehicle_key(direction)
+                time.sleep(0.36)
+                if not self._vehicle_locked_now():
+                    log.info('25马赫：已切到可用车辆（向%s第 %d 次，跳过未解锁车辆）', direction, cycles)
+                    return True
+            log.warning('25马赫：向%s扫了 %d 辆仍是未解锁，换方向继续找', direction, limit)
+        log.warning('25马赫：连续 %d 次切换后仍识别到未解锁说明，将尝试开始并校验', cycles)
+        return False
 
     # ------------------------------------------------------------ 开始游戏
     def _click_start_and_verify(self, info: PageInfo) -> bool:

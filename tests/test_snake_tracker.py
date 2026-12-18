@@ -1,0 +1,74 @@
+"""蛇对蛇运动模型跟踪器单元测试（纯标准库 unittest）。"""
+
+from __future__ import annotations
+
+import unittest
+
+from arcade_ace.games.snake_tracker import SnakeTracker
+
+
+def _body(head: tuple[int, int], n: int, d: int = 0) -> list[tuple[int, int]]:
+    dr, dc = ((-1, 0), (0, 1), (1, 0), (0, -1))[d]
+    return [(head[0] + dr * i, head[1] + dc * i) for i in range(n)]
+
+
+class TestSnakeTracker(unittest.TestCase):
+
+    def test_advances_by_time(self) -> None:
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 5), now=100.0, cell_dt=0.10)
+        self.assertEqual(t.head, (10, 5))
+        t.update((10, 5), 0, _body((10, 5), 5), now=100.05, cell_dt=0.10)
+        self.assertEqual(t.head, (10, 5))          # 还没到一个格周期
+        t.update((10, 5), 0, _body((10, 5), 5), now=100.11, cell_dt=0.10)
+        self.assertEqual(t.head, (9, 5))           # 前进一格
+        self.assertEqual(len(t.body), 5)
+
+    def test_turn_applies_at_next_cell_boundary(self) -> None:
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        self.assertTrue(t.can_turn(0.05))
+        t.commit_turn(1)                            # 立刻右转
+        self.assertEqual(t.dir, 0)                  # 还没有生效
+        self.assertFalse(t.can_turn(0.06))          # 本格不重复发
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.11, cell_dt=0.10)
+        self.assertEqual(t.dir, 1)                  # 格边界生效
+        self.assertEqual(t.head, (10, 6))
+
+    def test_vision_one_cell_ahead_snaps(self) -> None:
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        t.update((9, 5), 0, _body((9, 5), 4), now=0.03, cell_dt=0.10)
+        self.assertEqual(t.head, (9, 5))
+        self.assertTrue(t.synced)
+
+    def test_wild_vision_is_ignored(self) -> None:
+        # 视觉蛇头跳到 4 格外（食物/敌蛇误识别）：模型不被带偏
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        t.update((10, 1), 0, _body((10, 1), 4), now=0.02, cell_dt=0.10)
+        self.assertEqual(t.head, (10, 5))
+        self.assertFalse(t.synced)
+        # 连续多帧仍然对不上才硬同步
+        for i in range(6):
+            t.update((10, 1), 0, _body((10, 1), 4), now=0.03 + i * 0.02, cell_dt=0.10)
+        self.assertEqual(t.head, (10, 1))
+
+    def test_phase_window_limits_spam(self) -> None:
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        self.assertFalse(t.can_turn(0.0))    # 刚进格：太早
+        self.assertTrue(t.can_turn(0.06))    # 窗口内
+        self.assertFalse(t.can_turn(0.099))  # 太晚（可能算到下一格）
+
+    def test_pause_does_not_teleport(self) -> None:
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        t.update((10, 5), 0, _body((10, 5), 4), now=1.0, cell_dt=0.10)
+        # 卡顿 1s 最多推进 3 格，并且时钟被拉回当前
+        self.assertLessEqual(abs(t.head[0] - 10), 3)
+        self.assertLess(t.phase(1.0), 0.5)
+
+
+if __name__ == '__main__':
+    unittest.main()

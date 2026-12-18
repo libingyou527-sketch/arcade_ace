@@ -18,7 +18,7 @@ from ..core.timing import Cooldown, clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import Mach25Brain, Mach25State
+from .mach25_brain import Mach25Action, Mach25Brain, Mach25State
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -67,6 +67,12 @@ class Mach25Op(BaseArcadeGameOp):
         self._last_end_ocr_at: float = -1e9
         self._debug_saved: bool = False
         self._finished: bool = False
+        # 诊断：旧版全程零日志，无法区分「没识别到锥」和「识别到但没发键」，真机表现为小车不动
+        self._frames_total: int = 0
+        self._last_diag_at: float = 0.0
+        self._last_steer_reason: str = ''
+        self._nohazard_since: float = 0.0
+        self._nohazard_saved: bool = False
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -90,6 +96,11 @@ class Mach25Op(BaseArcadeGameOp):
         # 说明：25马赫的选车切换/未解锁车辆过滤已在进入流程（EnterArcadeGameOperation）
         # 的准备页处理；对局内绝不能再按方向键（否则会操控赛车乱变道）。
         raw = self.vision.analyze(screen)
+        self._frames_total += 1
+        if not raw.ok:
+            if self._frames_total in (1, 30) or self._frames_total % 300 == 0:
+                log.warning('25马赫：视觉解析失败（第 %d 帧，画面 %dx%d）', self._frames_total,
+                            screen.shape[1], screen.shape[0])
         self._observe_pickups(raw, now)
 
         state = Mach25State(
@@ -105,7 +116,12 @@ class Mach25Op(BaseArcadeGameOp):
             clocks_collected=self._clocks_collected,
         )
         action = self.brain.decide(state)
+        safety = self._safety_steer(raw)
+        if safety != 0:
+            # 保命优先：动态规划有时会为了后续收益留在原车道，但锥已经贴脸时先躲再说
+            action = Mach25Action(safety, 'safety_dodge', None)
         self._apply_steer(action.steer)
+        self._diagnose(screen, raw, action, now)
 
         # 限频 HUD OCR
         if now - self._last_hud_at >= _HUD_INTERVAL_S:
@@ -128,7 +144,7 @@ class Mach25Op(BaseArcadeGameOp):
         return self.tick_wait()
 
     def _observe_pickups(self, raw: Any, now: float) -> None:
-        """道具进入车头区域（y≥0.86 且同车道）时估计拾取效果；仅用于策略调权，不改变避障。"""
+        """道具驶过车头（y≥0.86 且同车道）时估计拾取效果，仅用于策略调权。"""
         try:
             for it in raw.items:
                 if float(it.y) < 0.86 or abs(float(it.lane) - self._lane) > 0.65:
@@ -149,6 +165,59 @@ class Mach25Op(BaseArcadeGameOp):
             pass
         if now > self._speed_until:
             self._speed_est = 1.0
+
+    # ------------------------------------------------------------ 保命闪避
+    def _safety_steer(self, raw: Any) -> int:
+        """最近锥已经贴到本车道时无条件闪到相邻安全车道（不依赖动态规划是否愿意动）。"""
+        near = [h for h in raw.hazards
+                if abs(float(h.lane) - self._lane) < 0.6 and float(h.y) >= 0.55]
+        if not near:
+            return 0
+        for cand in (self._lane - 1, self._lane + 1):
+            if cand < self._lo or cand > self._hi:
+                continue
+            blocked = any(abs(float(h.lane) - cand) < 0.6 and float(h.y) >= 0.55
+                          for h in raw.hazards)
+            if not blocked:
+                return -1 if cand < self._lane else 1
+        return 0
+
+    # ------------------------------------------------------------ 诊断
+    def _diagnose(self, screen: Any, raw: Any, action: Any, now: float) -> None:
+        """可观测性：首帧存图 + 每 2s 一条状态 + 动作变化即时打日志 + 长时间无锥告警。"""
+        if not self._debug_saved:
+            self._debug_saved = True
+            save_debug_frame(self.ctx, screen, 'mach25_start')
+
+        if action.steer != 0 and action.reason != self._last_steer_reason:
+            log.info('25马赫：转向 %+d（%s）车道 %d→%d，尖锥 %d 个',
+                     action.steer, action.reason, round(self._lane),
+                     round(self._lane) + action.steer, len(raw.hazards))
+        self._last_steer_reason = action.reason if action.steer != 0 else ''
+
+        if not raw.hazards:
+            if self._nohazard_since <= 0:
+                self._nohazard_since = now
+            elif not self._nohazard_saved and now - self._nohazard_since >= 4.0:
+                self._nohazard_saved = True
+                log.warning('25马赫：连续 %.1fs 未识别到任何尖锥（车道=%d，道具=%d），保存诊断帧；'
+                            '若持续如此说明颜色阈值与本机画面不匹配',
+                            now - self._nohazard_since, round(self._lane), len(raw.items))
+                save_debug_frame(self.ctx, screen, 'mach25_nohazard')
+        else:
+            self._nohazard_since = 0.0
+
+        if now - self._last_diag_at >= 2.0:
+            self._last_diag_at = now
+            near = max(raw.hazards, key=lambda h: h.y) if raw.hazards else None
+            if near is not None:
+                log.info('25马赫：状态 车道=%d 尖锥=%d 道具=%d 最近锥=(车道%.1f y=%.2f) 动作=%s%s 车速×%.2f',
+                         round(self._lane), len(raw.hazards), len(raw.items),
+                         near.lane, near.y, action.reason, f'{action.steer:+d}' if action.steer else '',
+                         self._speed_est)
+            else:
+                log.info('25马赫：状态 车道=%d 无尖锥 道具=%d 动作=%s 车速×%.2f',
+                         round(self._lane), len(raw.items), action.reason, self._speed_est)
 
     # ------------------------------------------------------------ 转向
     def _apply_steer(self, steer: int) -> None:

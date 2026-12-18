@@ -15,7 +15,9 @@ from ..core.frame_reader import save_debug_frame
 from ..vision.snake_vision import SnakeRawFrame, SnakeVision
 from .base import BaseArcadeGameOp, find_word_pos, ocr_words_with_pos
 from .score_parse import extract_score_from_words, has_any_keyword
-from .snake_brain import DIR_NAMES, DIR_VEC, OPPOSITE, SnakeAction, SnakeBrain, SnakeState
+from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, DIR_NAMES, OPPOSITE,
+                          SnakeAction, SnakeBrain, SnakeState)
+from .snake_tracker import SnakeTracker
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -37,11 +39,7 @@ LOAD_TIMEOUT_SECONDS = 45.0    # 等待棋盘与玩家蛇出现的最大时长
 START_TIMEOUT_S = 8.0          # 按下启动方向后仍未观察到移动的最长时间
 
 START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
-TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（等画面反映上次输入）
-SAME_CELL_TURN_COOLDOWN_S = 0.16  # 同一格内重复发送转向的最小间隔
-TURN_PHASE_MIN = -0.42         # 蛇头刚进入本格即尽快转向：输入有约半格延迟，必须提前发
-TURN_PHASE_MAX = 0.12          # 超过格中心就不再发键（否则会被算到下一格才生效 → 吃球过冲/撞身）
-TURN_PHASE_MAX_BOOST = 0.02    # 加速态格间时间约减半：必须更早转向
+TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（防止按键在队列里堆积）
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
@@ -91,13 +89,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._cell_dt_ema: float = 0.0
         self._last_head_cell: tuple[int, int] | None = None
         self._last_head_at: float = 0.0
-        self._last_state_at: float = 0.0
         self._invincible_on: bool = False
-        # 转向提交记账：同一格只允许一次转向；上一转向未被画面确认前禁止发反方向
-        self._turn_cell: tuple[int, int] | None = None
-        self._pending_dir: int | None = None
-        self._reject_count: int = 0
-        self._reject_streak: int = 0
+        # 运动模型：按格周期推进 + 视觉校正，避免逐帧信任视觉导致误转/自撞
+        self.tracker: SnakeTracker = SnakeTracker()
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -155,11 +149,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_input_dir = None
         self._start_tap_count = 0
         self._lost_since = 0.0
-        self._turn_cell = None
-        self._pending_dir = None
-        self._reject_count = 0
-        self._reject_streak = 0
-        self._last_state_at = 0.0
+        self.tracker.reset()
         self._last_status_log_at = now
         self._save_debug_once(screen, 'snake_board', force=False)
         log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 蛇头=%s 朝向=%s 眼睛=%s',
@@ -183,8 +173,6 @@ class SnakeDuelOp(BaseArcadeGameOp):
         hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
         if state is None or hud_gone:
             return self._on_state_lost(screen, now, raw, '计分板消失' if hud_gone and state is not None else None)
-        if not self._state_plausible(state, now):
-            return self.tick_wait()
 
         if self._lost_since > 0:
             log.info('蛇对蛇：画面恢复（丢失 %.2fs，第 %d 帧重新捕获蛇头 %s）',
@@ -193,7 +181,6 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._next_ocr_at = 0.0
         self._state_frames += 1
         self._prev_state = state
-        self._last_state_at = now
 
         head = state.player_body[0]
         if self._last_head_cell is None:
@@ -251,7 +238,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         return raw
 
     def _control(self, state: SnakeState, now: float) -> None:
-        """每一帧都调用：未启动时反复点当前朝向；已移动后按蛇头相位决策转向。"""
+        """每一帧都调用：未启动时反复点当前朝向；已移动后由运动模型给出蛇头/相位再决策。"""
         head_r, head_c = state.player_body[0]
         cur_dir = int(state.direction)
 
@@ -268,88 +255,76 @@ class SnakeDuelOp(BaseArcadeGameOp):
                              DIR_NAMES[cur_dir].upper(), self._start_tap_count - 1, now - self._play_started_at)
             return
 
+        # 运动模型：视觉只做校正，蛇头/朝向/蛇身以模型为准（每格 1~2 帧时视觉会跳到食物/敌蛇上）
+        cell_dt = self._cell_dt_ema if self._cell_dt_ema > 0 else 0.10
+        vision_head: tuple[int, int] | None = state.player_body[0]
+        # 视觉蛇头落在一格「食物/道具」上时一定是误识别（自己的头不会在食物格里）：
+        # 喂 None 让模型按时间继续推进，避免被带偏、也避免 6 帧后同步到假蛇头。
+        if vision_head is not None:
+            vr, vc = vision_head
+            if 0 <= vr < state.rows and 0 <= vc < state.cols and state.grid[vr][vc] in (CELL_FOOD, CELL_POWER):
+                vision_head = None
+        self.tracker.update(vision_head, cur_dir, state.player_body, now, cell_dt)
+        state = self._model_state(state)
+        head_r, head_c = state.player_body[0]
+        cur_dir = int(state.direction)
+
         if bool(state.invincible) != self._invincible_on:
             self._invincible_on = bool(state.invincible)
             log.info('蛇对蛇：%s彩色无敌蛇身识别（蛇头=%s 长度=%d）',
                      '进入' if self._invincible_on else '退出', _fmt_cell((head_r, head_c)),
                      len(state.player_body))
 
-        # 视觉已确认上一转向生效：解除待生效锁
-        if self._pending_dir is not None and cur_dir == self._pending_dir:
-            self._pending_dir = None
-        elif self._pending_dir is not None and self._turn_cell is not None and (head_r, head_c) != self._turn_cell:
-            # 已经换格：上一格的转向要么生效（cur_dir 已变）要么被覆盖，锁必须释放，否则会永久卡死
-            self._pending_dir = None
-        if self._turn_cell is not None and (head_r, head_c) != self._turn_cell:
-            # 换格：新格重新获得一次转向配额（否则绕一圈回到同一坐标时会被误判成「本格已转过」）
-            self._turn_cell = None
-
         action: SnakeAction = self.brain.decide(state)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
         self._apply_boost(bool(action.boost))
 
         if desired == cur_dir:
-            return   # 本格保持直行：不清 pending，等画面确认或换格再解锁
+            return
         if desired == OPPOSITE[cur_dir]:
             return  # 视觉异常时的保护：绝不反向
-        # 一局中每个蛇头格只允许发一次转向：同一格连发两个方向会被游戏连转两次（180° 回头撞自己）
-        if self._turn_cell == (head_r, head_c):
+        if not self.tracker.can_turn(now):
             return
-        # 上一转向还没在画面上生效前，禁止再发它的反方向（会被判定成回头）
-        if self._pending_dir is not None and desired == OPPOSITE[self._pending_dir]:
-            log.debug('蛇对蛇：忽略未生效转向的反向指令 %s（待生效=%s）',
-                      DIR_NAMES[desired], DIR_NAMES[self._pending_dir])
-            return
-
         if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
             return
 
-        # 蛇头在格内的前进相位（+0.5 表示即将离开本格，-0.5 表示刚进入本格）
-        head_pos = state.head_pos or (float(head_c), float(head_r))
-        cur_dr, cur_dc = DIR_VEC[cur_dir]
-        phase = (head_pos[0] - head_c) * cur_dc + (head_pos[1] - head_r) * cur_dr
-        phase_max = TURN_PHASE_MAX
-        if self._boost_down and 0 < self._cell_dt_ema < 0.22:
-            phase_max = TURN_PHASE_MAX_BOOST
-        if phase < TURN_PHASE_MIN or phase > phase_max:
-            return
-
+        phase = self.tracker.phase(now)
         self._send_direction(desired, head_r, head_c, now)
-        self._turn_cell = (head_r, head_c)
-        self._pending_dir = desired
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s）',
+        self.tracker.commit_turn(desired)
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
-                 len(state.player_body), phase, '加速中' if self._boost_down else '常速')
+                 len(state.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
+                 '' if self.tracker.synced else '，视觉偏离-按模型')
 
-    def _state_plausible(self, state: SnakeState, now: float) -> bool:
-        """拒绝物理不可能的蛇头跳变：坏帧（特效/浮字/无敌彩虹误判）不参与决策，沿用上一状态。"""
-        head = state.player_body[0]
-        prev = self._prev_state
-        if prev is None or not prev.player_body:
-            return True
-        ph = prev.player_body[0]
-        dt = max(1e-3, now - self._last_state_at) if self._last_state_at > 0 else 0.06
-        cell_dt = self._cell_dt_ema if self._cell_dt_ema > 0 else 0.10
-        allowed = max(2, int(dt / max(0.045, cell_dt)) + 1)
-        jump = abs(head[0] - ph[0]) + abs(head[1] - ph[1])
-        if jump <= allowed:
-            self._reject_streak = 0
-            return True
-        self._reject_streak += 1
-        if self._reject_streak > 6:
-            # 连续多帧都对不上：说明是整体错位而不是坏帧，直接接受并重置参考，避免永久卡死
-            log.info('蛇对蛇：连续 %d 帧异常，放弃坏帧过滤并接受当前蛇头 %s（长度 %d）',
-                     self._reject_streak, _fmt_cell(head), len(state.player_body))
-            self._reject_streak = 0
-            self._reject_count = 0
-            return True
-        self._reject_count += 1
-        if self._reject_count <= 3 or self._reject_count % 20 == 0:
-            log.info('蛇对蛇：丢弃异常帧（蛇头 %s→%s 跳 %d 格 > 允许 %d，累计 %d 帧），沿用上一状态',
-                     _fmt_cell(ph), _fmt_cell(head), jump, allowed, self._reject_count)
-        return False
-
+    def _model_state(self, state: SnakeState) -> SnakeState:
+        """用运动模型的蛇头/朝向/蛇身重建状态；模型未就绪时原样返回。"""
+        if not self.tracker.ready or self.tracker.head is None:
+            return state
+        head = self.tracker.head
+        body = self.tracker.body or [head]
+        rows, cols = state.rows, state.cols
+        grid = [row[:] for row in state.grid]
+        body_set = set(body)
+        for r in range(rows):
+            for c in range(cols):
+                if grid[r][c] == CELL_PLAYER and (r, c) not in body_set:
+                    grid[r][c] = CELL_EMPTY
+        for (r, c) in body:
+            if 0 <= r < rows and 0 <= c < cols:
+                grid[r][c] = CELL_PLAYER
+        return SnakeState(
+            rows=rows,
+            cols=cols,
+            grid=grid,
+            player_body=body,
+            direction=int(self.tracker.dir),
+            invincible=bool(state.invincible),
+            length=max(1, len(body)),
+            frame_id=state.frame_id,
+            head_pos=state.head_pos,
+            enemy_heads=list(state.enemy_heads),
+        )
     def _send_direction(self, direction: int, head_r: int, head_c: int, now: float) -> None:
         # 异步按住 50ms：后台线程发送，不阻塞取帧/视觉/决策循环（旧版同步 sleep 50ms 会直接拖慢下一帧）
         direction_name = DIR_NAMES[direction]
