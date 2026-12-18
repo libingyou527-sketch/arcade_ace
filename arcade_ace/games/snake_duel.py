@@ -35,6 +35,7 @@ RESULT_SCORE_ROI: tuple[int, int, int, int] = (620, 505, 1340, 640)
 LOST_CHECK_DELAY_S = 0.35      # 丢失画面持续这么久后才开始 OCR 排查结算
 LOST_OCR_INTERVAL_S = 0.55     # 丢失期间 OCR 结算的间隔
 LOST_FAIL_SECONDS = 15.0       # 持续无法识别玩家蛇的最长容忍时间
+LOST_MODEL_DRIVE_S = 6.0       # 丢失视觉期间仍用运动模型继续避障的时长
 LOAD_TIMEOUT_SECONDS = 45.0    # 等待棋盘与玩家蛇出现的最大时长
 START_TIMEOUT_S = 8.0          # 按下启动方向后仍未观察到移动的最长时间
 
@@ -279,6 +280,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             vr, vc = vision_head
             if 0 <= vr < state.rows and 0 <= vc < state.cols and state.grid[vr][vc] in (CELL_FOOD, CELL_POWER):
                 vision_head = None
+        self.tracker.set_bounds(state.rows, state.cols)
         self.tracker.update(vision_head, cur_dir, state.player_body, now, cell_dt)
         state = self._model_state(state)
         head_r, head_c = state.player_body[0]
@@ -322,6 +324,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
         head = self.tracker.head
         body = self.tracker.body or [head]
         rows, cols = state.rows, state.cols
+        # 盘外格一律丢掉：模型蛇头一旦跑到 (-1,c)，决策会带着负索引绕到末行，看起来就是「撞最上面的墙」
+        body = [(r, c) for (r, c) in body if 0 <= r < rows and 0 <= c < cols] or [head]
+        if not (0 <= head[0] < rows and 0 <= head[1] < cols):
+            # 模型蛇头出界（撞墙瞬间/视觉错乱）：这一帧不采信模型，交回视觉状态
+            return state
         grid = [row[:] for row in state.grid]
         body_set = set(body)
         for r in range(rows):
@@ -386,6 +393,19 @@ class SnakeDuelOp(BaseArcadeGameOp):
             log.info('蛇对蛇：画面中暂时丢失玩家蛇（%s，实测帧间隔 %.0fms），等待恢复或结算', reason, dt_ms)
             self._save_debug_once(screen, 'snake_lost', force=True)
         lost_for = now - self._lost_since
+
+        # 丢失期间不能「放着不管」：蛇一定还在按格前进，直着走两秒必然撞墙/撞自己。
+        # 运动模型不依赖视觉，这时用它继续避障；视觉回来后再按视觉校正。
+        if (self._moving and self._prev_state is not None and self.tracker.ready
+                and lost_for <= LOST_MODEL_DRIVE_S):
+            model_state = self._model_state(self._prev_state)
+            if model_state is not self._prev_state:
+                if now - getattr(self, '_lost_drive_at', 0.0) >= 1.0:
+                    self._lost_drive_at = now
+                    log.info('蛇对蛇：丢失视觉 %.1fs，按运动模型蛇头=%s 朝向=%s 继续避障',
+                             lost_for, _fmt_cell(model_state.player_body[0]),
+                             DIR_NAMES[int(model_state.direction)])
+                self._control(model_state, now)
 
         # 丢失持续一小段时间后才做结算 OCR（可能是特效/闪烁/过场）
         if lost_for >= LOST_CHECK_DELAY_S and now >= self._next_ocr_at:

@@ -51,8 +51,12 @@ LAYER_MAX_ATTEMPTS = 2  # 距离层/暗蓝花纹块攻击尝试上限：2 次仍
 # 距离层只在「百层整」附近出现（depth 100/200/…）：其它位置的同类花纹块是不可破坏的无敌块，
 # 直接绕开而不是去打（真机日志里出现过一直对着无敌块攻击）。
 LAYER_DEPTH_WINDOW = 3
-# 同一格连挖这么多次仍不消失 → 判为无敌块，永久绕开（覆盖视觉把无敌块看成普通块的漏判）
-INVINCIBLE_DIG_LIMIT = 4
+# 同一格连挖这么多次仍不消失 → 判为无敌块，永久绕开（覆盖视觉把无敌块看成普通块的漏判）。
+# 取 6 而不是 4：斯巴达块要 5 下才碎，硬块在高深度也需要多下，4 下就拉黑会把正常通路一起拉黑
+# （真机深度 226 那局整盘几乎全 H，狗连续 4 下打不穿就被判死路 → 卡在原地打转）。
+INVINCIBLE_DIG_LIMIT = 6
+# 同一格连续这么多帧没走动 → 判定卡住，清空所有「打不动」黑名单并强制破局
+STUCK_FRAMES = 22
 
 
 def is_soft(cell: int) -> bool:
@@ -131,6 +135,13 @@ class HoundsBrain:
         self._invincible: set[tuple[int, int]] = set()
         # 不稳定帧续行记忆：方块下落动画期间也要保持推进，不能原地干等挨砸
         self._resume_action: HoundsAction | None = None
+        # 卡住检测：同一格连续多少帧没位移 / 破局方向
+        self._last_dog_cell: tuple[int, int] | None = None
+        self._stuck_frames: int = 0
+        self._breakout_flip: int = 0
+        # 下落块攻击记账：同一威胁只打这么多下，打不碎就改横移躲
+        self._falling_atk_pending: int = 0
+        self._falling_atk_signature: tuple[int, int, int] | None = None
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -152,6 +163,26 @@ class HoundsBrain:
                 self._remember_lateral(escape)
                 return escape
 
+        # 卡住检测：同一格连续 22 帧（约 1.5s）没有任何位移 → 之前记的「打不动」很可能是误判
+        # （视觉把普通块看成硬块、或斯巴达没打满），清空黑名单并强制破局，别在原地打转。
+        if state.dog_pos == self._last_dog_cell:
+            self._stuck_frames += 1
+        else:
+            self._last_dog_cell = state.dog_pos
+            self._stuck_frames = 0
+        if self._stuck_frames >= STUCK_FRAMES:
+            self._stuck_frames = 0
+            self._invincible.clear()
+            self._exhausted.clear()
+            self._blocked_layers.clear()
+            self._dig_hits = 0
+            self._reset_spartan()
+            self._reset_layer()
+            breakout = self._breakout_move(state, r, c)
+            if breakout is not None:
+                self._remember_lateral(breakout)
+                return breakout
+
         if not state.stable:
             # 不稳定 = 方块正在下落。此时原地干等最危险：天花板掉块会连续砸中不动的狗。
             # 所以保持推进：优先向下挖/自然下落，下方堵死才沿用上一步横移。
@@ -169,6 +200,12 @@ class HoundsBrain:
                     side_cell = int(grid[r][nc])
                     if is_walkable(side_cell) or is_diggable_once(side_cell):
                         return HoundsAction(ra.kind, 'unstable_move')
+            # 下落动画期间连「下 / 横」都不通：先吸碎头顶那块，总比站着被砸强
+            if r - 1 >= 0:
+                above_u = int(grid[r - 1][c])
+                if is_diggable_once(above_u) and (r - 1, c) not in self._invincible:
+                    self._prev_move_dir = 0
+                    return HoundsAction('dig_up', 'unstable_dig_up')
             return HoundsAction('wait', 'unstable_blocked')
 
         below_type = self._cell_type(grid, rows, cols, r + 1, c)
@@ -237,6 +274,17 @@ class HoundsBrain:
                       or below_invincible or is_spike(int(below_type))
                       or (below_spartan and (r + 1, c) in self._exhausted))
         hanging = self._has_hanging_block(grid, r, c)
+
+        # 头顶刚砸下来的块也要打掉：下方是硬块/斯巴达打不动、人又已经停滞 ≥0.9s 时，
+        # 干等就是被上面那块反复砸。向上吸碎它，既消威胁又能腾出上方空间。
+        above_cell = self._cell_type(grid, rows, cols, r - 1, c)
+        if (r - 1 >= 0 and is_diggable_once(int(above_cell))
+                and (r - 1, c) not in self._blocked_layers
+                and (r - 1, c) not in self._invincible
+                and state.idle_seconds >= 0.9
+                and (below_hard or below_spartan)):
+            self._prev_move_dir = 0
+            return HoundsAction('dig_up', 'clear_above')
 
         # 0.5) 斯巴达续击：受击后块会龟裂变暗，视觉上常被重新分类成普通块甚至硬块，
 #      旧逻辑「格子里不再是 SPARTAN 就清零」会让它打两下就放弃。
@@ -549,6 +597,28 @@ class HoundsBrain:
             if not is_walkable(int(grid[rr][c])):
                 return False
         return True
+
+    def _breakout_move(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
+        """破局：不信任任何「打不动/不可走」记账，按「下 → 横 → 跳」硬推一步。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        below = self._cell_type(grid, rows, cols, r + 1, c)
+        if r + 1 < rows and is_walkable(int(below)):
+            self._prev_move_dir = 0
+            return HoundsAction('drop', 'breakout_drop')
+        if r + 1 < rows and not is_spike(int(below)):
+            self._prev_move_dir = 0
+            return HoundsAction('dig_down', 'breakout_dig')
+        self._breakout_flip = 1 - self._breakout_flip
+        step = 1 if self._breakout_flip == 0 else -1
+        for _ in range(2):
+            nc = c + step
+            if 0 <= nc < cols:
+                cell = int(grid[r][nc])
+                if not is_spike(cell) and not is_walkable(cell):
+                    self._prev_move_dir = step
+                    return HoundsAction('dig_right' if step > 0 else 'dig_left', 'breakout_side')
+            step = -step
+        return HoundsAction('jump', 'breakout_jump')
 
     def _falling_threat(self, grid: list[list[int]], r: int, c: int) -> bool:
         """本列头顶是否有「悬空可落块」：狗与上方最近实体块之间夹着空格（块正悬着，随时砸下来）。

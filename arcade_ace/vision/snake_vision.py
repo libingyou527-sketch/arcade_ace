@@ -485,33 +485,34 @@ class SnakeVision:
 
         solid_nbrs = ((0, 1), (0, -1), (1, 0), (-1, 0))
         inv_evidence = False
+        # 先全盘统计橙色格：无敌（彩虹）态最硬的判据就是「全身几乎没有橙色格了」，
+        # 只看蛇头格颜色会被敌蛇/食物误判带偏（真机日志出现过逐帧进出无敌态、身体被吞到 35 格）。
+        player_cells_all: set[tuple[int, int]] = {
+            (r, c) for r in range(board.rows) for c in range(board.cols)
+            if raw.labels[r][c] == 'PLAYER'
+        }
         player_cells: set[tuple[int, int]] = set()
         if raw.head_cell is not None and board.in_bounds(raw.head_cell[0], raw.head_cell[1]):
             head = raw.head_cell
             head_label = raw.labels[head[0]][head[1]]
             if head_label == 'PLAYER':
-                player_cells: set[tuple[int, int]] = {
-                    (r, c) for r in range(board.rows) for c in range(board.cols)
-                    if raw.labels[r][c] == 'PLAYER'
-                }
+                player_cells = set(player_cells_all)
                 player_cells.add(head)
                 # 无敌期间全身变彩虹色：橙色格会骤减而身体仍在（彩色块被归为 SOLID/FOOD/POWER）
-                if prev_state is not None and prev_state.length >= 3 and len(player_cells) <= max(1, prev_state.length // 2 + 1):
-                    for dr, dc in solid_nbrs:
-                        nr, nc = head[0] + dr, head[1] + dc
-                        if board.in_bounds(nr, nc) and raw.labels[nr][nc] != 'EMPTY':
-                            inv_evidence = True
-                            break
+                if (prev_state is not None and prev_state.length >= 3
+                        and len(player_cells_all) <= 1
+                        and len(player_cells) <= max(1, prev_state.length // 2 + 1)):
+                    inv_evidence = True
             elif raw.eyes_detected or raw.head_dir is not None:
-                # 无敌彩色蛇身：蛇头格已不是橙色，但白眼仍能唯一确认蛇头
-                inv_evidence = True
+                # 无敌彩色蛇身：蛇头格已不是橙色，且全盘橙色格基本清零，但白眼仍能唯一确认蛇头
+                if prev_state is not None and prev_state.length >= 3 and len(player_cells_all) <= 1:
+                    inv_evidence = True
+                else:
+                    player_cells = set(player_cells_all)
             else:
                 player_cells = set()
         else:
-            player_cells = {
-                (r, c) for r in range(board.rows) for c in range(board.cols)
-                if raw.labels[r][c] == 'PLAYER'
-            }
+            player_cells = set(player_cells_all)
             if not player_cells:
                 return None
             endpoints = [p for p in player_cells if self._neighbor_count(p, player_cells) <= 1]
@@ -566,8 +567,9 @@ class SnakeVision:
             }
             trace_cells.add(head)
             prev_len_g = len(prev_state.player_body) if prev_state is not None else 0
-            # 长度只会因吃豆/道具 +1：上限卡死，避免把整盘彩色块/敌蛇吞进身体（曾出现长度 51）
-            max_len = max(6, prev_len_g + 1) if prev_len_g > 0 else 8
+            # 彩虹态的 trace 集合里全是「非空」格（含食物/敌蛇/彩色块），如果允许 +1 就会每帧都多吞一格
+            # （真机日志：长度 5→8→13→20→27→35，最后整盘都被算成身体）。这里只允许持平。
+            max_len = max(6, prev_len_g) if prev_len_g > 0 else 8
         else:
             trace_cells = set(player_cells)
             prev_len_g = len(prev_state.player_body) if prev_state is not None else 0

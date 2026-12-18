@@ -22,6 +22,7 @@ END_WORDS: tuple[str, ...] = ('点击空白处', '本局成绩', '最佳成绩',
 # HUD 右侧栏归一化 ROI（能量/生命/深度/分数所在的右侧信息栏，避开最右按键区）
 _HUD_ROI = (0.69, 0.05, 0.88, 0.96)
 _HUD_INTERVAL_S = 3.0
+_END_CHECK_INTERVAL_S = 1.6    # 终局 OCR 间隔：死亡画面棋盘仍在时靠它出局换下一款
 # 操作节奏：方向/攻击 async 排队（每次按住 40ms），连续挖块/五连击间隔 110ms（约 7~9 次/秒），
 # 下落时每 120ms 补点一次「下」加速下落并触发下落攻击；横移失败才重试/反向，不再乱跳。
 HOUNDS_TAP_TIME_S = 0.04
@@ -61,6 +62,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._depth: int = 0
         self._score: int = 0
         self._last_hud_at: float = -1e9
+        self._last_end_check_at: float = 0.0
+        self._end_hits: int = 0
         self._last_action_key: str = ''
         self._last_action_at: float = 0.0
         self._last_cmd_at: float = 0.0
@@ -99,6 +102,14 @@ class SoulHoundsOp(BaseArcadeGameOp):
             self._update_hud(screen)
             if self._lives is not None and self._lives <= 0:
                 return self.finish(True, 'no_lives', score=self._score)
+
+        # 结算判定不能只依赖「棋盘消失」：真机上死亡瞬间棋盘是静止画面，视觉仍认为棋盘在，
+        # 于是永远不进 _on_visual_lost，看起来就是「打死不出局、循环打同一款」。
+        if now - self._last_end_check_at >= _END_CHECK_INTERVAL_S:
+            self._last_end_check_at = now
+            end = self._check_end_once(screen, now)
+            if end is not None:
+                return end
 
         raw = self.vision.analyze(screen)
         if not raw.ok or raw.board is None:
@@ -321,6 +332,34 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # wait：不按键
 
     # ------------------------------------------------------------ 终局
+    _END_STRONG: tuple[str, ...] = (
+        '点击空白处', '本局成绩', '最佳成绩', '再来一次', '任意键继续', '本局得分', '挑战结束',
+    )
+
+    def _check_end_once(self, screen: Any, now: float) -> OperationRoundResult | None:
+        """每 1.6s 一次的终局 OCR：死亡画面的棋盘还在，靠这一步才能及时换下一款。"""
+        try:
+            words = ocr_words_with_pos(self.ctx, screen)
+        except Exception:
+            return None
+        texts = [t for t, _, _ in words]
+        hits = [t for t in texts if any(kw in t for kw in self._END_STRONG)]
+        if not hits:
+            self._end_hits = 0
+            return None
+        # 需要连续两次命中：结算面板弹出前偶尔会有单帧误识别，别把活局判死
+        self._end_hits += 1
+        if self._end_hits < 2:
+            return None
+        score = self._score
+        for text, _, _ in words:
+            val = parse_score_text(text)
+            if val is not None:
+                score = max(score, val)
+        save_debug_frame(self.ctx, screen, 'hounds_end')
+        log.info('噬魂犬：识别到结算画面（%s），本局结束', '／'.join(hits)[:60])
+        return self.finish(True, 'ended', score=score)
+
     def _on_visual_lost(self, screen: Any, now: float) -> OperationRoundResult:
         if self._board_lost_since <= 0:
             self._board_lost_since = now

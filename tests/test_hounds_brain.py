@@ -169,20 +169,45 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(act100.kind, 'dig_down')
         self.assertEqual(act100.reason, 'unlock_layer')
 
-    def test_invincible_block_blacklisted_after_four_digs(self) -> None:
-        # 视觉把无敌块看成普通块：连挖 4 次不消失 → 拉黑，不再攻击
+    def test_invincible_block_blacklisted_after_six_digs(self) -> None:
+        # 视觉把无敌块看成普通块：连挖 6 次不消失 → 拉黑，不再攻击
+        # （6 而不是 4：斯巴达要 5 下才碎、深度的硬块也要多下，4 下就拉黑会把正常通路判死）
         grid = make_grid(8, 5)
         grid[3][2] = int(HoundCell.BLOCK_RED)
         grid[2][1] = int(HoundCell.BLOCK_BLUE)
         grid[2][3] = int(HoundCell.BLOCK_BLUE)
         brain = HoundsBrain('depth')
         state = HoundsState(rows=8, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
-        for _ in range(4):
+        for _ in range(6):
             brain.note_dig_executed(3, 2, int(HoundCell.BLOCK_RED))
             brain.decide(state)
         self.assertIn((3, 2), brain._invincible)
         action = brain.decide(state)
         self.assertNotEqual(action.kind, 'dig_down')
+
+    def test_clear_above_when_below_is_hard_and_idle(self) -> None:
+        # 头顶砸下来的块：下方是硬块、人已停滞 ≥0.9s → 向上吸碎它，而不是干等挨砸
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[1][2] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=True,
+                           idle_seconds=1.0)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_up')
+        self.assertEqual(action.reason, 'clear_above')
+
+    def test_stuck_breaks_out_instead_of_waiting_forever(self) -> None:
+        # 同一格连续 22 帧没位移 → 清空「打不动」黑名单并强制向下挖，不能在原地打转
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=True)
+        action = None
+        for _ in range(23):
+            action = brain.decide(state)
+        self.assertIsNotNone(action)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'breakout_dig')
 
     def test_pomegranate_profile_walks_to_pomegranate(self) -> None:
         grid = make_grid(6, 5)

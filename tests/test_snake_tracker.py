@@ -54,6 +54,28 @@ class TestSnakeTracker(unittest.TestCase):
             t.update((10, 1), 0, _body((10, 1), 4), now=0.03 + i * 0.02, cell_dt=0.10)
         self.assertEqual(t.head, (10, 1))
 
+    def test_never_walks_through_top_wall(self) -> None:
+        # 真机事故：模型蛇头跑到 (-1,c) 还在继续 UP，决策带着负索引绕到末行 → 「撞最上面的墙」
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((1, 5), 0, _body((1, 5), 4), now=0.0, cell_dt=0.10)
+        t.update((0, 5), 0, _body((0, 5), 4), now=0.11, cell_dt=0.10)
+        self.assertEqual(t.head, (0, 5))
+        t.update((0, 5), 0, _body((0, 5), 4), now=0.30, cell_dt=0.10)
+        self.assertEqual(t.head, (0, 5))       # 顶到边界就不再推进
+        self.assertGreaterEqual(t.head[0], 0)
+        self.assertFalse(t.synced)             # 并标记偏离，等视觉纠正
+
+    def test_resync_body_length_is_capped(self) -> None:
+        # 视觉把敌蛇/整盘彩块吞进身体（真机长度 5→35）：硬同步时只许比上一帧多 1 格
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        fat = [(10, 5)] + [(10 + i % 5, 6 + i // 5) for i in range(19)]
+        for i in range(7):
+            t.update((10, 20), 0, fat, now=0.11 + i * 0.02, cell_dt=0.10)
+        self.assertLessEqual(len(t.body), 5)
+
     def test_phase_window_limits_spam(self) -> None:
         t = SnakeTracker()
         t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)

@@ -201,6 +201,20 @@ class Mach25Op(BaseArcadeGameOp):
                 save_debug_frame(self.ctx, screen, 'mach25_race')
             return 'ready'
 
+        # 兜底：倒计时 OCR 没读到，但画面已经在滚动且能识别到尖锥 —— 这就是比赛画面。
+        # （选车页是纯静止的，绝不会滚动；否则一旦本机 HUD 字体对不上就会白白 abort）
+        if self.elapsed() >= 2.5 and not self._check_static(screen, now):
+            probe = self.vision.analyze(screen)
+            if probe.ok and len(probe.hazards) >= 1:
+                self._race_ready = True
+                self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
+                self._static_since = 0.0
+                log.info('25马赫：未读到倒计时，但画面滚动且识别到 %d 个尖锥 → 判定已进入比赛',
+                         len(probe.hazards))
+                if bool(getattr(self.config, 'debug_save_frames', False)):
+                    save_debug_frame(self.ctx, screen, 'mach25_race')
+                return 'ready'
+
         if self.elapsed() >= float(palette.MACH25_GATE_TIMEOUT_S):
             log.warning('25马赫：%.0fs 内没有确认到比赛画面（左上角无倒计时），退出本局。'
                         '常见原因：还停在选车界面、确认键不是 J，或分辨率变化导致 HUD 区域对不上',

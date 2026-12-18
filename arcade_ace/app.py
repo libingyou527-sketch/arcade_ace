@@ -101,23 +101,23 @@ class ArcadeAceApp(ZApplication):
                 remaining[gid] = rounds
         if not queue:
             return self.round_fail('未启用任何小游戏')
-        # 轮换顺序：最近玩过的排到最后。旧版固定按配置顺序，用户中途重启应用就会反复先玩刚玩过的那款
-        # （日志里表现为「蛇对蛇结束后又回去打噬魂犬」），看起来像死循环。
-        queue = self._rotate_by_last_played(queue)
+        # 轮换顺序固定按配置顺序：按「上次游玩时间」重排会让从没玩过的游戏（at=0）永远排最前，
+# 真机表现就是「一启动先打怪奇旅伴」——用户明确不要这种排序，这里只记录、不改顺序。
         self._queue = queue
         self._remaining = remaining
         self._active_game = queue[0]
+        self._log_last_played(queue)
         log.info('电玩店街机大师：任务队列 %s，每款 %d 局', queue, rounds)
         return self.round_success(self.STATUS_QUEUE_READY)
 
-    def _rotate_by_last_played(self, queue: list[str]) -> list[str]:
-        """按「上次游玩时间」升序重排；从没玩过的排最前，刚玩过的排最后。"""
+    def _log_last_played(self, queue: list[str]) -> None:
+        """仅用于日志：告诉用户每款上次玩是什么时候，方便判断为什么先打这款。"""
         if self.run_record is None:
-            return queue
+            return
         try:
             raw: Any = self.run_record.get('records', {})
         except Exception:
-            return queue
+            return
         records: dict[str, Any] = raw if isinstance(raw, dict) else {}
         now = int(time.time())
 
@@ -130,15 +130,12 @@ class ArcadeAceApp(ZApplication):
                     return 0
             return 0
 
-        order = {gid: idx for idx, gid in enumerate(queue)}
-        rotated = sorted(queue, key=lambda gid: (last_at(gid), order[gid]))
         detail = '，'.join(
             f'{game_data.game_meta(g).name}='
             + ('未玩过' if last_at(g) <= 0 else f'{max(0, (now - last_at(g)) // 60)} 分钟前')
-            for g in rotated
+            for g in queue
         )
-        log.info('电玩店街机大师：按最近游玩时间排序 → %s', detail)
-        return rotated
+        log.info('电玩店街机大师：上次游玩 → %s（顺序按配置，不按时间重排）', detail)
 
     @node_from(from_name='开始', status=STATUS_QUEUE_READY)
     @node_from(from_name='选择下一款', status=STATUS_CONTINUE_SAME)

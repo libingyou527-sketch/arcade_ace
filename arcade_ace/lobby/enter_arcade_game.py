@@ -8,8 +8,8 @@
 2. 之后每一步都重新识别页面并执行该页面的最小动作：
    电玩店入口(单人模式) → 模式列表(街机模式) → 游戏选择页(切换到目标游戏 → 选择)
    → 游戏准备页(同游戏直接开始；其他游戏按 ESC 回轮播页重选)；
-3. 25 马赫在准备页先处理选车：按配置完成「选择困难症」切换次数，且循环切换直到当前车辆
-   已解锁，再点击「开始游戏」；点击后仍停在准备页则视为锁定车辆，继续切换重试。
+3. 25 马赫是三段式：准备页点「开始游戏」→ 进游戏后的选车页（「按[J]键继续」）→ 按 J 并用
+   左上角倒计时校验；哪辆能开出比赛就把哪辆记进「已解锁」账本（OCR 读不到锁定说明也不影响）。
 """
 
 from __future__ import annotations
@@ -54,6 +54,10 @@ _ROUND_SCREEN_HINTS: tuple[str, ...] = (
     '点击空白处', '再次挑战', '点击返回', '返回大世界', '暂离', '离开对局', 'ESC 返回',
     'SCORE', 'HIGH SCORE', 'LENGTH', 'DEPTH', 'ENERGY', '剩余时间', '继续游戏', '退出游戏',
 )
+
+# 25 马赫车辆解锁账本：车名 → 是否可开局。靠「按 J 后是否出现比赛倒计时」行为验证写账，
+# 只在本进程内有效（OCR 读锁定说明不可靠，这是唯一骗不过去的判据）。
+_VEHICLE_LOCKED: dict[str, bool] = {}
 
 
 class EnterArcadeGameOperation(ZOperation):
@@ -195,9 +199,16 @@ class EnterArcadeGameOperation(ZOperation):
                     time.sleep(1.0)
                     continue
 
-                # 目标游戏准备页：25 马赫先完成选车（切换次数 + 避开未解锁车辆）
+                # 目标游戏准备页：25 马赫是三段式（准备页点开始 → 选车页 → 按 J 校验倒计时）
                 if self.target_game_id == const.GAME_MACH25:
-                    self._prepare_mach25_vehicle(info)
+                    if self._mach25_start():
+                        return self.round_success(f'已开始游戏: {self.target_name}')
+                    self._start_tries += 1
+                    if self._start_tries > 3:
+                        return self.round_fail('25马赫：点开始游戏/按 J 后仍未出现比赛倒计时（车辆可能都未解锁）')
+                    log.warning('导航：25马赫仍未进入比赛，重新识别页面后重试（第 %d 次）', self._start_tries)
+                    time.sleep(0.8)
+                    continue
 
                 started = self._click_start_and_verify(info)
                 if started:
@@ -215,6 +226,16 @@ class EnterArcadeGameOperation(ZOperation):
 
             if info.page == PAGE_UNKNOWN:
                 unknown_tries += 1
+                # 25马赫选车页既没有模式列表也没有「开始游戏」，很容易被判成未知页：
+                # 只要能读到「按[J]键继续」就直接进选车校验，别在这里空等到超时
+                if self.target_game_id == const.GAME_MACH25 and self._mach25_select_hint():
+                    if self._mach25_probe_vehicles():
+                        return self.round_success(f'已开始游戏: {self.target_name}')
+                    self._start_tries += 1
+                    if self._start_tries > 3:
+                        return self.round_fail('25马赫：选车页连试多辆都无法开始（车辆可能都未解锁）')
+                    time.sleep(0.8)
+                    continue
                 if self._click_dialog_confirm(screen):
                     time.sleep(0.8)
                     continue
@@ -284,40 +305,62 @@ class EnterArcadeGameOperation(ZOperation):
         words = ocr_words_with_pos(self.ctx, screen)
         return is_locked_vehicle_texts([t for t, _, _ in words])
 
-    def _prepare_mach25_vehicle(self, info: PageInfo) -> bool:
-        """在 25 马赫选车界面完成配置切换次数，并确保最终停在已解锁车辆上。
+    def _mach25_start(self) -> bool:
+        """25 马赫三段式：准备页点「开始游戏」→ 选车页 → 按 J 并等倒计时确认。
 
-        原则：**未解锁车辆一律不选**；只在已解锁车辆里挑（配置了偏好车名则优先它，
-        否则停在第一辆已解锁车）。真机日志里出现过反复切到未解锁车后直接开始的问题。
+        真机证据：电玩店的 25 马赫准备页是街机厅视角（左屏 MACH 25 标志、右黄横幅、
+        右下「开始游戏」），**没有车辆轮播**；选车页是进入游戏后才出现的
+        （「按[J]键继续」+ 右下「J 确认」）。上一版跳过点开始游戏直接按 J，等于全程空按。
         """
-        desired = int(getattr(self.config, 'mach25_switch_times', 0) or 0) if self.config is not None else 0
-        prefer = str(getattr(self.config, 'mach25_vehicle', '') or '').strip()
-        if desired > 0 and not self._vehicle_switch_done:
-            log.info('25马赫：选车界面执行 %d 次切换（选择困难症）', desired)
-            # 左右交替切换：即使车辆列表到头不循环，每一次按键也都真实换车并累计次数
-            for i in range(desired):
-                self._tap_vehicle_key('right' if i % 2 == 0 else 'left')
-                time.sleep(0.34)
-            self._vehicle_switch_done = True
-            time.sleep(0.2)
+        if self._mach25_select_hint():
+            log.info('25马赫：当前已在选车页（「按[J]键继续」），跳过准备页直接校验车辆')
+        elif not self._mach25_click_start():
+            return False
+        elif not self._mach25_wait_select_page(5.0):
+            if self._race_started_now():
+                log.info('25马赫：点开始游戏后直接进入比赛')
+                return True
+            log.warning('25马赫：点「开始游戏」后既没看到选车页也没看到倒计时')
+            return False
+        return self._mach25_probe_vehicles()
 
-        locked = self._vehicle_locked_now() or info.locked_vehicle
-        if not locked:
-            log.info('25马赫：当前车辆已解锁，直接使用%s', f'（偏好：{prefer}）' if prefer else '')
+    def _mach25_click_start(self) -> bool:
+        screen = self.screenshot()
+        if screen is None:
+            return False
+        hit = find_word_pos(self._words_in_area(screen, const.AREA_START_GAME), ('开始游戏', '开始'))
+        if hit is None:
+            hit = find_word_pos(ocr_words_with_pos(self.ctx, screen), ('开始游戏', '开始'))
+        if hit is not None:
+            self._click(hit[1], hit[2])
+            log.info('25马赫：准备页点击「%s」(%.0f, %.0f)', hit[0], hit[1], hit[2])
             return True
+        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_START_GAME)
+        if area is None:
+            log.warning('25马赫：没有配置「开始游戏」区域，无法点击')
+            return False
+        self._click(area.center.x, area.center.y)
+        log.info('25马赫：准备页未读到「开始游戏」，点区域中心 (%d, %d)',
+                 int(area.center.x), int(area.center.y))
+        return True
 
-        # 扫描一圈已解锁车辆：先向右扫 6 辆，再向左扫 8 辆（列表不循环时也能兜住）
-        cycles = 0
-        for direction, limit in (('right', 6), ('left', 8)):
-            for _ in range(limit):
-                cycles += 1
-                self._tap_vehicle_key(direction)
-                time.sleep(0.36)
-                if not self._vehicle_locked_now():
-                    log.info('25马赫：已切到可用车辆（向%s第 %d 次，跳过未解锁车辆）', direction, cycles)
-                    return True
-            log.warning('25马赫：向%s扫了 %d 辆仍是未解锁，换方向继续找', direction, limit)
-        log.warning('25马赫：连续 %d 次切换后仍识别到未解锁说明，将尝试开始并校验', cycles)
+    def _mach25_select_hint(self) -> bool:
+        screen = self.screenshot()
+        if screen is None:
+            return False
+        joined = '|'.join(t for t, _, _ in ocr_words_with_pos(self.ctx, screen))
+        return '键继续' in joined or ('确认' in joined and 'J' in joined)
+
+    def _mach25_wait_select_page(self, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._mach25_select_hint():
+                log.info('25马赫：已进入选车页')
+                time.sleep(0.3)
+                return True
+            if self._race_started_now():
+                return False
+            time.sleep(0.45)
         return False
 
     # ------------------------------------------------------------ 开始游戏
@@ -338,31 +381,78 @@ class EnterArcadeGameOperation(ZOperation):
                 return True
         return False
 
-    def _confirm_mach25_and_verify(self) -> bool:
+    def _mach25_probe_vehicles(self) -> bool:
+        """在选车页逐辆「按 J 验证」：左上角出现倒计时才算这辆车已解锁。
+
+        为什么不能靠 OCR 读「未解锁」：真机里锁定说明是渐隐字幕，经常整句读不到，
+        读不到就被当已解锁（这正是「把未解锁车判成解锁车」的根因）。行为验证不可骗。
+        """
+        desired = int(getattr(self.config, 'mach25_switch_times', 0) or 0) if self.config is not None else 0
+        if desired > 0 and not self._vehicle_switch_done:
+            for i in range(desired):
+                self._tap_vehicle_key('right' if i % 2 == 0 else 'left')
+                time.sleep(0.32)
+            self._vehicle_switch_done = True
+            log.info('25马赫：选车页按配置切换 %d 次（选择困难症）', desired)
+
+        limit = max(6, desired + 2)
+        for tries in range(1, limit + 1):
+            label = self._mach25_vehicle_label()
+            if label is not None and _VEHICLE_LOCKED.get(label) and tries < limit:
+                log.info('25马赫：车辆「%s」账本记录为未解锁，跳过', label)
+                self._tap_vehicle_key()
+                time.sleep(0.34)
+                continue
+            if self._mach25_press_confirm():
+                if label is not None:
+                    _VEHICLE_LOCKED[label] = False
+                log.info('25马赫：车辆「%s」可用，已进入比赛（第 %d 次尝试）',
+                         label or '未识别名称', tries)
+                return True
+            if label is not None:
+                _VEHICLE_LOCKED[label] = True
+            log.info('25马赫：车辆「%s」按 J 后 2.4s 内无倒计时 → 判为未解锁，换下一辆（第 %d 次）',
+                     label or '未识别名称', tries)
+            if tries < limit:
+                self._tap_vehicle_key()
+                time.sleep(0.42)
+        log.warning('25马赫：连试 %d 辆都进不了比赛（可能当前账号所有车辆均未解锁）', limit)
+        return False
+
+    def _mach25_vehicle_label(self) -> str | None:
+        """尽力读出车辆名用于解锁账本；读不到就返回 None（不写账本，避免错记）。"""
+        screen = self.screenshot()
+        if screen is None:
+            return None
+        words = ocr_words_with_pos(self.ctx, screen)
+        h = screen.shape[0]
+        # 车名一般在画面下半部的中间横幅上；取该带内最长的中文词
+        cand = [(t, y) for t, _, y in words
+                if 0.55 * h <= y <= 0.92 * h and 2 <= len(t) <= 12
+                and all('\u4e00' <= ch <= '\u9fff' for ch in t)]
+        if not cand:
+            return None
+        cand.sort(key=lambda item: len(item[0]), reverse=True)
+        return cand[0][0]
+
+    def _mach25_press_confirm(self) -> bool:
         key = str(getattr(self.config, 'key_attack', 'j') or 'j')
-        for attempt in range(3):
-            try:
-                press_key_sustained(self.ctx.controller, key, 0.06)
-            except Exception:
-                log.error('25马赫：按确认键 %r 失败', key, exc_info=True)
-                return False
-            log.info('25马赫：选车页按确认键 %s（第 %d 次）', key, attempt + 1)
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                time.sleep(0.4)
-                if self._race_started_now():
-                    log.info('25马赫：已进入比赛（左上角倒计时出现）')
-                    time.sleep(0.6)
-                    return True
-        log.warning('25马赫：按了 3 次确认键仍未看到比赛倒计时，判定未开始（不会盲打选车界面）')
+        try:
+            press_key_sustained(self.ctx.controller, key, 0.06)
+        except Exception:
+            log.error('25马赫：按确认键 %r 失败', key, exc_info=True)
+            return False
+        log.info('25马赫：选车页按确认键 %s', key)
+        deadline = time.time() + 2.4
+        while time.time() < deadline:
+            time.sleep(0.35)
+            if self._race_started_now():
+                log.info('25马赫：左上角倒计时出现，确认已进入比赛')
+                time.sleep(0.5)
+                return True
         return False
 
     def _click_start_and_verify(self, info: PageInfo) -> bool:
-        # 25 马赫没有「开始游戏」按钮：确认键就是 J（画面写着「按[J]键继续」/右下「J 确认」）。
-        # 旧版点固定坐标等于空点，然后按「页面不再显示准备页」判成功，结果停在选车界面就开打。
-        if self.target_game_id == const.GAME_MACH25:
-            return self._confirm_mach25_and_verify()
-
         screen = self.screenshot()
         if screen is None:
             return False

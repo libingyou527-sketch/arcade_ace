@@ -36,6 +36,8 @@ class SnakeTracker:
         self._pending: int | None = None  # 已发但尚未在格边界生效的转向
         self._mismatch: int = 0
         self._synced: bool = True
+        self._rows: int = 0               # 棋盘行数（0=未知，不做边界拦截）
+        self._cols: int = 0
 
     # ------------------------------------------------------------ 状态
     def reset(self) -> None:
@@ -71,6 +73,11 @@ class SnakeTracker:
     def pending(self) -> int | None:
         return self._pending
 
+    def set_bounds(self, rows: int, cols: int) -> None:
+        """告诉模型棋盘尺寸：模型绝不允许走到盘外（否则蛇头会出现在 (-1,c)，决策带着负索引乱跑）。"""
+        self._rows = int(rows or 0)
+        self._cols = int(cols or 0)
+
     def phase(self, now: float) -> float:
         """当前格内的前进相位：0 刚进格，1 即将出格。"""
         if self._cell_dt <= 0:
@@ -91,7 +98,12 @@ class SnakeTracker:
         # 1) 时间推进：每过一个格周期前进 1 格，pending 转向在格边界生效
         guard = 0
         while (now - self._t0) >= self._cell_dt and guard < MAX_ADVANCE_PER_UPDATE:
-            self._advance_one()
+            if not self._advance_one():
+                # 已经顶到盘边：不再推进，时钟对齐到当前，等视觉/结算纠正
+                self._t0 = now
+                self._mismatch += 1
+                self._synced = False
+                return
             self._t0 += self._cell_dt
             guard += 1
         if (now - self._t0) > self._cell_dt * 3:
@@ -106,7 +118,8 @@ class SnakeTracker:
         steps = self._steps_ahead(head)
         if steps is not None and 1 <= steps <= 2:
             for _ in range(steps):
-                self._advance_one()
+                if not self._advance_one():
+                    break
             self._t0 = now
             self._mismatch = 0
             self._synced = True
@@ -133,7 +146,12 @@ class SnakeTracker:
         self._head = head
         self._dir = int(direction) % 4
         if body:
-            self._body = list(body)
+            # 只收盘内、且长度不超过「上一帧 +1」的身体（视觉把敌蛇/彩块吞进来时能兜住）
+            clean = [(r, c) for (r, c) in body
+                     if self._rows <= 0 or self._cols <= 0
+                     or (0 <= r < self._rows and 0 <= c < self._cols)]
+            limit = len(self._body) + 1 if self._body else len(clean)
+            self._body = clean[:max(1, limit)]
         else:
             self._body = [head]
         self._t0 = now
@@ -151,19 +169,25 @@ class SnakeTracker:
                 return k
         return None
 
-    def _advance_one(self) -> None:
+    def _advance_one(self) -> bool:
         if self._head is None:
-            return
+            return False
         if self._pending is not None:
             self._dir = self._pending
             self._pending = None
         dr, dc = DIR_VEC[self._dir]
         new_head = (self._head[0] + dr, self._head[1] + dc)
+        if self._rows > 0 and self._cols > 0:
+            if not (0 <= new_head[0] < self._rows and 0 <= new_head[1] < self._cols):
+                # 撞墙：真机里这一下就是「蛇头顶到最上面那行还在 UP」的原因，直接拒绝推演
+                self._pending = None
+                return False
         self._head = new_head
         if self._body:
             self._body = [new_head] + self._body[:-1]
         else:
             self._body = [new_head]
+        return True
 
     # ------------------------------------------------------------ 转向
     def can_turn(self, now: float) -> bool:
