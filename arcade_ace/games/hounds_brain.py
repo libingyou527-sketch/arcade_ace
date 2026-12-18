@@ -1,10 +1,14 @@
 """噬魂犬3 策略算法（纯 Python，无第三方/主程序依赖，可独立单测）。
 
-核心思路：
+核心思路（面向高分与高容错的规则 + 搜索混合策略）：
 - 只在棋盘稳定（无方块下落动画）时决策；
-- 默认向下挖，挖前预判下面 3 格是否能继续推进，否则提前横移；
-- 头顶有悬空方块且下方不可挖 → 撤离（横移 / 向上吸取）；
-- 能量偏低（或 pomegranate profile）时 BFS 寻最近艳色石榴；
+- 激光扫射列内立即下蹲，激光结束再继续下探；
+- 默认向下挖，但用「候选动作打分」在挖下 / 横移 / 侧挖之间做选择：
+  * 同色连通块越大，挖掉触发的连锁消除收益越高（优先大块聚集区）；
+  * 下方 3 格若无法继续下探则提前横移换列；头部上方有悬空方块时惩罚下挖；
+  * 尽量靠近中央列，给左右两侧保留回旋余量；
+  * 附近有艳色石榴或道具时（或在能量告急 / pomegranate profile 时）用 BFS 绕路/挖掘去吃；
+- 头顶有悬空方块且下方不可挖 → 紧急撤离（横移 / 侧挖 / 向上吸取）；
 - 斯巴达块连续吸取 5 次清除；硬块与边界作为墙处理。
 """
 
@@ -81,7 +85,7 @@ class HoundsAction:
 
 
 class HoundsBrain:
-    """噬魂犬3 规则式策略。"""
+    """噬魂犬3 规则 + 路径规划策略。"""
 
     def __init__(self, profile: str = 'depth', energy_warn_seconds: float = 18.0, avoid_laser: bool = True) -> None:
         self.profile: str = profile if profile in PROFILES else 'depth'
@@ -103,17 +107,13 @@ class HoundsBrain:
         if not (0 <= r < rows and 0 <= c < cols):
             return HoundsAction('wait', 'dog_out_of_grid')
 
-        # 激光规避：整列被夹在激光里时下蹲
-        if self.avoid_laser and state.laser_cols:
-            laser = set(state.laser_cols)
-            if c in laser and (c - 1 in laser or c + 1 in laser or len(laser) == 1):
-                return HoundsAction('crouch', 'laser')
+        # 激光规避：狗在激光列内 → 下蹲（安全且不破坏地形）
+        if self.avoid_laser and state.laser_cols and c in set(state.laser_cols):
+            return HoundsAction('crouch', 'laser')
 
         below_type = self._cell_type(grid, rows, cols, r + 1, c)
         # 悬空：自然下落（不按键）
         if r + 1 < rows and is_walkable(below_type):
-            return HoundsAction('drop', 'falling')
-        if below_type == HoundCell.OTHER:
             return HoundsAction('drop', 'falling')
 
         # 能量告急 / 刷石榴 profile：先找石榴
@@ -131,14 +131,33 @@ class HoundsBrain:
 
         hanging = self._has_hanging_block(grid, r, c)
 
-        # 紧急撤离：头顶有悬空块，且下方挖不动 / 到底
+        # 紧急撤离：头顶有悬空块，且下方挖不动 / 到底 / 斯巴达尚未打碎
         if hanging and (below_blocked or (below_spartan and self._spartan_hit_count(r + 1, c) < SPARTAN_HITS_TO_BREAK - 1)):
             evac = self._evacuate(state)
             if evac is not None:
                 return evac
 
+        # 顺路吃近处石榴：不开生命危险时拿额外分数/容错
+        if below_soft and not hanging and self.profile in ('depth', 'safe'):
+            near_pom = self._plan_to_pomegranate(state, max_depth=5 if self.profile == 'depth' else 4)
+            if near_pom is not None:
+                return HoundsAction(near_pom.kind, 'pomegranate_opportunist')
+
         if below_soft:
-            # 挖之前预判下面 3 格：无法继续下探时先横移换列
+            # 候选动作打分：挖下 vs 横移/侧挖（考虑同色连锁块、中央列、悬空风险、后续可下探）
+            ranked = self._rank_candidate_actions(state, allow_down=True)
+            if ranked:
+                best_score, best_action = ranked[0]
+                # 即使挖下略优，若已无下探空间且侧面有明确更好列，也先换列
+                if not self._can_descend(grid, rows, cols, r, c) and not hanging:
+                    side = self._move_to_better_column(state)
+                    if side is not None and self._side_clear_score(state, side) > 0.8:
+                        return side
+                if best_action.kind == 'dig_down' and best_score >= 2.0:
+                    return HoundsAction('dig_down', 'dig_soft')
+                if best_action.kind != 'dig_down':
+                    return best_action
+            # 兜底：继续向下挖
             if not self._can_descend(grid, rows, cols, r, c) and not hanging:
                 side = self._move_to_better_column(state)
                 if side is not None:
@@ -152,7 +171,11 @@ class HoundsBrain:
                 return HoundsAction('dig_down', 'break_spartan')
             return HoundsAction('dig_down', 'hit_spartan')
 
-        # 下方 EMPTY（理论上已在前面 drop 分支处理），或 HARD / 底部
+        # 下方 HARD / 底部：优先顺路石榴，其次换到更优列
+        if self.profile in ('depth', 'safe', 'pomegranate'):
+            near_pom = self._plan_to_pomegranate(state, max_depth=6 if self.profile != 'pomegranate' else 10)
+            if near_pom is not None:
+                return HoundsAction(near_pom.kind, 'pomegranate_detour')
         side = self._move_to_better_column(state)
         if side is not None:
             return side
@@ -160,6 +183,70 @@ class HoundsBrain:
         if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
             return HoundsAction('dig_up', 'eat_upward')
         return HoundsAction('jump', 'stuck_jump')
+
+    # ------------------------------------------------------------ 候选动作评估
+    def _rank_candidate_actions(self, state: HoundsState,
+                                allow_down: bool = True) -> list[tuple[float, HoundsAction]]:
+        """对当前位置的挖下 / 横移 / 侧挖打分并从高到低排序。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        r, c = state.dog_pos  # type: ignore[misc]
+        center = (cols - 1) / 2.0
+        center_bias = lambda col: 1.0 - (abs(col - center) / max(1.0, cols / 2.0))
+
+        ranked: list[tuple[float, HoundsAction]] = []
+        if allow_down:
+            below = self._cell_type(grid, rows, cols, r + 1, c)
+            if is_soft(int(below)):
+                hang_pen = 3.2 if self._has_hanging_block(grid, r, c) else 0.0
+                cont = 0.9 if self._can_descend(grid, rows, cols, r, c) else -1.4
+                cluster = self._cluster_size(grid, rows, cols, r + 1, c)
+                score = 4.0 + 0.55 * min(8, cluster) + 0.8 * center_bias(c) + cont - hang_pen
+                ranked.append((score, HoundsAction('dig_down', 'dig_soft')))
+
+        for step, move_name, dig_name in ((-1, 'move_left', 'dig_left'), (1, 'move_right', 'dig_right')):
+            nc = c + step
+            if nc < 0 or nc >= cols:
+                continue
+            cell = int(grid[r][nc])
+            if not (is_walkable(cell) or is_soft(cell)):
+                continue
+            below = self._cell_type(grid, rows, cols, r + 1, nc)
+            hanging = self._has_hanging_block(grid, r, nc)
+            base = 3.0 if is_walkable(cell) else 2.4
+            if is_walkable(cell):
+                if is_soft(int(below)):
+                    base += 1.1
+                elif is_walkable(int(below)):
+                    base += 0.4
+                elif int(below) == int(HoundCell.HARD):
+                    base -= 0.6
+            else:
+                cluster = self._cluster_size(grid, rows, cols, r, nc)
+                base += 0.35 * min(6, cluster)
+                if is_block(int(below)):
+                    base -= 0.4
+            if hanging:
+                base -= 3.4
+            base += 0.8 * center_bias(nc)
+            # 同列下方有石榴：提高换列倾向
+            for rr in range(r + 1, min(rows, r + 4)):
+                if int(grid[rr][nc]) == int(HoundCell.POMEGRANATE):
+                    base += 1.0
+                    break
+            if is_walkable(cell):
+                act = HoundsAction(move_name, f'switch_col_{nc}')
+            else:
+                act = HoundsAction(dig_name, f'dig_col_{nc}')
+            ranked.append((base, act))
+        ranked.sort(key=lambda z: z[0], reverse=True)
+        return ranked
+
+    def _side_clear_score(self, state: HoundsState, action: HoundsAction) -> float:
+        """粗略评估某个横移/侧挖动作是否真的比原地好（用于避免无意义换列）。"""
+        for score, act in self._rank_candidate_actions(state, allow_down=False):
+            if act.kind == action.kind and act.kind != 'dig_down':
+                return score - 3.0
+        return 0.0
 
     # ------------------------------------------------------------ 记账
     def _spartan_hit_count(self, r: int, c: int) -> int:
@@ -206,42 +293,40 @@ class HoundsBrain:
                 good += 1
         return good >= min(2, max(1, min(rows - 1 - r, 3)))
 
+    @staticmethod
+    def _cluster_size(grid: list[list[int]], rows: int, cols: int, sr: int, sc: int) -> int:
+        """(sr, sc) 处软块的 4 邻接同色连通块大小（用于连锁消除收益估算）。"""
+        color = int(grid[sr][sc])
+        if not is_soft(color):
+            return 0
+        visited = {(sr, sc)}
+        dq: deque[tuple[int, int]] = deque([(sr, sc)])
+        cnt = 0
+        while dq:
+            r, c = dq.popleft()
+            cnt += 1
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) not in visited:
+                    if int(grid[nr][nc]) == color:
+                        visited.add((nr, nc))
+                        dq.append((nr, nc))
+        return cnt
+
     # ------------------------------------------------------------ 横移 / 撤离
     def _move_to_better_column(self, state: HoundsState) -> HoundsAction | None:
-        """向左右相邻列移动/挖掘一步：优先「下方可挖且该列无头顶悬块」的一侧。"""
-        rows, cols, grid = state.rows, state.cols, state.grid
-        r, c = state.dog_pos  # type: ignore[misc]
-        best: tuple[float, HoundsAction] | None = None
-        for step in (-1, 1):
-            nc = c + step
-            if nc < 0 or nc >= cols:
-                continue
-            cell = int(grid[r][nc])
-            below = self._cell_type(grid, rows, cols, r + 1, nc)
-            hanging = self._has_hanging_block(grid, r, nc)
-            if is_walkable(cell):
-                score = (3.0 if is_soft(below) else 2.0) + (0.5 if is_walkable(below) else 0.0)
-                if hanging:
-                    score -= 2.5
-                act = HoundsAction('move_left' if step < 0 else 'move_right', f'switch_col_{nc}')
-            elif is_soft(cell):
-                score = 2.2 if not hanging else 0.3
-                if is_block(below):
-                    score -= 0.5
-                act = HoundsAction('dig_left' if step < 0 else 'dig_right', f'dig_col_{nc}')
-            else:
-                continue
-            if best is None or score > best[0]:
-                best = (score, act)
-        if best is None:
+        """向左右相邻列移动/挖掘一步：综合下方可挖、悬空、同色连通块、中央列偏好。"""
+        ranked = self._rank_candidate_actions(state, allow_down=False)
+        if not ranked:
             return None
-        return best[1]
+        return ranked[0][1]
 
     def _evacuate(self, state: HoundsState) -> HoundsAction | None:
         """头顶悬块且无法继续向下：优先向左右空格撤离，其次挖侧向软块，最后向上吸。"""
         rows, cols, grid = state.rows, state.cols, state.grid
         r, c = state.dog_pos  # type: ignore[misc]
         options: list[tuple[float, HoundsAction]] = []
+        center = (cols - 1) / 2.0
         for step, name in ((-1, 'move_left'), (1, 'move_right')):
             nc = c + step
             if nc < 0 or nc >= cols:
@@ -255,9 +340,11 @@ class HoundsBrain:
                     sc += 0.5
                 if hanging:
                     sc -= 3.0
+                sc += 0.4 * (1.0 - abs(nc - center) / max(1.0, cols / 2.0))
                 options.append((sc, HoundsAction(name, 'evac_move')))
             elif is_soft(cell):
                 sc = 2.5 if not hanging else 0.5
+                sc += 0.25 * min(6, self._cluster_size(grid, rows, cols, r, nc))
                 options.append((sc, HoundsAction('dig_left' if step < 0 else 'dig_right', 'evac_dig')))
         if r - 1 >= 0 and is_soft(int(grid[r - 1][c])):
             options.append((1.5, HoundsAction('dig_up', 'evac_eat_up')))

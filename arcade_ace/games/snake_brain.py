@@ -64,6 +64,8 @@ class SnakeState:
     frame_id: int = 0
     # 连续蛇头坐标（x=列, y=行，格子中心为整数）；视觉层由白色眼睛还原，供操作层判断转向时机
     head_pos: tuple[float, float] | None = None
+    # 可选：敌方蛇头 (row, col, dir[-1 表示未知])；视觉/上层能提供时用于预判拦截与撞头危险
+    enemy_heads: list[tuple[int, int, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.length <= 0:
@@ -111,12 +113,20 @@ class SnakeBrain:
         cur_dir = int(state.direction)
 
         free_total = self._count_free(grid, rows, cols)
-        target, target_weight = self._pick_target(state, free_total)
+        head_space = self._flood_fill_after_move(grid, rows, cols, head[0], head[1], None)
+        target, target_weight = self._pick_target(state, free_total, head_space)
         dist_map_to_target = self._bfs_dist_map(grid, rows, cols, target) if target is not None else None
+        base_dist = None
+        if target is not None and dist_map_to_target is not None:
+            base_dist = dist_map_to_target[head[0]][head[1]]
+
+        enemy_danger = self._enemy_danger_cells(state) if not state.invincible else set()
 
         best_dir: int | None = None
         best_score: float = -1e18
         best_space: int = 0
+        best_kill = False
+        best_self_hit = False
 
         for d in range(4):
             if d == OPPOSITE[cur_dir]:
@@ -127,75 +137,105 @@ class SnakeBrain:
                 continue
             cell = int(grid[nr][nc])
 
-            # 合法性：障碍 / 自己身体（蛇尾即将腾出的格可进入）
+            # 合法性：障碍 / 自己身体（蛇尾即将腾出的格可进入；无敌时撞自己只削长度）
+            kill_solid = False
+            self_hit = False
             if cell == int(Cell.SOLID):
                 if not state.invincible:
                     continue
+                kill_solid = True
             elif cell == int(Cell.PLAYER):
                 is_tail = (nr, nc) == tail and length > 2
                 if not is_tail:
-                    continue
+                    if state.invincible:
+                        self_hit = True
+                    else:
+                        continue
+            eat = cell in (int(Cell.FOOD), int(Cell.POWER))
 
-            # 1) 可达空间（洪泛）；无敌撞障碍时以当前蛇头位置估算空间（障碍格本身不可洪泛）
-            if state.invincible and cell == int(Cell.SOLID):
-                space = self._flood_fill(grid, rows, cols, head[0], head[1])
-            else:
-                space = self._flood_fill(grid, rows, cols, nr, nc)
+            # 1) 可达空间（洪泛，扣除本步将腾出的尾格；无敌撞障碍时障碍格视为新蛇头）
+            tail_freed = None if (eat or kill_solid or self_hit) else tail
+            space = self._flood_fill_after_move(grid, rows, cols, nr, nc, tail_freed)
 
             score = 0.0
-            # 2) 空间惩罚：比身体还小几乎必死；不够 2 倍身长有风险
+            # 2) 空间惩罚：比身体还小几乎必死；不够 2~3 倍身长有风险；开阔区给小额奖励
             if space < length:
-                score -= 100.0 + (length - space) * 5.0
+                score -= 140.0 + (length - space) * 10.0
             elif space < 2 * length:
-                score -= 12.0 * (2 * length - space) / max(1, length)
-
-            # 3) 追道具
-            if target is not None and dist_map_to_target is not None:
-                d_target = self._bfs_distance(grid, rows, cols, (nr, nc), target)
-                if d_target is not None:
-                    base_d = self._bfs_distance(grid, rows, cols, head, target)
-                    if base_d is not None and base_d > 0:
-                        # 离目标越近加分越高（靠近到 1 格内拿满分）
-                        if d_target < base_d:
-                            score += target_weight * (1.0 - d_target / (base_d + 1.0))
-                        else:
-                            score -= 0.3  # 背离目标
-
-            # 4) 危险邻接（非无敌时避开障碍 3x3 邻域）
-            if not state.invincible:
-                adj_solid = 0
-                for ddr in (-1, 0, 1):
-                    for ddc in (-1, 0, 1):
-                        if ddr == 0 and ddc == 0:
-                            continue
-                        ar, ac = nr + ddr, nc + ddc
-                        if _in_bounds(rows, cols, ar, ac) and int(grid[ar][ac]) == int(Cell.SOLID):
-                            adj_solid += 1
-                score -= 0.9 * adj_solid
+                score -= 18.0 * (2 * length - space) / max(1, length)
+            elif space < 3 * length:
+                score -= 3.0 * (3 * length - space) / max(1, length)
             else:
-                # 无敌：撞障碍即击杀，主动靠近
-                if cell == int(Cell.SOLID):
-                    score += 4.0
+                score += min(space, 4 * length) * 0.15 / max(1, length)
+            score += min(space, 400) * 0.004
 
-            # 5) 惯性 + 贴边环游
+            # 2.5) 下一格可选出口数量（避免钻进细长死角后没有转身空间）
+            open_exits = self._open_exit_count(grid, rows, cols, nr, nc, OPPOSITE[d], tail)
+            if open_exits == 0 and space <= length + 1:
+                score -= 25.0
+            elif open_exits <= 1 and space < 2 * length:
+                score -= 4.0
+
+            # 3) 追道具：用目标反向距离图评估接近/背离，避免死胡同目标
+            if target is not None and dist_map_to_target is not None and not kill_solid and not self_hit:
+                d_target = dist_map_to_target[nr][nc]
+                if d_target >= 0 and base_dist is not None and base_dist > 0:
+                    if d_target < base_dist:
+                        progress = (base_dist - d_target) / max(1, base_dist)
+                        score += target_weight * (0.55 + 0.45 * progress)
+                    elif d_target > base_dist:
+                        score -= 0.35 * target_weight / 3.0
+
+            # 4) 危险邻接 + 敌方蛇头预判；无敌时主动击杀 SOLID 拿分
+            adj_solid = 0
+            for ddr in (-1, 0, 1):
+                for ddc in (-1, 0, 1):
+                    if ddr == 0 and ddc == 0:
+                        continue
+                    ar, ac = nr + ddr, nc + ddc
+                    if _in_bounds(rows, cols, ar, ac) and int(grid[ar][ac]) == int(Cell.SOLID):
+                        adj_solid += 1
+            if not state.invincible:
+                score -= 0.75 * adj_solid
+                if (nr, nc) in enemy_danger:
+                    score -= 9.0
+                elif any(abs(nr - er) + abs(nc - ec) == 1 for er, ec in enemy_danger):
+                    score -= 2.2
+            else:
+                if kill_solid:
+                    score += 16.0          # 无敌撞蛇/障碍 = 击杀分，优先于普通移动
+                else:
+                    score += 0.8 * adj_solid
+                if self_hit:
+                    score -= 12.0          # 无敌撞自己会削长度，非必要不撞
+
+            # 5) 惯性 + 贴边环游（无目标时更倾向沿外圈巡航，留出中央回旋空间）
             if d == cur_dir:
-                score += 0.4
+                score += 0.45
             if nr in (0, rows - 1) or nc in (0, cols - 1):
-                score += 0.3
+                score += 0.45 if target is None else 0.20
 
             if score > best_score:
                 best_score = score
                 best_dir = d
                 best_space = space
+                best_kill = kill_solid
+                best_self_hit = self_hit
 
         if best_dir is None:
             return SnakeAction(reason='no_legal_move', boost=False)
 
-        # 加速策略
+        # 加速策略：只在开阔且本步安全时按住；高速撞障碍/贴脸时立即松开
         boost = False
+        safe_step = (not best_kill) and (not best_self_hit)
         if self.profile == 'boost_marathon':
-            # 安全余量足够时持续按住加速（身体会变短，环游更安全）
-            boost = best_space >= max(length + 4, 8)
+            boost = best_space >= max(length + 4, 8) and safe_step
+        elif self.profile == 'high_score':
+            boost = (safe_step and best_dir == cur_dir and target is not None
+                     and best_space >= max(int(2.5 * length) + 6, 12))
+        elif self.profile == 'balanced':
+            boost = (safe_step and best_dir == cur_dir
+                     and best_space >= max(3 * length + 8, 14))
         return SnakeAction(
             turn_to=None if best_dir == cur_dir else best_dir,
             boost=boost,
@@ -203,11 +243,36 @@ class SnakeBrain:
             reason='ok',
         )
 
-    # ------------------------------------------------------------ 目标选择
-    def _pick_target(self, state: SnakeState, free_total: int) -> tuple[tuple[int, int] | None, float]:
+    # ------------------------------------------------------------ 危险预判 / 目标选择
+    @staticmethod
+    def _enemy_danger_cells(state: SnakeState) -> set[tuple[int, int]]:
+        """敌方蛇头本体 + 沿其朝向 1~2 格预测位置。"""
+        danger: set[tuple[int, int]] = set()
+        rows, cols = state.rows, state.cols
+        for item in state.enemy_heads or []:
+            if len(item) < 2:
+                continue
+            er, ec = int(item[0]), int(item[1])
+            direction = int(item[2]) if len(item) >= 3 else -1
+            if _in_bounds(rows, cols, er, ec):
+                danger.add((er, ec))
+            if 0 <= direction < 4:
+                dr, dc = DIR_VEC[direction]
+                for step in (1, 2):
+                    rr, cc = er + dr * step, ec + dc * step
+                    if _in_bounds(rows, cols, rr, cc):
+                        danger.add((rr, cc))
+                    else:
+                        break
+        return danger
+
+    def _pick_target(self, state: SnakeState, free_total: int,
+                     head_space: int | None = None) -> tuple[tuple[int, int] | None, float]:
         rows, cols, grid = state.rows, state.cols, state.grid
         head = state.player_body[0]
         length = max(1, state.length)
+        if head_space is None:
+            head_space = self._flood_fill(grid, rows, cols, head[0], head[1])
 
         items: list[tuple[tuple[int, int], float]] = []
         for r in range(rows):
@@ -220,13 +285,19 @@ class SnakeBrain:
         if not items:
             return None, 0.0
 
-        head_space = self._flood_fill(grid, rows, cols, head[0], head[1])
         max_dist = int(free_total * 0.45)
         if self.profile == 'high_score':
-            # 高分保守流：只有空间非常宽裕时才离开环游去追道具
-            if head_space < 4 * length:
+            # 高分保守流：空间不够宽裕时宁可环游保命，不冒险绕远吃道具
+            if head_space < int(2.5 * length):
                 return None, 0.0
             max_dist = max(2, int(free_total * 0.35))
+
+        # 空间越紧张，追道具权重越低；开阔时优先得分/成长
+        room_factor = 1.0
+        if head_space < 2 * length:
+            room_factor = 0.55
+        elif head_space < 3 * length:
+            room_factor = 0.8
 
         best: tuple[tuple[int, int] | None, float] = (None, 0.0)
         best_value = 0.0
@@ -234,11 +305,61 @@ class SnakeBrain:
             d = self._bfs_distance(grid, rows, cols, head, pos)
             if d is None or d > max_dist:
                 continue
+            # 目标点必须有足够回旋空间，避免追到口袋里的道具后无路可走
+            target_space = self._flood_fill(grid, rows, cols, pos[0], pos[1])
+            if target_space < min(max(4, length + 1), 6):
+                continue
             value = weight * 10.0 / (1.0 + d)
             if value > best_value:
                 best_value = value
-                best = (pos, min(6.0, weight * 4.0))
+                best = (pos, min(6.0, weight * 3.6) * room_factor)
         return best
+
+    def _flood_fill_after_move(self, grid: list[list[int]], rows: int, cols: int,
+                               sr: int, sc: int, tail_freed: tuple[int, int] | None) -> int:
+        """模拟走一步后的可达空间：起点视为新蛇头，本步腾出的尾格按空格处理。"""
+        if not _in_bounds(rows, cols, sr, sc):
+            return 0
+        visited = [[False] * cols for _ in range(rows)]
+        dq: deque[tuple[int, int]] = deque([(sr, sc)])
+        visited[sr][sc] = True
+        cnt = 0
+        while dq:
+            r, c = dq.popleft()
+            cnt += 1
+            for dr, dc in DIR_VEC:
+                nr, nc = r + dr, c + dc
+                if not _in_bounds(rows, cols, nr, nc) or visited[nr][nc]:
+                    continue
+                cell = int(grid[nr][nc])
+                if cell == int(Cell.SOLID):
+                    continue
+                if cell == int(Cell.PLAYER) and (nr, nc) != tail_freed:
+                    continue
+                visited[nr][nc] = True
+                dq.append((nr, nc))
+        return cnt
+
+    @staticmethod
+    def _open_exit_count(grid: list[list[int]], rows: int, cols: int,
+                         sr: int, sc: int, forbid_dir: int,
+                         tail: tuple[int, int]) -> int:
+        """站在 (sr, sc)、不能再往 forbid_dir 反向走时，下一步还有几个可走方向。"""
+        cnt = 0
+        for d in range(4):
+            if d == forbid_dir:
+                continue
+            dr, dc = DIR_VEC[d]
+            nr, nc = sr + dr, sc + dc
+            if not _in_bounds(rows, cols, nr, nc):
+                continue
+            cell = int(grid[nr][nc])
+            if cell == int(Cell.SOLID):
+                continue
+            if cell == int(Cell.PLAYER) and (nr, nc) != tail:
+                continue
+            cnt += 1
+        return cnt
 
     # ------------------------------------------------------------ 特殊 profile
     def _decide_wall_crash(self, state: SnakeState, avoid_food: bool) -> SnakeAction:

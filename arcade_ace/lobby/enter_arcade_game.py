@@ -1,16 +1,21 @@
-"""进入电玩店并开始指定小游戏的 Operation。
+"""进入电玩店并开始指定小游戏的 Operation（基于当前页面的最短路径导航）。
 
-流程（复用主程序稳定的 Transport / WaitNormalWorld）：
-1. 传送到「电玩店」→ 等待大世界 → 前进 1.5s → 交互；
-2. 在「模式列表」区域 OCR 找到「街机模式」并点击；
-3. 在「游戏名称」区域 OCR 匹配目标游戏，不匹配则点「下一个游戏」循环切换；
-4. 点「选择」→ 点「开始游戏」。
+旧流程假设每次进入都从大世界开始，并且退出对局后只要 OCR 到游戏名就当成「游戏选择页」，
+结果退出后停在游戏准备页（仍显示上一款游戏名）时反复点「下一个游戏」无效，只能退回地图重进。
+
+新流程：
+1. 启动即识别当前页面：已在电玩店任意菜单页 → 跳过传送；仍在上一局/结算页 → 先退出；
+2. 之后每一步都重新识别页面并执行该页面的最小动作：
+   电玩店入口(单人模式) → 模式列表(街机模式) → 游戏选择页(切换到目标游戏 → 选择)
+   → 游戏准备页(同游戏直接开始；其他游戏按 ESC 回轮播页重选)；
+3. 25 马赫在准备页先处理选车：按配置完成「选择困难症」切换次数，且循环切换直到当前车辆
+   已解锁，再点击「开始游戏」；点击后仍停在准备页则视为锁定车辆，继续切换重试。
 """
 
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_edge import node_from
@@ -22,18 +27,40 @@ from zzz_od.operation.wait_normal_world import WaitNormalWorld
 from zzz_od.operation.zzz_operation import ZOperation
 
 from .. import const
+from ..core.input_driver import DEFAULT_ESC_PRESS_TIME, press_key_sustained
 from ..data import games as game_data
 from ..games.base import find_word_pos, ocr_words_with_pos
 from ..screens import ensure_screens
+from .leave_round import LeaveRoundOperation
+from .page_detect import (
+    ARCADE_MENU_PAGES,
+    PAGE_ARCADE_ENTRANCE,
+    PAGE_GAME_DETAIL,
+    PAGE_GAME_SELECT,
+    PAGE_MODE_LIST,
+    PAGE_NAMES,
+    PAGE_UNKNOWN,
+    PageInfo,
+    classify_arcade_page,
+    is_locked_vehicle_texts,
+)
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
+
+# 对局内/结算画面常见关键字：启动时若识别到这些字，先退出对局再导航
+_ROUND_SCREEN_HINTS: tuple[str, ...] = (
+    '本局成绩', '本次成绩', '本次分数', '本局分数', '任意键继续', '点击空白处继续',
+    '点击空白处', '再次挑战', '点击返回', '返回大世界', '暂离', '离开对局', 'ESC 返回',
+    'SCORE', 'HIGH SCORE', 'LENGTH', 'DEPTH', 'ENERGY', '剩余时间', '继续游戏', '退出游戏',
+)
 
 
 class EnterArcadeGameOperation(ZOperation):
     """进入电玩店并开始一局指定小游戏。"""
 
-    def __init__(self, ctx: ZContext, target_game_id: str, need_transport: bool = True) -> None:
+    def __init__(self, ctx: ZContext, target_game_id: str, need_transport: bool = True,
+                 config: Any = None) -> None:
         meta = game_data.game_meta(target_game_id)
         super().__init__(
             ctx=ctx,
@@ -44,14 +71,35 @@ class EnterArcadeGameOperation(ZOperation):
         self.target_game_id: str = target_game_id
         self.target_name: str = meta.name
         self.need_transport: bool = bool(need_transport)
-        self._switch_tries: int = 0
+        self.config: Any = config
+        self._last_page: str = ''
+        self._start_tries: int = 0
+        self._vehicle_switch_done: bool = False
         ensure_screens(ctx.screen_loader)
 
     # ------------------------------------------------------------ 节点
     @operation_node(name='前往电玩店', is_start_node=True)
     def goto_arcade(self) -> OperationRoundResult:
-        if not self.need_transport:
-            return self.round_success('已在电玩店')
+        screen = self.screenshot()
+        info = self._detect_page(screen)
+        if info.page in ARCADE_MENU_PAGES:
+            log.info('进入电玩店：检测到当前页面=%s，已在电玩店菜单内，跳过传送',
+                     PAGE_NAMES.get(info.page, info.page))
+            self._last_page = info.page
+            return self.round_success(f'已在电玩店({PAGE_NAMES.get(info.page, info.page)})')
+
+        words = ocr_words_with_pos(self.ctx, screen) if screen is not None else []
+        if screen is None or self._looks_like_round_screen(words):
+            log.info('进入电玩店：检测到仍在小游戏/结算画面，先退出到电玩店主菜单')
+            LeaveRoundOperation(self.ctx).execute()
+            info2 = self._detect_page(self.screenshot())
+            if info2.page in ARCADE_MENU_PAGES:
+                self._last_page = info2.page
+                return self.round_success(f'已在电玩店({PAGE_NAMES.get(info2.page, info2.page)})')
+
+        # 不在电玩店菜单内：走原有传送+进店流程（无论 need_transport 标记如何都以实测页面为准）
+        log.info('进入电玩店：当前不在电玩店菜单（need_transport=%s），传送到六分街电玩店',
+                 self.need_transport)
         op = Transport(self.ctx, '六分街', '电玩店')
         res = op.execute()
         if not res.success:
@@ -65,102 +113,258 @@ class EnterArcadeGameOperation(ZOperation):
         return self.round_success('已到达电玩店')
 
     @node_from(from_name='前往电玩店')
-    @operation_node(name='选择街机模式', node_max_retry_times=const.LOBBY_MAX_RETRY)
-    def choose_arcade_mode(self) -> OperationRoundResult:
+    @operation_node(name='识别页面并导航', node_max_retry_times=const.LOBBY_MAX_RETRY)
+    def navigate(self) -> OperationRoundResult:
+        deadline = time.time() + 26.0
+        rotate_tries = 0
+        esc_tries = 0
+        unknown_tries = 0
+        last_page = self._last_page
+
+        while time.time() < deadline:
+            screen = self.screenshot()
+            if screen is None:
+                time.sleep(0.3)
+                continue
+            info = self._detect_page(screen)
+            if info.page != last_page:
+                log.info('页面识别：%s（游戏=%s，开始按钮=%s，选择按钮=%s，车辆锁定=%s，依据=%s）',
+                         PAGE_NAMES.get(info.page, info.page), info.game_name or '-',
+                         info.has_start_button, info.has_select_button,
+                         info.locked_vehicle, info.reason)
+                last_page = info.page
+
+            if info.page == PAGE_ARCADE_ENTRANCE:
+                if not self._click_by_keywords(screen, ('单人模式', '单人'), fallback=None):
+                    time.sleep(0.5)
+                    continue
+                log.info('导航：电玩店入口 → 点击「单人模式」')
+                time.sleep(1.6)
+                continue
+
+            if info.page == PAGE_MODE_LIST:
+                words = self._words_in_area(screen, const.AREA_MODE_LIST)
+                hit = find_word_pos(words, ('街机模式', '街机'))
+                if hit is None:
+                    full = ocr_words_with_pos(self.ctx, screen)
+                    hit = find_word_pos(full, ('街机模式',))
+                if hit is not None:
+                    self._click(hit[1], hit[2])
+                    log.info('导航：模式列表 → 点击「%s」', hit[0])
+                else:
+                    log.warning('导航：模式列表页未识别到街机模式，等待重试')
+                time.sleep(1.8)
+                continue
+
+            if info.page == PAGE_GAME_SELECT:
+                if info.game_id == self.target_game_id:
+                    words = self._words_in_area(screen, const.AREA_SELECT)
+                    hit = find_word_pos(words, ('选择',))
+                    if hit is not None:
+                        self._click(hit[1], hit[2])
+                    else:
+                        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_SELECT)
+                        if area is None:
+                            return self.round_fail('未找到选择按钮区域定义')
+                        self._click(area.center.x, area.center.y)
+                    log.info('导航：游戏选择页 → 已选中「%s」，点击「选择」', self.target_name)
+                    time.sleep(1.1)
+                    continue
+
+                rotate_tries += 1
+                if rotate_tries > len(game_data.ordered_game_ids()) + 3:
+                    return self.round_fail(f'切换游戏次数过多，当前显示: {info.game_name or "未知"}')
+                next_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_NEXT_GAME)
+                if next_area is None:
+                    return self.round_fail('未找到下一个游戏区域定义')
+                self._click(next_area.center.x, next_area.center.y)
+                log.info('导航：游戏选择页 → 当前「%s」，点下一个游戏（第 %d 次）',
+                         info.game_name or '未知', rotate_tries)
+                time.sleep(0.95)
+                continue
+
+            if info.page == PAGE_GAME_DETAIL:
+                if info.game_id != self.target_game_id:
+                    esc_tries += 1
+                    if esc_tries > 3:
+                        return self.round_fail(
+                            f'无法离开其他游戏准备页: {info.game_name or "未知"}')
+                    log.info('导航：准备页显示其他游戏「%s」，按 ESC 返回游戏选择页',
+                             info.game_name or '未知')
+                    press_key_sustained(self.ctx.controller, 'esc', DEFAULT_ESC_PRESS_TIME)
+                    time.sleep(1.0)
+                    continue
+
+                # 目标游戏准备页：25 马赫先完成选车（切换次数 + 避开未解锁车辆）
+                if self.target_game_id == const.GAME_MACH25:
+                    self._prepare_mach25_vehicle(info)
+
+                started = self._click_start_and_verify(info)
+                if started:
+                    return self.round_success(f'已开始游戏: {self.target_name}')
+                self._start_tries += 1
+                if self._start_tries > 4:
+                    return self.round_fail('多次点击开始游戏仍未进入对局（25马赫车辆可能仍未解锁）')
+                log.warning('导航：点击开始后仍停留在准备页，继续切换车辆/重试（第 %d 次）',
+                            self._start_tries)
+                if self.target_game_id == const.GAME_MACH25:
+                    # 仍停在选车页：无论 OCR 是否读出锁定说明，都右切一辆再试（未解锁车辆无法开始）
+                    self._tap_vehicle_key()
+                time.sleep(0.7)
+                continue
+
+            if info.page == PAGE_UNKNOWN:
+                unknown_tries += 1
+                if self._click_dialog_confirm(screen):
+                    time.sleep(0.8)
+                    continue
+                if unknown_tries > 12:
+                    return self.round_fail('页面识别持续未知，无法到达目标游戏')
+                time.sleep(0.45)
+                continue
+
+        return self.round_fail(f'页面导航超时，最后页面={PAGE_NAMES.get(last_page, last_page)}')
+
+    # ------------------------------------------------------------ 页面识别
+    def _words_in_area(self, screen: Any, area_name: str) -> list[tuple[str, float, float]]:
+        if screen is None:
+            return []
+        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, area_name)
+        if area is None:
+            return []
+        roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
+        return ocr_words_with_pos(self.ctx, screen, roi)
+
+    def _words_text(self, screen: Any, area_name: str) -> str:
+        return ' '.join(t for t, _, _ in self._words_in_area(screen, area_name)).strip()
+
+    @staticmethod
+    def _looks_like_round_screen(words: list[tuple[str, float, float]]) -> bool:
+        joined = '|'.join(t for t, _, _ in words)
+        return any(k in joined for k in _ROUND_SCREEN_HINTS)
+
+    def _detect_page(self, screen: Any) -> PageInfo:
+        if screen is None:
+            return PageInfo(page=PAGE_UNKNOWN, reason='no_screen')
+        full_words = ocr_words_with_pos(self.ctx, screen)
+        full_texts = [t for t, _, _ in full_words]
+        name_text = self._words_text(screen, const.AREA_GAME_NAME)
+        mode_text = self._words_text(screen, const.AREA_MODE_LIST)
+        start_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_START_GAME)
+        select_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_SELECT)
+        start_text = self._words_text(screen, const.AREA_START_GAME)
+        same_rect = (
+            start_area is not None and select_area is not None
+            and (start_area.rect.x1, start_area.rect.y1, start_area.rect.x2, start_area.rect.y2)
+            == (select_area.rect.x1, select_area.rect.y1, select_area.rect.x2, select_area.rect.y2)
+        )
+        select_text = start_text if same_rect else self._words_text(screen, const.AREA_SELECT)
+        bottom_text = f'{start_text} {select_text}'.strip()
+        return classify_arcade_page(
+            full_texts,
+            game_name_text=name_text,
+            mode_list_text=mode_text,
+            bottom_button_text=bottom_text,
+            target_game_id=self.target_game_id,
+        )
+
+    # ------------------------------------------------------------ 25 马赫选车
+    def _tap_vehicle_key(self, direction: str = 'right', hold: float = 0.05) -> None:
+        attr = 'key_right' if direction != 'left' else 'key_left'
+        key = str(getattr(self.config, attr, 'd' if direction != 'left' else 'a') or ('d' if direction != 'left' else 'a'))
+        try:
+            press_key_sustained(self.ctx.controller, key, hold)
+        except Exception:
+            log.error('25马赫：切换车辆按键 %r 失败', key, exc_info=True)
+
+    def _vehicle_locked_now(self) -> bool:
         screen = self.screenshot()
+        if screen is None:
+            return False
         words = ocr_words_with_pos(self.ctx, screen)
-        if not words:
-            return self.round_retry('电玩店界面 OCR 无结果', wait=1.0)
+        return is_locked_vehicle_texts([t for t, _, _ in words])
 
-        # 1) 第二层：模式列表区域内的「街机模式」
-        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_MODE_LIST)
-        if area is not None:
-            roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-            roi_words = ocr_words_with_pos(self.ctx, screen, roi)
-            hit = find_word_pos(roi_words, ('街机模式', '街机'))
-            if hit is not None:
-                log.info('点击模式列表中的「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
-                self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
-                time.sleep(2.0)
-                return self.round_success('已选择街机模式')
+    def _prepare_mach25_vehicle(self, info: PageInfo) -> bool:
+        """在 25 马赫选车界面完成配置切换次数，并确保最终停在已解锁车辆上。"""
+        desired = int(getattr(self.config, 'mach25_switch_times', 0) or 0) if self.config is not None else 0
+        if desired > 0 and not self._vehicle_switch_done:
+            log.info('25马赫：选车界面执行 %d 次切换（选择困难症）', desired)
+            # 左右交替切换：即使车辆列表到头不循环，每一次按键也都真实换车并累计次数
+            for i in range(desired):
+                self._tap_vehicle_key('right' if i % 2 == 0 else 'left')
+                time.sleep(0.34)
+            self._vehicle_switch_done = True
+            time.sleep(0.2)
 
-        # 2) 兜底：整屏任意位置出现「街机模式」也可点击
-        hit = find_word_pos(words, ('街机模式',))
-        if hit is not None:
-            log.info('点击「%s」(%d, %d)', hit[0], int(hit[1]), int(hit[2]))
-            self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
-            time.sleep(2.0)
-            return self.round_success('已选择街机模式')
+        locked = self._vehicle_locked_now() or info.locked_vehicle
+        cycles = 0
+        max_cycles = 8
+        while locked and cycles < max_cycles:
+            cycles += 1
+            # 前 4 次向右找出口；若右端不循环卡在锁定车，后 4 次向左扫回默认可用车
+            direction = 'right' if cycles <= 4 else 'left'
+            log.warning('25马赫：当前车辆未解锁，向%s切换到下一辆（第 %d 次）',
+                        '右' if direction == 'right' else '左', cycles)
+            self._tap_vehicle_key(direction)
+            time.sleep(0.36)
+            locked = self._vehicle_locked_now()
+        if cycles > 0 and not locked:
+            log.info('25马赫：已切换到可用车辆（未解锁车辆跳过 %d 次）', cycles)
+        elif locked:
+            log.warning('25马赫：连续 %d 次切换后仍识别到未解锁说明，将尝试开始并校验', max_cycles)
+        return not locked
 
-        # 3) 新版界面第一层：单人模式 / 联机模式 卡片页 → 先点「单人模式」
-        hit = find_word_pos(words, ('单人模式', '单人'))
-        if hit is not None:
-            log.info('点击「%s」(%d, %d)，进入模式列表', hit[0], int(hit[1]), int(hit[2]))
-            self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
-            time.sleep(1.8)
-            return self.round_retry(f'已点击: {hit[0]}', wait=0.4)
-
-        # 4) 已处于游戏选择界面（游戏名称区域可识别到已选游戏）→ 无需再选模式
-        name_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_GAME_NAME)
-        if name_area is not None:
-            name_roi = (name_area.rect.x1, name_area.rect.y1, name_area.rect.x2, name_area.rect.y2)
-            name_words = ocr_words_with_pos(self.ctx, screen, name_roi)
-            shown = ' '.join(t for t, _, _ in name_words).strip()
-            if shown and game_data.identify_game(shown) is not None:
-                return self.round_success(f'已在游戏选择界面: {shown}')
-
-        return self.round_retry('未找到单人模式/街机模式入口', wait=1.0)
-
-    @node_from(from_name='选择街机模式')
-    @operation_node(name='选择目标游戏', node_max_retry_times=const.LOBBY_MAX_RETRY)
-    def choose_game(self) -> OperationRoundResult:
+    # ------------------------------------------------------------ 开始游戏
+    def _click_start_and_verify(self, info: PageInfo) -> bool:
         screen = self.screenshot()
-        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_GAME_NAME)
-        if area is None:
-            return self.round_retry('未找到游戏名称区域定义', wait=1.0)
-        roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-        words = ocr_words_with_pos(self.ctx, screen, roi)
-        shown = ' '.join(t for t, _, _ in words)
-        if shown and game_data.match_game_text(shown, self.target_game_id):
-            return self.round_success(f'已选中目标游戏: {shown}')
-
-        next_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_NEXT_GAME)
-        if next_area is None:
-            return self.round_retry('未找到下一个游戏区域定义', wait=1.0)
-        self._switch_tries += 1
-        if self._switch_tries > const.LOBBY_MAX_RETRY:
-            return self.round_fail(f'切换游戏次数过多，当前显示: {shown}')
-        self.ctx.controller.click(Point(int(next_area.center.x), int(next_area.center.y)))
-        return self.round_retry(f'当前显示[{shown}]，切换到下一个游戏', wait=0.9)
-
-    @node_from(from_name='选择目标游戏')
-    @operation_node(name='点击选择', node_max_retry_times=const.LOBBY_MAX_RETRY)
-    def confirm_select(self) -> OperationRoundResult:
-        screen = self.screenshot()
-        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_SELECT)
-        if area is None:
-            return self.round_retry('未找到选择按钮区域定义', wait=1.0)
-        roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-        words = ocr_words_with_pos(self.ctx, screen, roi)
-        hit = find_word_pos(words, ('选择',))
-        if hit is None:
-            return self.round_retry('未识别到选择按钮', wait=0.8)
-        self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
-        time.sleep(1.2)
-        return self.round_success('已点击选择')
-
-    @node_from(from_name='点击选择')
-    @operation_node(name='点击开始游戏', node_max_retry_times=const.LOBBY_MAX_RETRY)
-    def start_game(self) -> OperationRoundResult:
-        screen = self.screenshot()
-        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_START_GAME)
-        if area is None:
-            return self.round_retry('未找到开始游戏区域定义', wait=1.0)
-        roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-        words = ocr_words_with_pos(self.ctx, screen, roi)
+        if screen is None:
+            return False
+        words = self._words_in_area(screen, const.AREA_START_GAME)
         hit = find_word_pos(words, ('开始游戏', '开始'))
         if hit is None:
-            return self.round_retry('未识别到开始游戏按钮', wait=0.8)
-        self.ctx.controller.click(Point(int(hit[1]), int(hit[2])))
+            full = ocr_words_with_pos(self.ctx, screen)
+            hit = find_word_pos(full, ('开始游戏', '开始'))
+        if hit is not None:
+            self._click(hit[1], hit[2])
+        else:
+            area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_START_GAME)
+            if area is None:
+                return False
+            self._click(area.center.x, area.center.y)
+        log.info('导航：准备页「%s」 → 点击开始游戏', self.target_name)
         time.sleep(1.5)
-        return self.round_success('已点击开始游戏')
+
+        after = self._detect_page(self.screenshot())
+        if after.page != PAGE_GAME_DETAIL:
+            return True
+        log.warning('导航：点击开始后页面仍为准备页（游戏=%s，车辆锁定=%s）',
+                    after.game_name or '-', after.locked_vehicle)
+        return False
+
+    # ------------------------------------------------------------ 工具
+    def _click_by_keywords(self, screen: Any, keywords: tuple[str, ...],
+                           fallback: tuple[float, float] | None = None) -> bool:
+        words = ocr_words_with_pos(self.ctx, screen)
+        hit = find_word_pos(words, keywords)
+        if hit is not None:
+            self._click(hit[1], hit[2])
+            return True
+        if fallback is not None:
+            self._click(fallback[0], fallback[1])
+            return True
+        return False
+
+    def _click_dialog_confirm(self, screen: Any) -> bool:
+        words = ocr_words_with_pos(self.ctx, screen)
+        joined = '|'.join(t for t, _, _ in words)
+        if '确认' not in joined and '确定' not in joined:
+            return False
+        hit = find_word_pos(words, ('确认', '确定'))
+        if hit is None:
+            return False
+        self._click(hit[1], hit[2])
+        log.info('导航：点击弹窗「%s」', hit[0])
+        return True
+
+    def _click(self, x: float, y: float) -> None:
+        self.ctx.controller.click(Point(int(x), int(y)))

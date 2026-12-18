@@ -77,6 +77,37 @@ class TestHoundsBrain(unittest.TestCase):
         action = HoundsBrain('depth', energy_warn_seconds=18).decide(state)
         self.assertEqual(action.kind, 'move_right')
 
+    def test_cluster_bonus_prefers_big_same_color_combo(self) -> None:
+        grid = make_grid(6, 5)
+        # 正下方是孤立蓝块，且有头顶悬空块（惩罚下挖）
+        grid[0][2] = int(HoundCell.BLOCK_RED)
+        grid[3][2] = int(HoundCell.BLOCK_BLUE)
+        # 左侧是 4 连红块：侧挖可触发连锁消除（且左侧上方没有悬空块）
+        grid[2][1] = int(HoundCell.BLOCK_RED)
+        grid[2][0] = int(HoundCell.BLOCK_RED)
+        grid[3][1] = int(HoundCell.BLOCK_RED)
+        grid[3][0] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_left')
+
+    def test_depth_profile_opportunistically_collects_near_pomegranate(self) -> None:
+        grid = make_grid(6, 5)
+        grid[3][1] = int(HoundCell.BLOCK_RED)
+        grid[2][3] = int(HoundCell.POMEGRANATE)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 1), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'move_right')
+        self.assertIn(action.reason, ('pomegranate', 'pomegranate_opportunist'))
+
+    def test_crouches_in_any_laser_column(self) -> None:
+        grid = make_grid(6, 5)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True,
+                            laser_cols=(2, 4))
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'crouch')
+        self.assertEqual(action.reason, 'laser')
+
 
 if __name__ == '__main__':
     unittest.main()

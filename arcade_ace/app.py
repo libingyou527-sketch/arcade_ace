@@ -114,7 +114,9 @@ class ArcadeAceApp(ZApplication):
     def goto_arcade(self) -> OperationRoundResult:
         meta = game_data.game_meta(self._active_game)
         log.info('进入电玩店：目标=%s（%s），需要传送=%s', meta.name, self._active_game, self._need_transport)
-        op = EnterArcadeGameOperation(self.ctx, self._active_game, need_transport=self._need_transport)
+        op = EnterArcadeGameOperation(
+            self.ctx, self._active_game, need_transport=self._need_transport, config=self.config,
+        )
         res = op.execute()
         if res.success:
             self._need_transport = False

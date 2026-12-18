@@ -50,6 +50,7 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
         self._char_selected: bool = False
         self._refresh_count: int = 0
         self._bought_sig: set[tuple[str, int]] = set()
+        self._owned_names: list[str] = []
         self._last_phase_check: float = -1e9
         self._last_click_at: float = -1e9
         self._idle_since: float = 0.0
@@ -254,6 +255,8 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
             refresh_cost=refresh_cost,
             refresh_count=self._refresh_count,
             altar=altar,
+            owned_names=list(self._owned_names),
+            wave=self._wave,
         )
         plan = self.planner.plan(state)
         log.info('怪奇旅伴商店：coins=%d items=%s plan=%s reason=%s',
@@ -267,6 +270,8 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
             if pos is not None and target_item is not None:
                 self._click(pos[0], pos[1])
                 self._bought_sig.add((target_item.name, target_item.price))
+                if target_item.name and target_item.name not in self._owned_names:
+                    self._owned_names.append(target_item.name)
                 self._last_click_at = now
                 return
         if plan.refresh and refresh_pos is not None:
@@ -279,7 +284,8 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
             self._click(leave_pos[1], leave_pos[2])
             self._last_click_at = now
             self._phase = 'unknown'
-            log.info('怪奇旅伴：商店结束，点击「%s」进入下一波', leave_pos[0])
+            self._wave += 1
+            log.info('怪奇旅伴：商店结束，点击「%s」进入下一波（预计波次=%d）', leave_pos[0], self._wave)
 
     @staticmethod
     def _parse_coins(words: list[tuple[str, float, float]], w: int, h: int) -> int | None:

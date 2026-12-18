@@ -26,6 +26,7 @@ from ..core.input_driver import DEFAULT_ESC_PRESS_TIME, press_key_sustained
 from ..data import games as game_data
 from ..games.base import find_word_pos, ocr_words_with_pos
 from ..screens import ensure_screens
+from .page_detect import ARCADE_MENU_PAGES, PAGE_NAMES, classify_arcade_page
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -61,8 +62,10 @@ class LeaveRoundOperation(ZOperation):
             return self.round_retry('截图失败', wait=0.6)
 
         words = ocr_words_with_pos(self.ctx, screen)
-        if self._in_arcade_lobby(screen, words):
-            return self.round_success('已在电玩店主菜单')
+        page_info = self._detect_page(screen, words)
+        if page_info.page in ARCADE_MENU_PAGES:
+            log.info('离开对局：已回到电玩店菜单页面=%s', PAGE_NAMES.get(page_info.page, page_info.page))
+            return self.round_success(f'已在电玩店主菜单({PAGE_NAMES.get(page_info.page, page_info.page)})')
 
         # 1) 结算/过场提示：点击继续
         hit = find_word_pos(words, _CLICK_PROMPT_KEYWORDS)
@@ -100,23 +103,22 @@ class LeaveRoundOperation(ZOperation):
         except Exception:
             log.error('离开对局：发送按键 %r 失败', key, exc_info=True)
 
-    def _in_arcade_lobby(self, screen: Any, words: list[tuple[str, float, float]]) -> bool:
-        # 1) 顶层卡片页：单人模式 / 联机模式
-        if any(('单人模式' in t or '联机模式' in t) for t, _, _ in words):
-            return True
-        # 2) 模式列表区域出现「街机模式」（裁剪 ROI 单独 OCR，避免整屏小字漏识）
-        area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_MODE_LIST)
-        if area is not None:
+    def _detect_page(self, screen: Any, words: list[tuple[str, float, float]]) -> Any:
+        """统一页面识别：入口卡片 / 模式列表 / 游戏选择页 / 游戏准备页都算回到菜单。"""
+        def roi_words(area_name: str) -> list[tuple[str, float, float]]:
+            area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, area_name)
+            if area is None:
+                return []
             roi = (area.rect.x1, area.rect.y1, area.rect.x2, area.rect.y2)
-            roi_words = ocr_words_with_pos(self.ctx, screen, roi)
-            if find_word_pos(roi_words, ('街机模式', '街机')) is not None:
-                return True
-        # 3) 游戏选择页：游戏名称区域能识别出四款小游戏之一
-        name_area = self.ctx.screen_loader.get_area(const.SCREEN_LOBBY, const.AREA_GAME_NAME)
-        if name_area is not None:
-            name_roi = (name_area.rect.x1, name_area.rect.y1, name_area.rect.x2, name_area.rect.y2)
-            name_words = ocr_words_with_pos(self.ctx, screen, name_roi)
-            shown = ' '.join(t for t, _, _ in name_words).strip()
-            if shown and game_data.identify_game(shown) is not None:
-                return True
-        return False
+            return ocr_words_with_pos(self.ctx, screen, roi)
+
+        name_text = ' '.join(t for t, _, _ in roi_words(const.AREA_GAME_NAME)).strip()
+        mode_text = ' '.join(t for t, _, _ in roi_words(const.AREA_MODE_LIST)).strip()
+        start_text = ' '.join(t for t, _, _ in roi_words(const.AREA_START_GAME)).strip()
+        select_text = ' '.join(t for t, _, _ in roi_words(const.AREA_SELECT)).strip()
+        return classify_arcade_page(
+            [t for t, _, _ in words],
+            game_name_text=name_text,
+            mode_list_text=mode_text,
+            bottom_button_text=f'{start_text} {select_text}'.strip(),
+        )

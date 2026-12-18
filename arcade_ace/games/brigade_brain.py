@@ -21,11 +21,16 @@ MAX_REFRESH_COST_RATIO = 0.6
 # ============================================================ 战斗走位
 @dataclass
 class Threat:
-    """相对玩家的威胁向量（归一化屏幕坐标，dx 右正，dy 下正）。"""
+    """相对玩家的威胁向量（归一化屏幕坐标，dx 右正，dy 下正）。
+
+    vdx/vdy 为归一化速度（每秒屏幕比例），可选；有速度时按 0.18s 提前量预判落点。
+    """
 
     dx: float
     dy: float
     weight: float = 1.0
+    vdx: float = 0.0
+    vdy: float = 0.0
 
 
 @dataclass
@@ -81,7 +86,8 @@ class BrigadeBrain:
         nearest: Threat | None = None
         nearest_d = 1e9
         for t in state.threats:
-            d = math.hypot(t.dx, t.dy)
+            px, py = self._predict(t)
+            d = math.hypot(px, py)
             if d < nearest_d:
                 nearest_d = d
                 nearest = t
@@ -90,57 +96,38 @@ class BrigadeBrain:
         if nearest is None and not state.pickups:
             return BrigadeMove(0, 0, 0.0, 'idle')
 
+        # 被两只以上敌群夹击时，评估是否翻转绕行方向，避免被逼进角落
+        if nearest is not None and nearest_d <= 0.24 and len(state.threats) >= 2:
+            cur_best = max(self._score_dir(d, state, nearest, nearest_d, self._orbit_sign)
+                           for d in DIRS_8)
+            alt_best = max(self._score_dir(d, state, nearest, nearest_d, -self._orbit_sign)
+                           for d in DIRS_8)
+            if alt_best > cur_best + 0.18:
+                self._orbit_sign = -self._orbit_sign
+
         best = BrigadeMove(reason='none')
         best_score = -1e18
         last = self._last_dir
 
         for dx, dy in DIRS_8:
-            norm = math.hypot(dx, dy)
-            ux, uy = dx / norm, dy / norm
-            score = 0.0
-
-            # 1) 威胁排斥
-            for t in state.threats:
-                d = math.hypot(t.dx, t.dy) + 1e-6
-                if d > THREAT_RADIUS:
-                    continue
-                align = (t.dx * ux + t.dy * uy) / d  # >0 表示朝威胁走
-                w = max(0.05, t.weight)
-                score -= w * (0.9 / (d + 0.14))
-                if align > 0:
-                    score -= w * align * 2.2 / (d + 0.12)
-
-            # 2) 拾取物吸引
-            for p in state.pickups:
-                d = math.hypot(p.dx, p.dy) + 1e-6
-                if d > PICKUP_RADIUS:
-                    continue
-                align = (p.dx * ux + p.dy * uy) / d
-                if align > 0:
-                    score += p.weight * align * 1.1 / (d + 0.22)
-
-            # 3) 切向绕行（绕最近威胁的切线方向）
-            if nearest is not None and nearest_d <= THREAT_RADIUS + 0.1:
-                tx, ty = -nearest.dy / (nearest_d + 1e-6), nearest.dx / (nearest_d + 1e-6)
-                tangent_align = (tx * ux + ty * uy) * self._orbit_sign
-                score += ORBIT_WEIGHT * tangent_align
-
-            # 4) 方向迟滞 / 同向惯性
-            if (dx, dy) == last:
-                score += SAME_DIR_BONUS
-
+            score = self._score_dir((dx, dy), state, nearest, nearest_d, self._orbit_sign)
             if score > best_score:
                 best_score = score
                 best = BrigadeMove(dx, dy, score, 'kite')
 
         # 迟滞：新方向必须明显优于旧方向
         if last != (0, 0) and (best.dx, best.dy) != last:
-            last_score = self._score_dir(last, state, nearest, nearest_d)
+            last_score = self._score_dir(last, state, nearest, nearest_d, self._orbit_sign)
             if best_score < last_score + HYSTERESIS:
                 best = BrigadeMove(last[0], last[1], last_score, 'hold')
 
         self._last_dir = (best.dx, best.dy)
         return best
+
+    @staticmethod
+    def _predict(t: Threat, lead: float = 0.18) -> tuple[float, float]:
+        """按速度前推的威胁相对位置（无速度时就是当前位置）。"""
+        return t.dx + t.vdx * lead, t.dy + t.vdy * lead
 
     def _score_dir(
         self,
@@ -148,32 +135,59 @@ class BrigadeBrain:
         state: BrigadeBattleState,
         nearest: Threat | None,
         nearest_d: float,
+        orbit_sign: int | None = None,
     ) -> float:
         dx, dy = d
         if dx == 0 and dy == 0:
             return -1e18
+        sign = self._orbit_sign if orbit_sign is None else orbit_sign
         norm = math.hypot(dx, dy)
         ux, uy = dx / norm, dy / norm
         score = 0.0
+        predicted: list[tuple[float, float, float]] = []
+
         for t in state.threats:
-            dd = math.hypot(t.dx, t.dy) + 1e-6
+            px, py = self._predict(t)
+            dd = math.hypot(px, py) + 1e-6
+            w = max(0.05, t.weight)
+            predicted.append((px, py, w))
             if dd > THREAT_RADIUS:
                 continue
-            align = (t.dx * ux + t.dy * uy) / dd
-            w = max(0.05, t.weight)
+            align = (px * ux + py * uy) / dd  # >0 表示朝威胁走
             score -= w * (0.9 / (dd + 0.14))
             if align > 0:
                 score -= w * align * 2.2 / (dd + 0.12)
+            # 走一步后的新距离：靠近威胁额外惩罚，远离给予少量奖励（鼓励拉开空间）
+            nx, ny = px - ux * 0.06, py - uy * 0.06
+            nd = math.hypot(nx, ny) + 1e-6
+            closing = dd - nd
+            if closing > 0:
+                score -= w * closing * 5.0 / (dd + 0.10)
+            else:
+                score += w * min(-closing, 0.06) * 0.8 / (dd + 0.18)
+
+        # 拾取物吸引：高危险区的掉落不贪，先保命
         for p in state.pickups:
             dd = math.hypot(p.dx, p.dy) + 1e-6
             if dd > PICKUP_RADIUS:
                 continue
+            risk = 0.0
+            for px, py, w in predicted:
+                if abs(px) <= 0.16 and abs(py) <= 0.16 and math.hypot(px - p.dx, py - p.dy) < 0.16:
+                    risk += 0.55 * w
+            gain = max(0.15, 1.0 - min(0.85, risk))
             align = (p.dx * ux + p.dy * uy) / dd
             if align > 0:
-                score += p.weight * align * 1.1 / (dd + 0.22)
+                score += p.weight * gain * align * 1.1 / (dd + 0.22)
+
+        # 切向绕行（绕最近威胁的切线方向）
         if nearest is not None and nearest_d <= THREAT_RADIUS + 0.1:
-            tx, ty = -nearest.dy / (nearest_d + 1e-6), nearest.dx / (nearest_d + 1e-6)
-            score += ORBIT_WEIGHT * (tx * ux + ty * uy) * self._orbit_sign
+            npx, npy = self._predict(nearest)
+            nd = math.hypot(npx, npy) + 1e-6
+            tx, ty = -npy / nd, npx / nd
+            score += ORBIT_WEIGHT * (tx * ux + ty * uy) * sign
+
+        # 同向惯性
         if d == self._last_dir:
             score += SAME_DIR_BONUS
         return score
@@ -195,6 +209,8 @@ class ShopState:
     refresh_cost: int = 2
     refresh_count: int = 0
     altar: bool = False
+    owned_names: list[str] = field(default_factory=list)
+    wave: int = 0
 
 
 @dataclass
@@ -220,12 +236,12 @@ class ShopPlanner:
             result.reasons.append('auto_shop_off')
             return result
 
-        # 1) 打分并过滤买不起 / 权重不够的商品
+        # 1) 打分并过滤买不起 / 权重不够的商品（含流派羁绊、已有道具联动与波次时机）
         scored: list[tuple[float, int, int]] = []  # (weight, price, index)
         for item in state.items:
             if item.price < 0 or item.price > state.coins:
                 continue
-            w, key = score_item_name(self.profile, item.name)
+            w = self._score_item(item, state)
             if w < MIN_BUY_WEIGHT:
                 continue
             scored.append((w, item.price, item.index))
@@ -240,13 +256,19 @@ class ShopPlanner:
                 remaining -= price
                 result.reasons.append(f'buy#{idx}(w={w:.1f},price={price})')
 
-        # 3) 刷新：本轮没买到任何东西，且刷新次数与代价都在约束内
+        # 3) 刷新：本轮没买到任何东西时按约束刷新；拥有羽毛笔（刷新费递减引擎）时
+        #    即使本轮买到核心，也允许在金币充裕的情况下额外刷新找联动件。
+        bought_any = len(result.buy_indices) > 0
+        owned = list(state.owned_names or [])
+        feather = any('羽毛笔' in n for n in owned)
+        cost_ratio = MAX_REFRESH_COST_RATIO if not bought_any else 0.5
         can_refresh = (
-            len(result.buy_indices) == 0
-            and state.refresh_count < self.max_refresh
+            state.refresh_count < self.max_refresh
             and remaining >= state.refresh_cost
-            and state.refresh_cost <= max(1, int(state.coins * MAX_REFRESH_COST_RATIO))
+            and state.refresh_cost <= max(1, int(state.coins * cost_ratio))
         )
+        if bought_any:
+            can_refresh = can_refresh and feather and state.refresh_count < self.max_refresh + 1
         if can_refresh:
             result.refresh = True
             result.reasons.append(f'refresh(cost={state.refresh_cost},count={state.refresh_count})')
@@ -254,3 +276,46 @@ class ShopPlanner:
             result.leave = True
             result.reasons.append('leave')
         return result
+
+    def _score_item(self, item: ShopItem, state: ShopState) -> float:
+        """基础关键词权重 + 联动/波次时机修正。"""
+        w, _key = score_item_name(self.profile, item.name)
+        if w <= 0.0:
+            return 0.0
+        name = item.name or ''
+        owned = list(state.owned_names or [])
+        wave = max(0, int(state.wave or 0))
+        has = lambda kw: any(kw in o for o in owned)
+
+        # 羽毛笔 + 眯眼狐：刷新费越低伤害越高，是通吃的经济/输出联动
+        if '眯眼狐' in name and has('羽毛笔'):
+            w += 2.5
+        # 便当盒：越早买复利次数越多
+        if '便当盒' in name:
+            if 0 <= wave <= 2:
+                w += 1.5
+            elif wave >= 6:
+                w -= 1.0
+        # 希望/噩梦：后期大件，前期不急着买
+        if '希望' in name or '噩梦' in name:
+            if wave >= 5:
+                w += 1.5
+            elif 0 < wave <= 2:
+                w -= 0.8
+        # 小白菜：第 3 棵合成二级、第 5 棵触发折扣，卡在关键节点前加价
+        if '小白菜' in name:
+            cnt = sum(1 for o in owned if '小白菜' in o)
+            if cnt in (2, 4):
+                w += 1.6
+            elif cnt >= 5:
+                w -= 1.0
+        if '橙悦' in name and has('小白菜'):
+            w += 0.8
+        # 前期防御装提高容错；后期补胆怯等残局生存件
+        if '护颈环' in name and 0 <= wave <= 2:
+            w += 0.6
+        if '胆怯' in name and wave >= 5:
+            w += 1.2
+        if '贪婪' in name and wave >= 4:
+            w -= 0.8
+        return w

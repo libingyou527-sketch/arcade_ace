@@ -71,6 +71,21 @@ class TestSnakeBrain(unittest.TestCase):
         self.assertIsNone(action.turn_to)
         self.assertEqual(action.reason, 'no_head')
 
+    def test_predicts_enemy_head_and_avoids_head_on(self) -> None:
+        state = make_state(7, 7, [(3, 3), (4, 3), (5, 3)], Dir.UP)
+        state.enemy_heads = [(3, 4, int(Dir.LEFT))]  # 敌头在右侧且向左移动，预测会撞上来
+        action = SnakeBrain('balanced').decide(state)
+        self.assertNotEqual(action.turn_to, int(Dir.RIGHT))
+
+    def test_high_score_boosts_only_when_safe_and_chasing(self) -> None:
+        state = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT,
+                           extra={(10, 12): int(Cell.FOOD)})
+        action = SnakeBrain('high_score').decide(state)
+        self.assertEqual(action.turn_to, None)
+        self.assertTrue(action.boost)
+        idle = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT)
+        self.assertFalse(SnakeBrain('high_score').decide(idle).boost)
+
 
 if __name__ == '__main__':
     unittest.main()

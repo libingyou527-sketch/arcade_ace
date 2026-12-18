@@ -53,12 +53,14 @@ class Mach25Op(BaseArcadeGameOp):
         self._lane: float = 0.0 if lo <= 0 <= hi else float(lo)
         self._steer_cooldown: Cooldown = Cooldown(palette.MACH25_STEER_COOLDOWN_S)
 
-        self._switch_left: int = max(0, int(getattr(config, 'mach25_switch_times', 0) or 0))
-        self._last_switch_at: float = 0.0
-
         self._last_hud_at: float = -1e9
         self._time_left: float | None = None
         self._score: int = 0
+        # 从道具驶过车头（y 接近底部且同车道）粗略估计车速与时钟计数，供多步策略运营使用
+        self._speed_est: float = 1.0
+        self._speed_until: float = 0.0
+        self._clocks_collected: int = 0
+        self._last_pickup_at: dict[str, float] = {}
 
         self._prev_gray: np.ndarray | None = None
         self._static_since: float = 0.0
@@ -85,16 +87,10 @@ class Mach25Op(BaseArcadeGameOp):
 
         now = time.time()
 
-        # 0) 选车界面切换角色（选择困难症成就）：按配置次数点按右方向键
-        if self._switch_left > 0:
-            if now - self._last_switch_at >= 0.25:
-                self.tap_dir('right')
-                self._last_switch_at = now
-                self._switch_left -= 1
-                log.info('25马赫：选车切换 %d 次完成', max(0, int(getattr(self.config, 'mach25_switch_times', 0))) - self._switch_left)
-            return self.tick_wait()
-
+        # 说明：25马赫的选车切换/未解锁车辆过滤已在进入流程（EnterArcadeGameOperation）
+        # 的准备页处理；对局内绝不能再按方向键（否则会操控赛车乱变道）。
         raw = self.vision.analyze(screen)
+        self._observe_pickups(raw, now)
 
         state = Mach25State(
             lane=self._lane,
@@ -105,6 +101,8 @@ class Mach25Op(BaseArcadeGameOp):
             score=self._score,
             lane_count=self.lane_count,
             frame_id=raw.frame_id,
+            speed=self._speed_est,
+            clocks_collected=self._clocks_collected,
         )
         action = self.brain.decide(state)
         self._apply_steer(action.steer)
@@ -128,6 +126,29 @@ class Mach25Op(BaseArcadeGameOp):
         if self.timed_out():
             return self.finish(True, 'timeout', score=self._score)
         return self.tick_wait()
+
+    def _observe_pickups(self, raw: Any, now: float) -> None:
+        """道具进入车头区域（y≥0.86 且同车道）时估计拾取效果；仅用于策略调权，不改变避障。"""
+        try:
+            for it in raw.items:
+                if float(it.y) < 0.86 or abs(float(it.lane) - self._lane) > 0.65:
+                    continue
+                last = self._last_pickup_at.get(it.kind, -1e9)
+                if now - last < 0.8:
+                    continue
+                self._last_pickup_at[it.kind] = now
+                if it.kind == 'boost':
+                    self._speed_est = 1.25
+                    self._speed_until = now + 5.0
+                elif it.kind == 'slow':
+                    self._speed_est = 0.85
+                    self._speed_until = now + 3.5
+                elif it.kind == 'clock':
+                    self._clocks_collected = (self._clocks_collected + 1) % 3
+        except Exception:
+            pass
+        if now > self._speed_until:
+            self._speed_est = 1.0
 
     # ------------------------------------------------------------ 转向
     def _apply_steer(self, steer: int) -> None:

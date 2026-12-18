@@ -44,6 +44,21 @@ class TestBrigadeBattle(unittest.TestCase):
         second = brain.decide(state)
         self.assertEqual((first.dx, first.dy), (second.dx, second.dy))
 
+    def test_velocity_prediction_and_risky_pickup_gating(self) -> None:
+        # 右侧敌人快速向左逼近：预判后应向左撤离
+        brain = BrigadeBrain()
+        state = BrigadeBattleState(threats=[Threat(dx=0.26, dy=0.0, weight=2.0, vdx=-1.2, vdy=0.0)])
+        move = brain.decide(state)
+        self.assertEqual(move.dx, -1)
+        # 掉落物正落在高危敌人脚下：不要贪，至少不能朝敌人方向冲
+        brain2 = BrigadeBrain()
+        state2 = BrigadeBattleState(
+            threats=[Threat(dx=0.22, dy=0.0, weight=2.0)],
+            pickups=[Pickup(dx=0.22, dy=0.0, weight=1.0)],
+        )
+        move2 = brain2.decide(state2)
+        self.assertLessEqual(move2.dx, 0)
+
 
 class TestShopPlanner(unittest.TestCase):
 
@@ -102,6 +117,31 @@ class TestShopPlanner(unittest.TestCase):
         self.assertEqual(weight, 9.0)
         self.assertEqual(key, '虹彩光碟')
         self.assertEqual(score_item_name('balanced', '完全不认识的物品')[0], 0.0)
+
+    def test_feather_engine_allows_refresh_after_buying(self) -> None:
+        planner = ShopPlanner('balanced', True, 2)
+        state = ShopState(
+            coins=20,
+            items=[ShopItem('虹彩光碟', 4, index=0)],
+            refresh_cost=2, refresh_count=0, wave=1,
+            owned_names=['羽毛笔'],
+        )
+        plan = planner.plan(state)
+        self.assertEqual(plan.buy_indices, [0])
+        self.assertTrue(plan.refresh)
+        no_feather = ShopState(
+            coins=20, items=[ShopItem('虹彩光碟', 4, index=0)],
+            refresh_cost=2, refresh_count=0, wave=1,
+        )
+        self.assertFalse(planner.plan(no_feather).refresh)
+
+    def test_wave_timing_prefers_late_game_item(self) -> None:
+        planner = ShopPlanner('balanced', True, 2)
+        items = [ShopItem('虹彩光碟', 10, index=0), ShopItem('希望', 10, index=1)]
+        early = planner.plan(ShopState(coins=10, items=items, wave=1))
+        late = planner.plan(ShopState(coins=10, items=items, wave=6))
+        self.assertEqual(early.buy_indices, [0])
+        self.assertEqual(late.buy_indices, [1])
 
 
 if __name__ == '__main__':
