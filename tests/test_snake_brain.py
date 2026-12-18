@@ -121,6 +121,64 @@ class TestSnakeBrain(unittest.TestCase):
                             extra={(5, 6): int(Cell.SOLID)})
         self.assertTrue(next_cell_blocked(state5, int(Dir.RIGHT)))
 
+    # ------------------------------------------------ 0.3.2 加速迟滞 / 目标防死盯
+    def test_boost_requires_confirm_and_holds(self) -> None:
+        # frame_dt=0.057（17fps）时：开需连续 2 帧确认，开后至少保持 8 帧（0.45s）
+        def open_state() -> SnakeState:
+            st = make_state(25, 29, [(12, 5), (12, 4), (12, 3)], Dir.RIGHT)
+            st.frame_dt = 0.057
+            st.cell_dt = 0.19
+            return st
+
+        def narrow_state() -> SnakeState:
+            # 前方 5 格有障碍 → ray 6 格不净空 → want=False
+            st = make_state(25, 29, [(12, 5), (12, 4), (12, 3)], Dir.RIGHT,
+                            extra={(12, 10): int(Cell.SOLID)})
+            st.frame_dt = 0.057
+            st.cell_dt = 0.19
+            return st
+
+        brain = SnakeBrain('balanced')
+        self.assertFalse(brain.decide(open_state()).boost)   # 第 1 帧：确认中
+        self.assertTrue(brain.decide(open_state()).boost)    # 第 2 帧：开启
+        out = [brain.decide(narrow_state()).boost for _ in range(10)]
+        self.assertTrue(out[0])                              # 保持期内不因条件变差立刻关
+        self.assertTrue(any(out[:7]))                        # 至少 hold_n-1 帧仍 ON
+        self.assertFalse(out[-1])                            # 过了最短保持时间 → 关
+
+    def test_boost_not_fooled_by_single_frame_jitter(self) -> None:
+        # 隔帧抖动（开/关/开/关…）：永远凑不齐连续 2 帧 → 一次都不开（旧版 19 开/17 关碎片化）
+        def open_state() -> SnakeState:
+            st = make_state(25, 29, [(12, 5), (12, 4), (12, 3)], Dir.RIGHT)
+            st.frame_dt = 0.057
+            st.cell_dt = 0.19
+            return st
+
+        def narrow_state() -> SnakeState:
+            st = make_state(25, 29, [(12, 5), (12, 4), (12, 3)], Dir.RIGHT,
+                            extra={(12, 10): int(Cell.SOLID)})
+            st.frame_dt = 0.057
+            st.cell_dt = 0.19
+            return st
+
+        brain = SnakeBrain('balanced')
+        res = []
+        for _ in range(6):
+            res.append(brain.decide(open_state()).boost)
+            res.append(brain.decide(narrow_state()).boost)
+        self.assertFalse(any(res))
+
+    def test_target_stall_gives_up_eventually(self) -> None:
+        # 同一目标连续 TARGET_STALL_CALLS 帧距离都没变小（够不着/被挡死）→ 冷却换目标
+        state = make_state(8, 8, [(4, 4), (4, 3), (4, 2)], Dir.UP,
+                           extra={(0, 0): int(Cell.FOOD)})
+        brain = SnakeBrain('balanced')
+        first = brain.decide(state)
+        self.assertEqual(first.target, (0, 0))
+        for _ in range(30):
+            act = brain.decide(state)
+        self.assertIsNone(act.target)   # 冷却期内不再死盯这颗球
+
 
 if __name__ == '__main__':
     unittest.main()

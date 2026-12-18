@@ -43,16 +43,68 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertTrue(t.synced)
 
     def test_wild_vision_is_ignored(self) -> None:
-        # 视觉蛇头跳到 4 格外（食物/敌蛇误识别）：模型不被带偏
+        # 视觉蛇头跳到 4 格外（食物/敌蛇误识别）：模型不被带偏；
+        # 软同步按「时间 + 同格确认」：视觉连续 RESYNC_CONFIRM_S(0.22s) 秒都报同一个矛盾格才硬同步
         t = SnakeTracker()
         t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
         t.update((10, 1), 0, _body((10, 1), 4), now=0.02, cell_dt=0.10)
         self.assertEqual(t.head, (10, 5))
         self.assertFalse(t.synced)
-        # 连续多帧仍然对不上才硬同步
+        # 0.2s 内即使连续报同一格也不跟（模型按时间推进）
         for i in range(6):
-            t.update((10, 1), 0, _body((10, 1), 4), now=0.03 + i * 0.02, cell_dt=0.10)
-        self.assertEqual(t.head, (10, 1))
+            t.update((10, 1), 0, _body((10, 1), 4), now=0.05 + i * 0.02, cell_dt=0.10)
+        self.assertNotEqual(t.head, (10, 1))
+        # 熬过 RESYNC_CONFIRM_S 才硬同步（同一格连续报 ≥0.22s）
+        synced_at = None
+        for i in range(14):
+            tm = 0.20 + i * 0.02
+            t.update((10, 1), 0, _body((10, 1), 4), now=tm, cell_dt=0.10)
+            if synced_at is None and t.head == (10, 1):
+                synced_at = tm
+        self.assertIsNotNone(synced_at)
+        self.assertGreaterEqual(synced_at, 0.24)
+
+    def test_single_frame_jump_resets_confirm(self) -> None:
+        # 单帧跳格（食物/敌蛇眼被当蛇头）不能累计矛盾计时：每跳一次都要重新计时
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        for k in range(10):
+            t.update((10, 1), 0, _body((10, 1), 4), now=0.03 + k * 0.05, cell_dt=0.10)
+            t.update((10, 5), 0, _body((10, 5), 4), now=0.05 + k * 0.05, cell_dt=0.10)
+        self.assertNotEqual(t.head, (10, 1))
+
+    def test_none_observation_still_advances_by_time(self) -> None:
+        # 视觉被拒（head=None：假头落在食物格/障碍格）时模型仍要按时间推进；
+        # 旧版 update 开头 `if head is None: return` 会让模型在假头持续的那一秒里整个冻结
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        t.update(None, 0, None, now=0.11, cell_dt=0.10)
+        self.assertEqual(t.head, (9, 5))
+        self.assertFalse(t.trustworthy)
+        self.assertTrue(t.lagging)
+
+    def test_lag_resync_keeps_pending(self) -> None:
+        # 模型连续超前视觉 >=2 格 0.18s → 以视觉为准回滚，但已发未生效的 pending 转向不能丢
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.20)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.20, cell_dt=0.20)   # 模型前进 1 格：(9,5)
+        self.assertEqual(t.head, (9, 5))
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.40, cell_dt=0.20)   # 再进 1 格：(8,5)，视觉落后 2 格
+        self.assertEqual(t.head, (8, 5))
+        self.assertFalse(t.trustworthy)
+        t.commit_turn(1)                                                   # 发 RIGHT（pending，未到格边界）
+        for i, tm in enumerate((0.50, 0.55, 0.59)):
+            t.update((10, 5), 0, _body((10, 5), 4), now=tm, cell_dt=0.20)
+        self.assertEqual(t.head, (10, 5))                                  # 回滚到视觉蛇头
+        self.assertEqual(t.pending, 1)                                     # pending 没被吞
+        self.assertEqual(t.dir, 0)                                         # 朝向还是旧的，转向上格边界才生效
+
+    def test_can_turn_custom_window(self) -> None:
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        self.assertTrue(t.can_turn(0.03, 0.22, 0.50))    # 自适应窗口下沿更低
+        self.assertFalse(t.can_turn(0.06, 0.22, 0.50))   # 0.6 > 上沿 0.50
 
     def test_never_walks_through_top_wall(self) -> None:
         # 真机事故：模型蛇头跑到 (-1,c) 还在继续 UP，决策带着负索引绕到末行 → 「撞最上面的墙」
@@ -121,12 +173,15 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertEqual(t.head, (9, 6))
 
     def test_wall_blocked_resyncs_to_fresh_vision_head(self) -> None:
-        # 模型顶在盘边（下一格出界）而视觉持续给出另一个不在轨迹里的新蛇头 → 才硬同步
+        # 模型顶在盘边（下一格出界）而视觉持续给出另一个不在轨迹里的新蛇头 → 熬过确认时间才硬同步
         t = SnakeTracker()
         t.set_bounds(25, 29)
         t.update((0, 5), 0, _body((0, 5), 4), now=0.0, cell_dt=0.10)
         for i in range(4):
             t.update((0, 4), 3, _body((0, 4), 4, 3), now=0.11 + i * 0.02, cell_dt=0.10)
+        self.assertEqual(t.head, (0, 5))   # 4 帧（0.06s）还不够：单帧跳格不能带偏模型
+        for i in range(10):
+            t.update((0, 4), 3, _body((0, 4), 4, 3), now=0.19 + i * 0.02, cell_dt=0.10)
         self.assertEqual(t.head, (0, 4))
         self.assertEqual(t.dir, 3)
 

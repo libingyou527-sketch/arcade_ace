@@ -49,6 +49,16 @@ PROFILES: tuple[str, ...] = (
     'crash_enemy',
 )
 
+# 加速策略（0.3.2 真机复盘：10s 内 19 次 ON/17 次 OFF，最短只开 49ms；加速时每格 86ms，
+# 而一帧就要 57ms → 每格 1.5 帧，转向窗口装不下 → 漏转/提前转/吃不到球）。
+BOOST_RAY_STEPS = 6            # 加速前要求前方净空 6 格：只在长直道加速，弯道保持慢速
+BOOST_ON_CONFIRM_S = 0.10      # 连续满足这么久（≈2 帧）才开启，消灭 1 帧抖动
+BOOST_MIN_HOLD_S = 0.45        # 开启后至少保持这么久（≈8 帧@17fps），不做 50ms 碎片开关
+
+# 追球防死盯：同一目标连续这么多帧（≈1.4s@17fps）蛇头到它的最短路距离都没变小 → 放弃冷却
+TARGET_STALL_CALLS = 24
+TARGET_AVOID_CALLS = 50
+
 
 @dataclass
 class SnakeState:
@@ -66,6 +76,9 @@ class SnakeState:
     head_pos: tuple[float, float] | None = None
     # 可选：敌方蛇头 (row, col, dir[-1 表示未知])；视觉/上层能提供时用于预判拦截与撞头危险
     enemy_heads: list[tuple[int, int, int]] = field(default_factory=list)
+    # 速度信息（秒；0=未知，离线单测/首帧）：格周期估计与实时帧间隔 EMA，加速门禁/迟滞用
+    cell_dt: float = 0.0
+    frame_dt: float = 0.0
 
     def __post_init__(self) -> None:
         if self.length <= 0:
@@ -125,10 +138,26 @@ class SnakeBrain:
         self._seen: list[int] = []
         self._seen_stamp: int = 0
         self._last_target: tuple[int, int] | None = None
+        # 加速迟滞状态
+        self._boost_on: bool = False
+        self._boost_want_streak: int = 0
+        self._boost_hold_frames: int = 0
+        # 追球防死盯
+        self._decide_calls: int = 0
+        self._target_best_dist: int = 10 ** 6
+        self._target_stall: int = 0
+        self._avoid_targets: dict[int, int] = {}
 
     def reset(self) -> None:
         """新一局开始：清掉跨局的目标粘滞（避免追上一局的位置）。"""
         self._last_target = None
+        self._boost_on = False
+        self._boost_want_streak = 0
+        self._boost_hold_frames = 0
+        self._decide_calls = 0
+        self._target_best_dist = 10 ** 6
+        self._target_stall = 0
+        self._avoid_targets = {}
 
     def _neighbors(self, rows: int, cols: int) -> tuple[tuple[int, ...], ...]:
         key = (rows, cols)
@@ -222,6 +251,7 @@ class SnakeBrain:
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: SnakeState) -> SnakeAction:
         """根据当前棋盘状态给出下一步动作。"""
+        self._decide_calls += 1
         if not state.player_body:
             return SnakeAction(reason='no_head')
         if self.profile in ('short_life', 'crash_wall'):
@@ -371,21 +401,63 @@ class SnakeBrain:
             if self.profile == 'boost_marathon':
                 boost = (safe_step and not state.invincible
                          and best_space >= max(length + 4, 8)
-                         and self._boost_ray_clear(state, head, cur_dir, 3))
+                         and self._boost_ray_clear(state, head, cur_dir, 4))
             elif self.profile == 'high_score':
                 boost = (safe_step and not state.invincible and target is not None
                          and best_space >= max(int(2.5 * length) + 6, 12)
-                         and self._boost_ray_clear(state, head, cur_dir, 3))
+                         and self._boost_ray_clear(state, head, cur_dir, 5))
             elif self.profile == 'balanced':
                 boost = (safe_step and not state.invincible
-                         and best_space >= max(3 * length + 8, 14)
-                         and self._boost_ray_clear(state, head, cur_dir, 4))
+                         and best_space >= max(3 * length + 8, 16)
+                         and self._boost_ray_clear(state, head, cur_dir, BOOST_RAY_STEPS))
+        boost = self._boost_gate(bool(boost), safe_step, state)
         return SnakeAction(
             turn_to=None if best_dir == cur_dir else best_dir,
             boost=boost,
             target=target,
             reason='ok',
         )
+
+    def _boost_gate(self, want: bool, safe_step: bool, state: SnakeState) -> bool:
+        """加速迟滞门禁（帧间隔未知时直通，离线单测行为与旧版一致）。
+
+        - 开启：连续 `BOOST_ON_CONFIRM_S` 秒都满足（逐帧抖动看不出一帧就开）；
+        - 保持：开启后至少 `BOOST_MIN_HOLD_S` 秒（除非 unsafe：吃/撞类动作、刚贪吃/撞自己）；
+        - 关闭：条件不满足且已过最短保持时间 → 立即关。
+        """
+        frame_dt = float(getattr(state, 'frame_dt', 0.0) or 0.0)
+        if frame_dt <= 0:
+            self._boost_on = bool(want)
+            self._boost_want_streak = 0
+            self._boost_hold_frames = 0
+            return self._boost_on
+        confirm_n = max(1, int(round(BOOST_ON_CONFIRM_S / frame_dt)))
+        hold_n = max(1, int(round(BOOST_MIN_HOLD_S / frame_dt)))
+        if self._boost_on:
+            self._boost_hold_frames += 1
+            if not safe_step:
+                self._boost_on = False
+                self._boost_want_streak = 0
+                self._boost_hold_frames = 0
+                return False
+            if want:
+                self._boost_want_streak = confirm_n
+                return True
+            if self._boost_hold_frames >= hold_n:
+                self._boost_on = False
+                self._boost_want_streak = 0
+                self._boost_hold_frames = 0
+                return False
+            return True
+        if want:
+            self._boost_want_streak += 1
+            if self._boost_want_streak >= confirm_n:
+                self._boost_on = True
+                self._boost_hold_frames = 0
+                self._boost_want_streak = 0
+        else:
+            self._boost_want_streak = 0
+        return self._boost_on
 
     # ------------------------------------------------------------ 危险预判 / 目标选择
     @staticmethod
@@ -478,9 +550,15 @@ class SnakeBrain:
 
         candidates: list[tuple[float, int, float]] = []
         player_v = int(Cell.PLAYER)
+        # 冷却中的目标（追了 1.4s 距离都没变小）先跳过
+        avoid = {k for k, until in self._avoid_targets.items() if until > self._decide_calls}
+        if len(avoid) != len(self._avoid_targets):
+            self._avoid_targets = {k: v for k, v in self._avoid_targets.items() if v > self._decide_calls}
         for idx, weight in items:
             d = dist[idx]
             if d < 0 or d > max_dist:
+                continue
+            if idx in avoid:
                 continue
             if state.invincible:
                 # 无敌时自己的身体是彩虹色，金/绿段会被误判成 FOOD/POWER：
@@ -511,13 +589,31 @@ class SnakeBrain:
                             candidates.sort(key=lambda z: (z[1] != sticky_idx, -z[0]))
         need_space = min(max(4, length + 1), 6)
         chosen: tuple[tuple[int, int] | None, float] = (None, 0.0)
+        chosen_idx = -1
         for _value, idx, weight in candidates:
             r, c = divmod(idx, cols)
             target_space = self._flood_flat(flat, rows, cols, nbrs, r, c, None)
             if target_space < need_space:
                 continue
             chosen = ((r, c), min(6.0, weight * 3.6) * room_factor)
+            chosen_idx = idx
             break
+        # 防死盯：同一目标连续 TARGET_STALL_CALLS 帧最短路距离都没变小 → 冷却一段时间换目标
+        if chosen[0] is not None and chosen_idx >= 0:
+            d_now = dist[chosen_idx]
+            if self._last_target == chosen[0]:
+                if d_now < self._target_best_dist:
+                    self._target_best_dist = d_now
+                    self._target_stall = 0
+                else:
+                    self._target_stall += 1
+                    if self._target_stall >= TARGET_STALL_CALLS:
+                        self._avoid_targets[chosen_idx] = self._decide_calls + TARGET_AVOID_CALLS
+                        self._target_stall = 0
+                        self._target_best_dist = 10 ** 6
+            else:
+                self._target_best_dist = d_now
+                self._target_stall = 0
         self._last_target = chosen[0]
         return chosen
 
