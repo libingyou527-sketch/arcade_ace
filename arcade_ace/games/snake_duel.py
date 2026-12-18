@@ -280,6 +280,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         elif self._pending_dir is not None and self._turn_cell is not None and (head_r, head_c) != self._turn_cell:
             # 已经换格：上一格的转向要么生效（cur_dir 已变）要么被覆盖，锁必须释放，否则会永久卡死
             self._pending_dir = None
+        if self._turn_cell is not None and (head_r, head_c) != self._turn_cell:
+            # 换格：新格重新获得一次转向配额（否则绕一圈回到同一坐标时会被误判成「本格已转过」）
+            self._turn_cell = None
 
         action: SnakeAction = self.brain.decide(state)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
