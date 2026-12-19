@@ -35,9 +35,10 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertTrue(t.update((10, 5), 0, _body((10, 5), 5), now=100.05, cell_dt=0.10))
         self.assertAlmostEqual(t.phase(100.05), 0.5, places=3)
         self.assertEqual(t.head, (10, 5))
-        # 朝向以视觉为准（例如刚转完向：眼睛已朝新方向）
+        # 0.3.6 运动优先：同格帧的视觉朝向误报（UP 读成 RIGHT）不再改写门控朝向
         self.assertTrue(t.update((10, 5), 1, _body((10, 5), 5), now=100.06, cell_dt=0.10))
-        self.assertEqual(t.dir, 1)
+        self.assertEqual(t.dir, 0)
+        self.assertTrue(t.trustworthy)
 
     def test_adjacent_step_accepted(self) -> None:
         t = SnakeTracker()
@@ -80,7 +81,7 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertEqual(t.resyncs, 0)
 
     def test_persistent_jump_resyncs_after_confirm(self) -> None:
-        # 同一个矛盾目标连续出现 RESYNC_CONFIRM_S(0.22s) → 认定视觉是对的，硬同步
+        # 0.3.6：连续 2 帧互相连续的矛盾观测 → 立即硬同步（≈1 帧间隔，不再等 0.22s 同一目标）
         t = SnakeTracker()
         t.set_bounds(25, 29)
         t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
@@ -91,9 +92,84 @@ class TestSnakeTracker(unittest.TestCase):
             if synced_at is None and t.head == (10, 1):
                 synced_at = tm
         self.assertIsNotNone(synced_at)
-        self.assertGreaterEqual(synced_at, 0.24)
+        self.assertLessEqual(synced_at, 0.06)          # 第 2 帧就同步
         self.assertEqual(t.dir, 3)
         self.assertEqual(t.resyncs, 1)
+
+    def test_slow_frames_same_target_still_resync_by_time(self) -> None:
+        # 兼容旧规则：帧间隔很大（> RESYNC_GAP_S）时「连续」计数不成立，但同一矛盾目标持续 0.22s 仍硬同步
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        self.assertFalse(t.update((10, 1), 3, _body((10, 1), 4, 3), now=0.5, cell_dt=0.10))
+        self.assertEqual(t.head, (10, 5))
+        self.assertTrue(t.update((10, 1), 3, _body((10, 1), 4, 3), now=0.8, cell_dt=0.10))
+        self.assertEqual(t.head, (10, 1))
+        self.assertEqual(t.resyncs, 1)
+
+    def test_alternating_incoherent_mismatch_never_resyncs(self) -> None:
+        # 假头闪烁（两个互相不连续的假目标交替出现，中间夹着真观测）→ 每帧都拒，绝不误同步
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        for k in range(8):
+            base = 0.03 + k * 0.12
+            self.assertFalse(t.update((10, 1), 0, _body((10, 1), 4), now=base, cell_dt=0.10))
+            self.assertFalse(t.update((3, 20), 0, _body((3, 20), 4), now=base + 0.04, cell_dt=0.10))
+            self.assertTrue(t.update((10, 5), 0, _body((10, 5), 4), now=base + 0.08, cell_dt=0.10))
+        self.assertEqual(t.head, (10, 5))
+        self.assertEqual(t.resyncs, 0)
+
+    # ------------------------------------------------ 0.3.6 加速档跨 2~3 格 / 朝向以位移为准
+    def test_three_cell_forward_step_accepted(self) -> None:
+        # 加速档 94ms/格、帧间隔 ~110ms → 一帧跨 2~3 格；旧门控只认到 +2 格，跨 3 格直接失步
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.09)
+        self.assertTrue(t.update((7, 5), 0, _body((7, 5), 4), now=0.30, cell_dt=0.09))
+        self.assertEqual(t.head, (7, 5))
+        self.assertEqual(t.dir, 0)
+        self.assertEqual(t.steps, 1)
+        self.assertEqual(t.rejects, 0)
+
+    def test_four_cell_jump_still_rejected(self) -> None:
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.09)
+        self.assertFalse(t.update((6, 5), 0, _body((6, 5), 4), now=0.02, cell_dt=0.09))
+        self.assertEqual(t.head, (10, 5))
+
+    def test_forward_step_dir_follows_motion_not_vision(self) -> None:
+        # 视觉朝向把 UP 误报成 DOWN，蛇实际往上走：照样接受，朝向取位移方向 UP
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.10)
+        self.assertTrue(t.update((9, 5), 2, _body((9, 5), 4), now=0.10, cell_dt=0.10))
+        self.assertEqual(t.dir, 0)
+        self.assertEqual(t.head, (9, 5))
+        self.assertTrue(t.trustworthy)
+
+    def test_turn_frame_accepted_via_vision_direction(self) -> None:
+        # 转弯帧：门控朝向 LEFT，视觉报 UP，蛇头往上一格 → 接受并改朝向 UP
+        t = SnakeTracker()
+        t.update((23, 24), 3, _body((23, 24), 6, 3), now=0.0, cell_dt=0.19)
+        self.assertTrue(t.update((22, 24), 0, _body((22, 24), 6, 0), now=0.19, cell_dt=0.19))
+        self.assertEqual(t.dir, 0)
+        self.assertEqual(t.steps, 1)
+
+    def test_lost_sync_recovers_in_two_frames(self) -> None:
+        # 模拟失步后的恢复：门控停在 (20,20) UP，视觉朝向也报成 UP，但蛇头已经右移 4 格 → 第 1 帧拒；
+        # 第 2 帧继续右移 1 格（跨 5 格，仍不算沿 UP 前进）→ 与上一被拒目标连续 → 第 2 帧硬同步，
+        # 且朝向取「被拒目标→本帧」的位移方向 RIGHT（不采信误报的视觉朝向）
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((20, 20), 0, _body((20, 20), 6, 0), now=0.0, cell_dt=0.09)
+        self.assertFalse(t.update((20, 24), 0, _body((20, 24), 6, 1), now=0.09, cell_dt=0.09))
+        self.assertFalse(t.trustworthy)
+        self.assertTrue(t.update((20, 25), 1, _body((20, 25), 6, 1), now=0.18, cell_dt=0.09))
+        self.assertEqual(t.head, (20, 25))
+        self.assertTrue(t.trustworthy)
+        self.assertEqual(t.resyncs, 1)
+        self.assertEqual(t.dir, 1)
 
     def test_none_observation_keeps_head_but_not_trustworthy(self) -> None:
         t = SnakeTracker()

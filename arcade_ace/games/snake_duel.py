@@ -16,8 +16,9 @@ from ..vision.snake_vision import SnakeRawFrame, SnakeVision
 from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, rel_roi
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
-                          OPPOSITE, SnakeAction, SnakeBrain, SnakeState, next_cell_blocked)
-from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, cell_period_sample, select_cell_dt
+                          OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, lookahead_blocked,
+                          next_cell_blocked, safety_turn)
+from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, _axis_dir, cell_period_sample, select_cell_dt
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -43,6 +44,8 @@ START_TIMEOUT_S = 8.0          # 按下启动方向后仍未观察到移动的�
 
 START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
 TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（防止按键在队列里堆积）
+CELL_WARN_AHEAD = 2            # 墙前预警距离：前方 2 格内出现不可进入格就按"紧急"发键（不看相位上限）
+HOT_RESEND_S = 0.09            # 紧急/预警时，同一格内允许隔这么久补发一次（高速档按键可能没生效）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
 CELL_SAMPLE_MAX = 7            # 每档格周期样本窗口（常速/加速各自独立取中位数，绝不混采）
 
@@ -94,6 +97,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 紧急转向计数（日志/诊断）
         self._urgent_turns: int = 0
         self._cmd_lock_cell: tuple[int, int] | None = None     # 本格已发过转向键（同格只发一次）
+        self._cmd_lock_at: float = -1e9                        # 本格最近一次发键时刻（紧急补发用）
+        self._vision_safety_cell: tuple[int, int] | None = None  # 视觉兜底最近发键格
+        self._vision_safety_at: float = -1e9
+        self._vision_safety_turns: int = 0                       # 视觉兜底发键次数（诊断）
         # 同步诊断（门控接受率 / 跨帧补发计数保留字段便于日志格式兼容）
         self._cross_turns: int = 0
         self._sync_ok_frames: int = 0
@@ -188,6 +195,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_status_log_at = now
         # 相位/同步/加速诊断计数清零（每局独立统计）
         self._cmd_lock_cell = None
+        self._cmd_lock_at = -1e9
+        self._vision_safety_cell = None
+        self._vision_safety_at = -1e9
+        self._vision_safety_turns = 0
         self._urgent_turns = 0
         self._cross_turns = 0
         self._sync_ok_frames = 0
@@ -237,6 +248,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self.tracker.reset()
             self.tracker.set_bounds(state.rows, state.cols)
             self._cmd_lock_cell = None
+            self._cmd_lock_at = -1e9
         self._state_frames += 1
         self._prev_state = state
 
@@ -295,7 +307,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             dt_ms = self._frame_dt_ema * 1000.0
             sync_pct = (100.0 * self._sync_ok_frames / self._sync_frames) if self._sync_frames > 0 else 0.0
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
-                     ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 拒头=%d %s',
+                     ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 拒头=%d 兜底=%d 重同步=%d %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
@@ -303,7 +315,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      self._cell_dt_slow * 1000.0, self._cell_dt_fast * 1000.0,
                      '门控拒绝' if not self.tracker.synced else '门控一致',
                      self._urgent_turns, self._cross_turns, self._boost_switches, sync_pct,
-                     self._head_rejects, self._ocr_panel.stat())
+                     self._head_rejects, self._vision_safety_turns, self.tracker.resyncs,
+                     self._ocr_panel.stat())
 
         if self.timed_out():
             end = self._check_end_screen(screen, now)
@@ -323,15 +336,15 @@ class SnakeDuelOp(BaseArcadeGameOp):
     def _control(self, state: SnakeState, now: float, raw: SnakeRawFrame | None = None) -> None:
         """每一帧都调用：视觉为唯一权威（过观测门控后才采信），相邻格即决策，转向键立刻发（同格只发一次）。
 
-        0.3.5 重写：不再用「按时间推进的运动模型」当蛇头真值（它估错格周期就会超前/滞后 2~4 格，
-        紧急转向又被门禁挡掉 → 撞墙）。现在：
-          1) 视觉观测过 tracker 的连续性门控（同格/相邻 1 格/沿朝向 +2 格才接受，跳格假头拒绝）；
-          2) 门控拒绝的帧不决策（保持上一状态，等下一帧）；
-          3) 决策要转向 → 立刻发键（不等相位窗口），同一格只发一次（_cmd_lock_cell），
-             蛇头离开本格才允许下一次转向；
-          4) 下一格是墙/障碍/身体（next_cell_blocked）→ 紧急转向：不受相位上限限制，兜底换道；
-          5) 只有「非紧急 + 已到格末（phase > PHASE_SEND_MAX）」才压帧——此刻发键会落到下一格
-             才生效，可能把蛇转进障碍，等观察到新格子按新状态再决策。
+        0.3.6 重写（针对 12-19 21:11 局「撞墙反应慢」）：
+          1) 门控同步时：正常决策 + 硬护栏；
+          2) **墙前 2 格预警**（lookahead_blocked，hot = 紧急 或 预警）：只要前方 1~2 格内是
+             墙/障碍/自己身体，就按 hot 处理——绕过 phase 上限、允许同格 HOT_RESEND_S 补发；
+             0.3.5 只看 1 格且非紧急受 phase 上限压制，贴墙那格相位已过 0.6 → 按键被压到撞墙；
+          3) **失步兜底**（tracker.trustworthy=False）：不做常规决策，但本帧视觉蛇头仍参与
+             `_vision_safety`：候选朝向（门控朝向 / 视觉朝向 / 蛇身位移朝向）任一「下一格不可进入」
+             → 立即发逃命转向。0.3.5 失步帧直接 return，整整 4.8 秒看到墙也不动；
+          4) 非 hot 转向仍遵守「phase > PHASE_SEND_MAX 不发」与「同格只发一次」。
         """
         head_r, head_c = state.player_body[0]
         cur_dir = int(state.direction)
@@ -379,7 +392,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if self.tracker.synced:
             self._sync_ok_frames += 1
         if not self.tracker.trustworthy:
-            # 这一帧观测与门控状态矛盾（跳格假头 / 被拒的 FOOD·SOLID 头）：不做转向决策，等下一帧
+            # 失步帧：不做常规转向决策，但本帧视觉看到前方不可进入 → 立即保命转向
+            self._vision_safety(state, vision_head, now)
             return
         state = self._tracked_state(state)
         head_r, head_c = state.player_body[0]
@@ -400,14 +414,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
         # 硬护栏：下一格是墙/障碍/敌蛇/自己身体 → 必须换道（brain 已排除不可入格；这里再兜底一次）
         urgent = next_cell_blocked(state, cur_dir)
-        if urgent and (desired == cur_dir or next_cell_blocked(state, desired) or desired == OPPOSITE[cur_dir]):
+        # 0.3.6 墙前 2 格预警：还没贴墙就把转向发出去，给按键生效留 1~2 格缓冲
+        warn = (not urgent) and lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
+        hot = urgent or warn
+        if hot and (desired == cur_dir or next_cell_blocked(state, desired) or desired == OPPOSITE[cur_dir]):
             esc = self._escape_dir(state, cur_dir)
             if esc is not None:
                 desired = esc
 
         # 要转向的这一帧立刻松开加速键（加速档 90ms/格 里转向键极难落在正确格边界）
         was_boost = self._boost_down
-        self._apply_boost(bool(action.boost) and desired == cur_dir)
+        self._apply_boost(bool(action.boost) and desired == cur_dir and not hot)
         if self._boost_down != was_boost:
             self.tracker.set_speed(
                 select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down), time.monotonic())
@@ -417,34 +434,85 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if desired == OPPOSITE[cur_dir]:
             return  # 视觉异常时的保护：绝不反向
 
-        # 非紧急转向：已到格末就不发（发晚了会落到下一格才生效 → 可能把蛇转进障碍）
-        if not urgent and phase > PHASE_SEND_MAX:
+        # 非 hot 转向：已到格末就不发（发晚了会落到下一格才生效 → 可能把蛇转进障碍）
+        if not hot and phase > PHASE_SEND_MAX:
             return
-        # 同一格已经发过转向键：等蛇头离开这一格（转向生效后会看到新格，未生效会看到直行格）
-        if self._cmd_lock_cell == (head_r, head_c):
-            return
+        same_cell = self._cmd_lock_cell == (head_r, head_c)
+        if same_cell:
+            # 同格已发过：普通转向等蛇头离开这一格；hot 时允许隔 HOT_RESEND_S 补发
+            # （高速档按键可能没生效：蛇继续直行到了下一格、或者在贴墙格上必须重试）
+            if not hot or (now - self._cmd_lock_at) < HOT_RESEND_S:
+                return
         if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
             return
 
-        if urgent:
+        if hot:
             self._urgent_turns += 1
         self._send_direction(desired, head_r, head_c, now)
         self._cmd_lock_cell = (head_r, head_c)
+        self._cmd_lock_at = now
+        if urgent:
+            tag = '，紧急转向' + ('（补发）' if same_cell else '')
+        elif warn:
+            tag = '，墙前预警转向' + ('（补发）' if same_cell else '')
+        else:
+            tag = ''
         log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
                  len(state.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
-                 '，紧急转向' if urgent else '')
+                 tag)
+
+    def _vision_safety(self, state: SnakeState, vision_head: tuple[int, int] | None, now: float) -> None:
+        """门控失步时的视觉保命兜底：本帧视觉蛇头前方不可进入 → 立即发逃命转向。
+
+        候选朝向 = 门控朝向（tracker.dir）/ 视觉朝向（state.direction）/ 蛇身位移朝向（body[0]-body[1]）。
+        任一候选的下一格是墙 / 障碍 / 自己身体 → safety_turn 给出逃命方向并立刻发键。
+        同一（视觉）格内 HOT_RESEND_S 内不重复发，避免连发把蛇转进另一堵墙。
+        """
+        if vision_head is None:
+            return
+        hr, hc = vision_head
+        cands: list[int] = []
+
+        def _add(d: int | None) -> None:
+            if d is not None and 0 <= int(d) < 4 and int(d) not in cands:
+                cands.append(int(d))
+
+        _add(self.tracker.dir)
+        _add(int(state.direction))
+        body = state.player_body
+        if len(body) >= 2:
+            dr = body[0][0] - body[1][0]
+            dc = body[0][1] - body[1][1]
+            if dr or dc:
+                _add(_axis_dir(dr, dc))
+        if not cands:
+            return
+        res = safety_turn(state, cands)
+        if res is None:
+            return
+        blocked_dir, esc = res
+        if self._vision_safety_cell == (hr, hc) and (now - self._vision_safety_at) < HOT_RESEND_S:
+            return
+        if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
+            return
+        self._vision_safety_cell = (hr, hc)
+        self._vision_safety_at = now
+        self._urgent_turns += 1
+        self._vision_safety_turns += 1
+        self._send_direction(esc, hr, hc, now)
+        self._cmd_lock_cell = (hr, hc)
+        self._cmd_lock_at = time.monotonic()
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，视觉兜底：门控失步但前方%s不可进入）',
+                 now - self._play_started_at, hr, hc,
+                 DIR_NAMES[blocked_dir].upper(), DIR_NAMES[esc].upper(),
+                 len(body), DIR_NAMES[blocked_dir].upper())
 
     @staticmethod
     def _escape_dir(state: SnakeState, cur_dir: int) -> int | None:
         """紧急兜底：当前朝向下一格不可进入时，挑一个能走的转向（优先不反向的）。"""
-        for d in range(4):
-            if d == cur_dir or d == OPPOSITE[cur_dir]:
-                continue
-            if not next_cell_blocked(state, d):
-                return d
-        return None
+        return escape_dir(state, cur_dir)
 
     def _tracked_state(self, state: SnakeState) -> SnakeState:
         """用门控后的蛇头/朝向/蛇身重建状态（视觉蛇身格与门控一致时基本等价）。"""

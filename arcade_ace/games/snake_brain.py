@@ -128,6 +128,59 @@ def next_cell_blocked(state: SnakeState, direction: int) -> bool:
     return False
 
 
+def lookahead_blocked(state: SnakeState, direction: int, steps: int = 2) -> bool:
+    """沿 direction 前方 1..steps 格内是否会出现「不可进入」格（出界 / 障碍 / 自己身体，尾格除外）。
+
+    0.3.6：撞墙反应慢的根因之一是「只看下一格」——贴到最后一格才急转，按键延迟 1 格就撞墙。
+    提前 2 格预警（还没贴墙就把转向发出去），给按键生效留出 1~2 格缓冲。
+    """
+    if not state.player_body:
+        return False
+    rows, cols = state.rows, state.cols
+    body = state.player_body
+    hr, hc = body[0]
+    dr, dc = DIR_VEC[int(direction)]
+    tail = body[-1]
+    n = len(body)
+    for k in range(1, max(1, int(steps)) + 1):
+        r, c = hr + dr * k, hc + dc * k
+        if not (0 <= r < rows and 0 <= c < cols):
+            return True
+        cell = int(state.grid[r][c])
+        if cell == int(Cell.SOLID):
+            return True
+        if cell == int(Cell.PLAYER):
+            if n > 2 and k == 1 and (r, c) == tail:
+                continue      # 尾巴这一拍会腾出来
+            return True
+    return False
+
+
+def escape_dir(state: SnakeState, cur_dir: int) -> int | None:
+    """当前朝向下一格不可进入时，挑一个能走的转向（不反向）。"""
+    for d in range(4):
+        if d == cur_dir or d == OPPOSITE[cur_dir]:
+            continue
+        if not next_cell_blocked(state, d):
+            return d
+    return None
+
+
+def safety_turn(state: SnakeState, candidate_dirs: list[int]) -> tuple[int, int] | None:
+    """失步保命：候选朝向里只要有一个「下一格不可进入」→ 返回 (该朝向, 逃命转向)。
+
+    操作层在门控失步（不做常规决策）时用它兜底：哪怕跟踪器没对上，只要本帧视觉看到
+    前方是墙 / 障碍 / 自己身体，也要马上转向，绝不「看到墙还不动」。
+    """
+    for d in candidate_dirs:
+        d = int(d)
+        if 0 <= d < 4 and next_cell_blocked(state, d):
+            esc = escape_dir(state, d)
+            if esc is not None:
+                return d, esc
+    return None
+
+
 class SnakeBrain:
     """基于「可达空间 + 道具寻路 + 危险邻接 + 贴边环游」的贪吃蛇策略。"""
 
@@ -336,6 +389,11 @@ class SnakeBrain:
                 score -= 1.8
             elif run == 2:
                 score -= 0.5
+            # 2.7) 0.3.6：继续沿 d 直行「2 格内就会撞墙/障碍/身体」→ 重罚，提前把转向发出去。
+            #      12-19 21:11 局：蛇沿第 0 行一路吃金钻，每格都只扣了 1.8，brain 一直选直行 →
+            #      贴到最后一格才急转，按键晚到 1 格就撞右墙。这里直接一票否决式扣分。
+            if d == cur_dir and lookahead_blocked(state, d, 2):
+                score -= 60.0
 
             # 2.8) 精确吃球：下一格本身就是食物/道具时给强奖励，避免贴着球擦肩而过
             if eat:

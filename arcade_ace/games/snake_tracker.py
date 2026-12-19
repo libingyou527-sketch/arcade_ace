@@ -1,15 +1,19 @@
 """蛇对蛇视觉观测门控（纯 Python，可独立单测）。
 
-0.3.5 重写（12-19 19:43 / 19:55 两局真机复盘）：
-- 旧版把「按格周期推进的运动模型」当真值、视觉只做校正。格周期一旦估错（缓档样本被污染成
-  63ms、加速档与常速档混采），模型蛇头就会比真蛇超前/滞后 2~4 格；之后所有「紧急转向」都被
-  trustworthy 门禁挡掉 → 蛇头朝墙直走 → 撞墙（两局都是这样死的）。
-- 新版：**视觉帧是唯一权威状态**，门控只做连续性校验：
-    * 同格 / 相邻 1 格 / 沿当前朝向 +2 格（丢了一帧）→ 接受（synced=True）
-    * 其它（食物/敌蛇白眼误认成假头造成的跳格）→ 拒绝（synced=False），不参与转向决策
-    * 同一个矛盾目标连续出现 RESYNC_CONFIRM_S 秒 → 认定视觉是对的，硬同步
-- phase(now) 只用来「格末不发非紧急转向键」（发晚了会落到下一格才生效，可能转进障碍），
-  不再用它推进行走位置。
+0.3.5：视觉帧是唯一权威状态，门控只做连续性校验（同格 / 相邻 1 格 / 沿当前朝向 +2 格接受）。
+
+0.3.6 真机复盘（12-19 21:11 局）修三个致命点：
+1. **失步即失明**：加速档 94ms/格、帧间隔 ~50ms → 一帧跨 1~2 格，偶尔 3 格；旧门控只认
+   「相邻 1 格 / 沿当前朝向 +2 格」，一旦某帧跨 3 格或视觉朝向误报成 DOWN（蛇实际在 UP），
+   整帧被拒 → 蛇头继续前进差距越来越大 → **永远失步**；硬同步要求「同一个矛盾目标连续
+   0.22s」，蛇在移动、目标每帧都变 → 永远不触发。日志证据：9.14s 后 4.8 秒 `视觉=门控拒绝`
+   （同步 38%），期间没有任何转向决策，蛇沿第 0 行一路撞到右墙。
+   修复：①允许沿朝向最多 `MAX_STEP_CELLS=3` 格的前进（也允许沿视觉朝向）；②**连续 2 帧
+   互相连续**（间距 ≤3 格）的视觉观测 → 立即硬同步（≈100ms 恢复，不再等 0.22s 同一目标）。
+2. **朝向被视觉误报带偏**：同格观测里旧版直接采信视觉 direction，视觉把 UP 读成 DOWN 时
+   `tracker.dir` 翻成 DOWN → 下一格不可进入判定（紧急转向）、+2 格接受全部算错。
+   修复：**朝向以位移为准**——接受新格时用「旧头→新头」的位移方向定朝向；同格观测不再改朝向。
+3. 其余：`phase(now)` 只用来「格末不发非紧急转向键」；`set_speed` 保相位分数。
 
 对外接口：
     tracker.update(head, direction, body, now, cell_dt)  # 每帧喂视觉观测（门控）
@@ -22,7 +26,10 @@ DIR_VEC: tuple[tuple[int, int], ...] = ((-1, 0), (0, 1), (1, 0), (0, -1))
 DIR_NAMES: tuple[str, ...] = ('up', 'right', 'down', 'left')
 OPPOSITE: tuple[int, ...] = (2, 3, 0, 1)
 
-RESYNC_CONFIRM_S = 0.22        # 矛盾目标连续出现这么久 → 硬同步到视觉（与帧率无关）
+RESYNC_CONFIRM_S = 0.22        # （兼容保留）同一个矛盾目标持续这么久 → 硬同步
+RESYNC_CONFIRM_FRAMES = 2      # 连续这么多帧「互相连续」的视觉观测与门控不一致 → 立即硬同步
+RESYNC_GAP_S = 0.45            # 两帧矛盾观测之间允许的最大间隔（超过即重新计数）
+MAX_STEP_CELLS = 3             # 单帧蛇头最多前进格数（加速档 94ms/格 × 帧间隔 50~110ms 可能跨 3 格）
 PHASE_SEND_MAX = 0.60          # 非紧急转向键的最晚相位：再晚发会落到下一格才生效
 
 # 格周期两档默认值（12-19 真机实测：常速 170~215ms/格，按住 J 加速 86~100ms/格）。
@@ -51,8 +58,19 @@ def select_cell_dt(slow: float, fast: float, boost_on: bool) -> float:
     return f if boost_on else s
 
 
+def _axis_dir(dr: int, dc: int) -> int | None:
+    """位移的轴向方向（非零且只在一条轴上）；斜向/零位移返回 None。"""
+    if dr == 0 and dc == 0:
+        return None
+    if dr == 0:
+        return 1 if dc > 0 else 3
+    if dc == 0:
+        return 0 if dr < 0 else 2
+    return None
+
+
 class SnakeTracker:
-    """视觉观测门控：只接受与当前蛇头连续一致的观测，拒绝跳格假头。"""
+    """视觉观测门控：只接受与当前蛇头连续一致的观测，拒绝跳格假头；连续不一致则快速硬同步。"""
 
     def __init__(self) -> None:
         self._head: tuple[int, int] | None = None
@@ -65,6 +83,9 @@ class SnakeTracker:
         self._cols: int = 0
         self._mismatch_target: tuple[int, int] | None = None
         self._mismatch_since: float = 0.0
+        self._pending_head: tuple[int, int] | None = None   # 连续矛盾观测的最后一个位置
+        self._pending_n: int = 0
+        self._pending_at: float = 0.0
         self._last_update_had_head: bool = False
         self.steps: int = 0                # 接受过的格推进次数
         self.resyncs: int = 0              # 硬同步次数（诊断）
@@ -79,6 +100,9 @@ class SnakeTracker:
         self._synced = False
         self._mismatch_target = None
         self._mismatch_since = 0.0
+        self._pending_head = None
+        self._pending_n = 0
+        self._pending_at = 0.0
         self._last_update_had_head = False
         self.steps = 0
         self.resyncs = 0
@@ -137,6 +161,23 @@ class SnakeTracker:
         self._t0 = now - frac * self._cell_dt
 
     # ------------------------------------------------------------ 观测门控
+    def _is_forward(self, dr: int, dc: int, direction: int | None) -> bool:
+        """位移是否等于「沿当前朝向或沿视觉朝向 1..MAX_STEP_CELLS 格」。"""
+        dirs: list[int] = [self._dir]
+        if direction is not None and 0 <= int(direction) < 4 and int(direction) != self._dir:
+            dirs.append(int(direction))
+        for d in dirs:
+            vr, vc = DIR_VEC[d]
+            for k in range(1, MAX_STEP_CELLS + 1):
+                if (dr, dc) == (vr * k, vc * k):
+                    return True
+        return False
+
+    def _clear_pending(self) -> None:
+        self._pending_head = None
+        self._pending_n = 0
+        self._pending_at = 0.0
+
     def update(self, head: tuple[int, int] | None, direction: int | None,
                body: list[tuple[int, int]] | None, now: float, cell_dt: float) -> bool:
         """喂一帧视觉观测；返回本帧观测是否与门控状态一致（synced）。"""
@@ -151,53 +192,78 @@ class SnakeTracker:
             self.rejects += 1
             return False
         if self._head is None:
-            self._accept(head, direction, body, now)
+            self._accept(head, direction, body, now, prefer_vision=True)
             return True
-        dh = abs(head[0] - self._head[0]) + abs(head[1] - self._head[1])
-        if dh == 0:
-            # 同格：一致（朝向以视觉为准，例如刚转完向的一帧眼睛已经朝新方向）
+        dr = head[0] - self._head[0]
+        dc = head[1] - self._head[1]
+        if dr == 0 and dc == 0:
+            # 同格：一致。朝向**不**跟视觉改（0.3.6：朝向以位移为准，防视觉把 UP 读成 DOWN）
             self._synced = True
             self._mismatch_target = None
-            if direction is not None and 0 <= int(direction) < 4:
-                self._dir = int(direction)
+            self._clear_pending()
             if body:
                 self._body = list(body)
             return True
-        ok = False
-        if dh == 1:
-            ok = True
-        elif dh == 2:
-            dr, dc = DIR_VEC[self._dir]
-            ok = (self._head[0] + 2 * dr, self._head[1] + 2 * dc) == head
-        if ok:
+        if self._is_forward(dr, dc, direction):
             self._accept(head, direction, body, now)
             self.steps += 1
             self._synced = True
             self._mismatch_target = None
+            self._clear_pending()
             return True
-        # 矛盾（跳格假头）：拒绝；同一目标连续出现 RESYNC_CONFIRM_S 才硬同步
+        # ---- 与门控不一致：可能是假头，也可能是门控自己过时（一帧跨 3 格 / 朝向误报）----
+        # 1) 兼容旧规则：同一个矛盾目标连续出现 RESYNC_CONFIRM_S → 硬同步
         if self._mismatch_target == head:
-            if now - self._mismatch_since >= RESYNC_CONFIRM_S:
-                self._accept(head, direction, body, now)
-                self.resyncs += 1
-                self._synced = True
-                self._mismatch_target = None
-                return True
+            timed = (now - self._mismatch_since) >= RESYNC_CONFIRM_S
         else:
             self._mismatch_target = head
             self._mismatch_since = now
+            timed = False
+        # 2) 0.3.6：连续 RESYNC_CONFIRM_FRAMES 帧「互相连续」的视觉观测 → 立即硬同步
+        #    （假头通常是单帧闪现；蛇在移动时若门控真的落后了，两帧视觉是连贯前进的）
+        consecutive = (self._pending_head is not None
+                       and abs(head[0] - self._pending_head[0]) + abs(head[1] - self._pending_head[1])
+                       <= MAX_STEP_CELLS
+                       and (now - self._pending_at) <= RESYNC_GAP_S)
+        self._pending_n = (self._pending_n + 1) if consecutive else 1
+        prev_pending = self._pending_head if consecutive else None
+        self._pending_head = head
+        self._pending_at = now
+        if timed or self._pending_n >= RESYNC_CONFIRM_FRAMES:
+            self._accept(head, direction, body, now, prefer_vision=True, pending_prev=prev_pending)
+            self.resyncs += 1
+            self._synced = True
+            self._mismatch_target = None
+            self._clear_pending()
+            return True
         self._synced = False
         self.rejects += 1
         return False
 
     def _accept(self, head: tuple[int, int], direction: int | None,
-                body: list[tuple[int, int]] | None, now: float) -> None:
-        if direction is not None and 0 <= int(direction) < 4:
-            self._dir = int(direction)
-        elif self._head is not None:
-            delta = (head[0] - self._head[0], head[1] - self._head[1])
-            if delta in DIR_VEC:
-                self._dir = DIR_VEC.index(delta)
+                body: list[tuple[int, int]] | None, now: float,
+                prefer_vision: bool = False,
+                pending_prev: tuple[int, int] | None = None) -> None:
+        """接受新蛇头。朝向**以位移为准**：正常接受用「旧头→新头」位移方向；硬同步时依次用
+        「上一帧被拒目标→本帧」位移、视觉朝向、旧头位移兜底（视觉朝向只作最后的兜底）。"""
+        vis_dir: int | None = (int(direction) if direction is not None and 0 <= int(direction) < 4 else None)
+        motion_prev: int | None = None
+        if self._head is not None:
+            motion_prev = _axis_dir(head[0] - self._head[0], head[1] - self._head[1])
+        pending_motion: int | None = None
+        if pending_prev is not None and pending_prev != head:
+            pending_motion = _axis_dir(head[0] - pending_prev[0], head[1] - pending_prev[1])
+        if prefer_vision:
+            if pending_motion is not None:
+                self._dir = pending_motion
+            elif vis_dir is not None:
+                self._dir = vis_dir
+            elif motion_prev is not None:
+                self._dir = motion_prev
+        elif motion_prev is not None:
+            self._dir = motion_prev
+        elif vis_dir is not None:
+            self._dir = vis_dir
         self._head = head
         self._body = list(body) if body else [head]
         self._t0 = now

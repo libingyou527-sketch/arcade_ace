@@ -611,11 +611,13 @@ class SnakeVision:
 
         if not generic_mode and len(body) < 2 and not raw.eyes_detected and prev_state is None:
             return None
-        # 断链兜底：追踪出的蛇身明显短于上一帧时，用「上帧蛇身 + 新蛇头」推算，
-        # 保证长度/占格不被低估（低估会让策略以为空间很宽裕，从而撞上自己身体）
+        # 断链兜底：追踪出的蛇身短于上一帧时，用「上帧蛇身 + 新蛇头」推算，
+        # 保证长度/占格不被低估（低估会让策略以为空间很宽裕，从而撞上自己身体）。
+        # 0.3.6：阈值从「短 2 格以上」收紧为「只要变短就推算」——真机日志长度 5→6→5→6→3→4→6→7→6→4
+        # 逐帧 −1 抖动会一路缩水（每帧都差 1 格，永远触发不了旧阈值），网格里身体格缺一块 → 撞自己。
         if prev_state is not None and prev_state.player_body:
             prev_body = prev_state.player_body
-            if len(body) < len(prev_body) - 1:
+            if len(body) < len(prev_body):
                 body = _dead_reckon(prev_body, head)
             elif len(body) > len(prev_body) + 1:
                 body = body[:len(prev_body) + 1]

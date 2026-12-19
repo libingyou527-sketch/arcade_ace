@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.snake_brain import Cell, Dir, SnakeBrain, SnakeState, next_cell_blocked
+from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, lookahead_blocked,
+                                          next_cell_blocked, safety_turn)
 
 
 def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
@@ -67,10 +68,72 @@ class TestSnakeBrain(unittest.TestCase):
         action = SnakeBrain('balanced').decide(state)
         self.assertNotEqual(action.turn_to, int(Dir.LEFT))
 
+    def test_turns_before_wall_with_two_cell_lookahead(self) -> None:
+        # 复现 12-19 21:11 局：蛇沿第 0 行向右贴顶墙，下一格 (0,28) 还是金钻（直行诱惑 +8），
+        # 但再往前就是右墙 → 2 格前瞻重罚必须压过金钻诱惑，提前拐弯（不能直行/反向）
+        state = make_state(25, 29, [(0, 27), (0, 26), (0, 25)], Dir.RIGHT,
+                           extra={(0, 28): int(Cell.FOOD)})
+        action = SnakeBrain('balanced').decide(state)
+        self.assertIsNotNone(action.turn_to)
+        self.assertNotEqual(action.turn_to, int(Dir.RIGHT))
+        self.assertNotEqual(action.turn_to, int(Dir.LEFT))
+        self.assertFalse(action.boost)
+
     def test_no_head_returns_none(self) -> None:
         action = SnakeBrain('balanced').decide(SnakeState(rows=5, cols=5, grid=[[0] * 5 for _ in range(5)]))
         self.assertIsNone(action.turn_to)
         self.assertEqual(action.reason, 'no_head')
+
+    # ------------------------------------------------ 0.3.6 墙前 2 格预警 / 失步保命
+    def test_lookahead_blocked_sees_wall_two_cells_ahead(self) -> None:
+        # 头在 (0,20) 朝 RIGHT，墙在 col 28：前方 8 格才到墙 → 不预警
+        state = make_state(25, 29, [(0, 20), (0, 19), (0, 18)], Dir.RIGHT)
+        self.assertFalse(next_cell_blocked(state, int(Dir.RIGHT)))
+        self.assertFalse(lookahead_blocked(state, int(Dir.RIGHT), 2))
+        # 头在 (0,27)：下一格 (0,28) 空，但再下一格 (0,29) 出界 → 提前 2 格预警
+        state = make_state(25, 29, [(0, 27), (0, 26), (0, 25)], Dir.RIGHT)
+        self.assertFalse(next_cell_blocked(state, int(Dir.RIGHT)))
+        self.assertTrue(lookahead_blocked(state, int(Dir.RIGHT), 2))
+        self.assertFalse(lookahead_blocked(state, int(Dir.RIGHT), 1))
+
+    def test_lookahead_blocked_body_and_tail(self) -> None:
+        # 紧邻自己身体 → next_cell_blocked 为真
+        state = make_state(10, 10, [(5, 5), (4, 5), (4, 6), (5, 6), (5, 7)], Dir.RIGHT)
+        self.assertTrue(next_cell_blocked(state, int(Dir.RIGHT)))
+        # 下一格空、2 格后是 SOLID → 1 格前瞻不报警、2 格前瞻报警
+        state2 = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.DOWN, extra={(7, 5): int(Cell.SOLID)})
+        self.assertFalse(next_cell_blocked(state2, int(Dir.DOWN)))
+        self.assertTrue(lookahead_blocked(state2, int(Dir.DOWN), 2))
+        self.assertFalse(lookahead_blocked(state2, int(Dir.DOWN), 1))
+        # 前方紧邻的是即将腾出的尾巴 → 不算阻挡（k==1 尾格豁免）
+        state3 = make_state(10, 10, [(5, 5), (5, 4), (6, 4), (6, 5)], Dir.DOWN)
+        self.assertFalse(next_cell_blocked(state3, int(Dir.DOWN)))
+        self.assertFalse(lookahead_blocked(state3, int(Dir.DOWN), 2))
+
+    def test_escape_dir_never_reverses(self) -> None:
+        # 下一格是墙（朝 UP，头在第 0 行），左右都可走 → 返回可走的非反向转向
+        state = make_state(10, 10, [(0, 5), (1, 5), (2, 5)], Dir.UP)
+        self.assertTrue(next_cell_blocked(state, int(Dir.UP)))
+        esc = escape_dir(state, int(Dir.UP))
+        self.assertIn(esc, (int(Dir.RIGHT), int(Dir.LEFT)))
+        self.assertFalse(next_cell_blocked(state, int(esc)))
+
+    def test_safety_turn_turns_when_blocked_and_none_when_safe(self) -> None:
+        # 失步兜底：候选朝向里 LEFT 的前方 (5,4) 是自己身体 → 返回 (LEFT, 逃命方向 DOWN；UP 被 SOLID 挡住)
+        extra = {(4, 5): int(Cell.SOLID)}
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT, extra=extra)
+        res = safety_turn(state, [int(Dir.RIGHT), int(Dir.LEFT)])
+        self.assertIsNotNone(res)
+        blocked_dir, esc = res
+        self.assertEqual(blocked_dir, int(Dir.LEFT))
+        self.assertNotIn(esc, (int(Dir.LEFT), int(Dir.RIGHT)))
+        self.assertEqual(esc, int(Dir.DOWN))
+        self.assertFalse(next_cell_blocked(state, esc))
+        # 候选朝向都安全 → None（不做多余转向）
+        self.assertIsNone(safety_turn(state, [int(Dir.RIGHT), int(Dir.DOWN)]))
+        # 被围死无处可逃 → None（不硬转）
+        dead = make_state(3, 3, [(1, 1), (1, 0), (0, 0), (0, 1), (0, 2), (1, 2), (2, 2), (2, 1), (2, 0)], Dir.UP)
+        self.assertIsNone(safety_turn(dead, [int(Dir.UP)]))
 
     def test_predicts_enemy_head_and_avoids_head_on(self) -> None:
         state = make_state(7, 7, [(3, 3), (4, 3), (5, 3)], Dir.UP)
