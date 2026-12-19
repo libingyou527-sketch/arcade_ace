@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, lookahead_blocked,
-                                          next_cell_blocked, safety_turn)
+from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
+                                          lookahead_blocked, next_cell_blocked, safety_cell_blocked, safety_turn,
+                                          wall_blocked, wall_safety_turn)
 
 
 def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
@@ -262,6 +263,60 @@ class TestSnakeBrain(unittest.TestCase):
         act = brain.decide(turn)
         self.assertIsNotNone(act.turn_to)
         self.assertFalse(act.boost)
+
+    # ------------------------------------------------ 0.3.7 C7/C8 视觉兜底 / 彩虹态
+    def test_safety_cell_blocked_includes_tracked_body(self) -> None:
+        # C7-1：下一格不在 vision grid（EMPTY）但属于 tracked body → 也算不可进入
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT)
+        self.assertFalse(safety_cell_blocked(state, int(Dir.RIGHT)))
+        self.assertTrue(safety_cell_blocked(state, int(Dir.RIGHT), {(5, 6)}))
+        # 自己身体（grid 里的 PLAYER）也不放行
+        self.assertTrue(safety_cell_blocked(state, int(Dir.LEFT)))
+        # 越界 / SOLID 照旧
+        edge = make_state(10, 10, [(0, 5), (1, 5)], Dir.UP)
+        self.assertTrue(safety_cell_blocked(edge, int(Dir.UP)))
+        solid = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT, extra={(5, 6): int(Cell.SOLID)})
+        self.assertTrue(safety_cell_blocked(solid, int(Dir.RIGHT)))
+
+    def test_safety_turn_triggers_on_tracked_body(self) -> None:
+        # C7-1：视觉看右方是空的，但 tracked body 在 (5,6) → 必须触发逃命转向（不反向）
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT)
+        res = safety_turn(state, [int(Dir.RIGHT)], {(5, 6)})
+        self.assertIsNotNone(res)
+        blocked, esc = res
+        self.assertEqual(blocked, int(Dir.RIGHT))
+        self.assertNotIn(esc, (int(Dir.RIGHT), int(Dir.LEFT)))
+        self.assertFalse(safety_cell_blocked(state, esc, {(5, 6)}))
+
+    def test_wall_safety_turn_ignores_untrusted_body_but_keeps_wall(self) -> None:
+        # C7-2：彩虹态只看越界/墙（身体/格内容不可信）
+        state = make_state(10, 10, [(0, 5), (0, 4), (0, 3)], Dir.UP)
+        self.assertTrue(wall_blocked(state, int(Dir.UP)))
+        self.assertFalse(wall_blocked(state, int(Dir.RIGHT)))
+        res = wall_safety_turn(state, [int(Dir.UP)])
+        self.assertIsNotNone(res)
+        blocked, esc = res
+        self.assertEqual(blocked, int(Dir.UP))
+        self.assertIn(esc, (int(Dir.LEFT), int(Dir.RIGHT)))
+        # 身体格挡住但没出界：彩虹态 wall 检查不触发
+        self.assertIsNone(wall_safety_turn(state, [int(Dir.LEFT)]))
+
+    def test_invincible_straight_turn(self) -> None:
+        # C8：彩虹态只直行；下一格空 → None（不转向）
+        free = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT, invincible=True)
+        self.assertIsNone(invincible_straight_turn(free, int(Dir.RIGHT)))
+        # 直行下一格是 SOLID → 转向
+        solid = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT, extra={(5, 6): int(Cell.SOLID)}, invincible=True)
+        turn = invincible_straight_turn(solid, int(Dir.RIGHT))
+        self.assertIsNotNone(turn)
+        self.assertNotIn(turn, (int(Dir.RIGHT), int(Dir.LEFT)))
+        self.assertFalse(safety_cell_blocked(solid, turn))
+        # 直行下一格是 tracked body（grid 里是 EMPTY）→ 也必须转
+        turn2 = invincible_straight_turn(free, int(Dir.RIGHT), {(5, 6)})
+        self.assertIsNotNone(turn2)
+        # 越界 → 转向
+        edge = make_state(10, 10, [(5, 9), (5, 8)], Dir.RIGHT, invincible=True)
+        self.assertIsNotNone(invincible_straight_turn(edge, int(Dir.RIGHT)))
 
 
 if __name__ == '__main__':

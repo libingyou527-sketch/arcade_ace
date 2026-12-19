@@ -83,6 +83,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_dig_sig: tuple[str, int, int] | None = None   # (挖掘方向, 狗行, 狗列) 快速连发判据
         self._last_dig_at: float = 0.0
         self._stuck_count: int = 0
+        # B6：横移生效判据——连续 2 帧狗列 != 发起横移时的列才算生效（防单帧狗位抖动/掉落动画误判）
+        self._move_from_col: int | None = None
+        self._col_change_streak: int = 0
         self._board_lost_since: float = 0.0
         self._debug_saved: bool = False
         # 诊断：狗丢失/动作切换/等待原因日志（旧版全程静默，无法区分未识别还是未发键）
@@ -289,6 +292,21 @@ class SoulHoundsOp(BaseArcadeGameOp):
         if now - self._last_cmd_at < HOUNDS_MIN_CMD_GAP_S:
             return
 
+        dog = state.dog_pos
+        # B6：「横移是否生效」不看整盘 grid（盘面每帧掉落/动画都在变 → 旧判据几乎总是 False），
+        # 改看**狗列**：连续 2 帧狗列 != 发起横移时的列才算生效（单帧 dog 识别抖动不算）。
+        move_effective = False
+        if self._move_from_col is not None and dog is not None:
+            if int(dog[1]) != self._move_from_col:
+                self._col_change_streak += 1
+            else:
+                self._col_change_streak = 0
+            if self._col_change_streak >= 2:
+                move_effective = True
+                self._move_from_col = None
+                self._col_change_streak = 0
+                self._stuck_count = 0
+
         if kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
             # 连续挖/五连击：同目标同动作按 110ms 快速连发，不再被 0.35s 节流拖慢。
             # 0.3.4：判据从「整盘完全一致」改成「同一条狗位置 + 同一挖掘方向」——斯巴达块每挨一下
@@ -314,18 +332,39 @@ class SoulHoundsOp(BaseArcadeGameOp):
             self._stuck_count = 0
             return
 
-        interval = HOUNDS_MOVE_THROTTLE_S if kind in ('move_left', 'move_right') else HOUNDS_OTHER_THROTTLE_S
+        if kind in ('move_left', 'move_right'):
+            # B6：横移节流/卡住判据都改看「狗列是否真的变了」（连续 2 帧确认），grid 变化只进日志
+            if same_action and self._move_from_col is not None and not move_effective \
+                    and now - self._last_action_at < HOUNDS_MOVE_THROTTLE_S:
+                return
+            move_blocked = (same_action and self._move_from_col is not None and not move_effective
+                            and dog is not None and int(dog[1]) == self._move_from_col)
+            if move_blocked:
+                self._stuck_count += 1
+                if self._stuck_count >= 3:
+                    opp = 'right' if kind == 'move_left' else 'left'
+                    log.warning('噬魂犬3：%s 连续 %d 次未改变狗列（grid变化=%s），反向尝试 %s',
+                                kind, self._stuck_count, not same_grid, opp)
+                    self._tap_dir_async(opp)
+                    self._stuck_count = 0
+                    self._mark_executed(action, grid, now)
+                    self._move_from_col = int(dog[1]) if dog is not None else None
+                    self._col_change_streak = 0
+                    return
+            else:
+                self._stuck_count = 0
+            self._execute_action(action, state)
+            self._mark_executed(action, grid, now)
+            if dog is not None:
+                self._move_from_col = int(dog[1])
+                self._col_change_streak = 0
+            return
+
+        interval = HOUNDS_OTHER_THROTTLE_S
         if same_grid and same_action and now - self._last_action_at < interval:
             return
         if same_grid and same_action:
             self._stuck_count += 1
-            if kind in ('move_left', 'move_right') and self._stuck_count >= 3:
-                opp = 'right' if kind == 'move_left' else 'left'
-                log.warning('噬魂犬3：%s 连续 %d 次未改变盘面，反向尝试 %s', kind, self._stuck_count, opp)
-                self._tap_dir_async(opp)
-                self._stuck_count = 0
-                self._mark_executed(action, grid, now)
-                return
             if self._stuck_count >= 4:
                 self._stuck_count = 0
                 self._execute_action(action, state)

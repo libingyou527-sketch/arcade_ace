@@ -559,16 +559,13 @@ class SnakeVision:
         cur = head
         prev = None
         if generic_mode:
-            # 彩虹蛇身可能被分到 PLAYER/SOLID，甚至（金/绿色段）被分到 FOOD/POWER：
-            # 只按「相邻连通链」串下去，避免在这些颜色上断链导致长度掉到 1
-            trace_cells: set[tuple[int, int]] = {
-                (r, c) for r in range(board.rows) for c in range(board.cols)
-                if raw.labels[r][c] != 'EMPTY'
-            }
+            # 0.3.7 C8：彩虹态 trace **只走 PLAYER 标签**（旧版取全盘非空格 → 食物/敌蛇/彩色块全被串进
+            # 蛇身：真机 9.05s 进彩虹 (20,19)→9.14s (20,22) 一帧「跳 3 格」、身体/朝向失真，随后视觉兜底
+            # 连发 DOWN 撞自己）。橙色段少 → 链很短 → 由下面的 `_dead_reckon(上帧蛇身+新头)` 接管补齐。
+            trace_cells: set[tuple[int, int]] = set(player_cells)
             trace_cells.add(head)
             prev_len_g = len(prev_state.player_body) if prev_state is not None else 0
-            # 彩虹态的 trace 集合里全是「非空」格（含食物/敌蛇/彩色块），如果允许 +1 就会每帧都多吞一格
-            # （真机日志：长度 5→8→13→20→27→35，最后整盘都被算成身体）。这里只允许持平。
+            # 彩虹态不信任颜色增量：长度只允许持平（旧版允许 +1 → 长度 5→8→13→20→27→35，整盘算身体）。
             max_len = max(6, prev_len_g) if prev_len_g > 0 else 8
         else:
             trace_cells = set(player_cells)

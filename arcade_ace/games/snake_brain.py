@@ -156,6 +156,83 @@ def lookahead_blocked(state: SnakeState, direction: int, steps: int = 2) -> bool
     return False
 
 
+def safety_cell_blocked(state: SnakeState, direction: int,
+                        extra_blocked: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None) -> bool:
+    """失步兜底用的硬判定（0.3.7 C7）：下一格是 越界/墙 / SOLID / 己身 / `extra_blocked`（如 tracked body）。
+
+    与 next_cell_blocked 的差别：**尾格也不放行**（失步时身体是否可信未知，宁严勿松），
+    并且把「门控 tracked body ∪ 本帧 vision body」都算作不可进入 —— 0.3.6 撞自己就是因为
+    只看 grid（vision body）时，撞上的身体格在 grid 里是 EMPTY。
+    """
+    if not state.player_body:
+        return False
+    rows, cols = state.rows, state.cols
+    hr, hc = state.player_body[0]
+    dr, dc = DIR_VEC[int(direction)]
+    nr, nc = hr + dr, hc + dc
+    if not (0 <= nr < rows and 0 <= nc < cols):
+        return True
+    if extra_blocked and (nr, nc) in extra_blocked:
+        return True
+    cell = int(state.grid[nr][nc])
+    return cell == int(Cell.SOLID) or cell == int(Cell.PLAYER)
+
+
+def safety_escape_dir(state: SnakeState, cur_dir: int,
+                      extra_blocked: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None) -> int | None:
+    """失步兜底的逃命方向：不反向，且按 safety_cell_blocked 判定可走。"""
+    for d in range(4):
+        if d == cur_dir or d == OPPOSITE[cur_dir]:
+            continue
+        if not safety_cell_blocked(state, d, extra_blocked):
+            return d
+    return None
+
+
+def wall_blocked(state: SnakeState, direction: int, head: tuple[int, int] | None = None) -> bool:
+    """只判「越界/墙」：下一格是否出了棋盘（彩虹无敌态硬检查：格内容不可信，只信边界）。"""
+    if head is None:
+        if not state.player_body:
+            return False
+        head = state.player_body[0]
+    dr, dc = DIR_VEC[int(direction)]
+    return not _in_bounds(state.rows, state.cols, head[0] + dr, head[1] + dc)
+
+
+def wall_escape_dir(state: SnakeState, cur_dir: int, head: tuple[int, int] | None = None) -> int | None:
+    """只按越界挑逃命方向（不反向、不越界）。"""
+    for d in range(4):
+        if d == cur_dir or d == OPPOSITE[cur_dir]:
+            continue
+        if not wall_blocked(state, d, head):
+            return d
+    return None
+
+
+def wall_safety_turn(state: SnakeState, candidate_dirs: list[int],
+                     head: tuple[int, int] | None = None) -> tuple[int, int] | None:
+    """彩虹无敌态的失步保命（C7-2）：只做越界/墙硬检查（不看身体/格内容 —— 彩虹态这些都不可信）。"""
+    for d in candidate_dirs:
+        d = int(d)
+        if 0 <= d < 4 and wall_blocked(state, d, head):
+            esc = wall_escape_dir(state, d, head)
+            if esc is not None:
+                return d, esc
+    return None
+
+
+def invincible_straight_turn(state: SnakeState, cur_dir: int,
+                             extra_blocked: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None) -> int | None:
+    """彩虹无敌态（0.3.7 C8）的保守决策：只「直行」。
+
+    直行下一格若 越界 / SOLID / 己身（含 tracked body）→ 返回逃命转向；否则返回 None（保持直行）。
+    彩虹态身体/颜色都不可信：不再跑完整策略（旧版全盘非空 trace 把整盘当蛇身，转向乱飞后撞自己）。
+    """
+    if safety_cell_blocked(state, cur_dir, extra_blocked):
+        return safety_escape_dir(state, cur_dir, extra_blocked)
+    return None
+
+
 def escape_dir(state: SnakeState, cur_dir: int) -> int | None:
     """当前朝向下一格不可进入时，挑一个能走的转向（不反向）。"""
     for d in range(4):
@@ -166,16 +243,17 @@ def escape_dir(state: SnakeState, cur_dir: int) -> int | None:
     return None
 
 
-def safety_turn(state: SnakeState, candidate_dirs: list[int]) -> tuple[int, int] | None:
+def safety_turn(state: SnakeState, candidate_dirs: list[int],
+                extra_blocked: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None) -> tuple[int, int] | None:
     """失步保命：候选朝向里只要有一个「下一格不可进入」→ 返回 (该朝向, 逃命转向)。
 
     操作层在门控失步（不做常规决策）时用它兜底：哪怕跟踪器没对上，只要本帧视觉看到
-    前方是墙 / 障碍 / 自己身体，也要马上转向，绝不「看到墙还不动」。
+    前方是墙 / 障碍 / 自己身体（含 extra_blocked 给的 tracked body）也要马上转向。
     """
     for d in candidate_dirs:
         d = int(d)
-        if 0 <= d < 4 and next_cell_blocked(state, d):
-            esc = escape_dir(state, d)
+        if 0 <= d < 4 and safety_cell_blocked(state, d, extra_blocked):
+            esc = safety_escape_dir(state, d, extra_blocked)
             if esc is not None:
                 return d, esc
     return None

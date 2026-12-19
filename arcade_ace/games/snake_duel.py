@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -16,8 +17,8 @@ from ..vision.snake_vision import SnakeRawFrame, SnakeVision
 from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, rel_roi
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
-                          OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, lookahead_blocked,
-                          next_cell_blocked, safety_turn)
+                          OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
+                          lookahead_blocked, next_cell_blocked, safety_turn, wall_escape_dir, wall_safety_turn)
 from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, _axis_dir, cell_period_sample, select_cell_dt
 
 if TYPE_CHECKING:
@@ -46,8 +47,12 @@ START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
 TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（防止按键在队列里堆积）
 CELL_WARN_AHEAD = 2            # 墙前预警距离：前方 2 格内出现不可进入格就按"紧急"发键（不看相位上限）
 HOT_RESEND_S = 0.09            # 紧急/预警时，同一格内允许隔这么久补发一次（高速档按键可能没生效）
+VISION_SAFETY_DEDUP_S = 0.12   # 0.3.7 C7：视觉兜底同一 (头,逃命方向) 去重窗口（100~150ms，窗口外可补发）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
-CELL_SAMPLE_MAX = 7            # 每档格周期样本窗口（常速/加速各自独立取中位数，绝不混采）
+CELL_SAMPLE_MAX = 5            # 0.3.7 C9：每档格周期样本窗口（最近 5 个取中位；收紧采样后窗口改短、收敛更快）
+RING_SECONDS = 2.0             # 0.3.7 C10：死亡诊断环形缓冲覆盖的最近时长（秒）
+RING_MAX_RECORDS = 400         # 环形缓冲硬上限（防长时间对局内存膨胀）
+RING_BODY_LIMIT = 60           # 每条记录最多记多少节蛇身格
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
@@ -98,13 +103,18 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._urgent_turns: int = 0
         self._cmd_lock_cell: tuple[int, int] | None = None     # 本格已发过转向键（同格只发一次）
         self._cmd_lock_at: float = -1e9                        # 本格最近一次发键时刻（紧急补发用）
-        self._vision_safety_cell: tuple[int, int] | None = None  # 视觉兜底最近发键格
+        self._vision_safety_key: tuple[int, int, int] | None = None  # 视觉兜底最近 (头,逃命方向) 键
         self._vision_safety_at: float = -1e9
         self._vision_safety_turns: int = 0                       # 视觉兜底发键次数（诊断）
         # 同步诊断（门控接受率 / 跨帧补发计数保留字段便于日志格式兼容）
         self._cross_turns: int = 0
         self._sync_ok_frames: int = 0
         self._sync_frames: int = 0
+        self._last_frame_synced: bool = False   # 上一帧结束时 tracker.synced（C9：格周期样本要求前后帧都 synced）
+        # 0.3.7 C10：死亡前最近 2 秒的逐帧环形缓冲（只在死亡/丢失时落盘一次，不每帧写盘）
+        self._ring: list[dict[str, Any]] = []
+        self._ring_dumped: bool = False
+        self._last_cmd: dict[str, Any] | None = None   # 最近一次发出的方向键（写进环形缓冲）
         # 加速切换与格周期样本（常速 / 加速两档分开估计，各自取中位数）
         self._boost_switches: int = 0
         self._boost_switched_at: float = -1e9
@@ -196,13 +206,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 相位/同步/加速诊断计数清零（每局独立统计）
         self._cmd_lock_cell = None
         self._cmd_lock_at = -1e9
-        self._vision_safety_cell = None
+        self._vision_safety_key = None
         self._vision_safety_at = -1e9
         self._vision_safety_turns = 0
         self._urgent_turns = 0
         self._cross_turns = 0
         self._sync_ok_frames = 0
         self._sync_frames = 0
+        self._last_frame_synced = False
+        self._ring = []
+        self._ring_dumped = False
+        self._last_cmd = None
         self._boost_switches = 0
         self._boost_switched_at = -1e9
         self._cell_samples_slow = []
@@ -247,12 +261,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
             # 丢失期间蛇还在走：门控状态已经过期，直接以恢复后的视觉观测重新起算
             self.tracker.reset()
             self.tracker.set_bounds(state.rows, state.cols)
+            self._last_frame_synced = False
             self._cmd_lock_cell = None
             self._cmd_lock_at = -1e9
         self._state_frames += 1
         self._prev_state = state
 
         head = state.player_body[0]
+        pending_sample: tuple[int, float, bool, bool] | None = None
         if self._last_head_cell is None:
             self._last_head_cell = head
             self._last_head_at = now
@@ -263,19 +279,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
             # 格周期按「速度档」分开估计（12-19 真机实测：常速 170~215ms/格、按住 J 加速 86~100ms/格）。
             # 0.3.3 把两档样本混进同一个中位数窗口 → 14.3s 加速关掉后估计还停在 125ms（真值 ~200ms）
             # → 模型比真蛇快 1.5 倍、同步率塌到 10%、转向错位撞墙（就是「还是直接撞墙了」）。
-            # 只收「相邻 1 格」且「这一格全程同一档位（期间没切过加速）」的样本，两档各自取中位数。
+            # 0.3.7 C9：只收「相邻 1 格」且「这一格全程同一档位」的样本；且要求**前后帧门控都 synced**
+            # （本帧 synced 要等下面 _control 里 tracker.update 之后才知道 → 先挂起、_control 后再落账）。
             same_regime = (self._sample_boost_state == self._boost_down
                            and self._boost_switched_at < self._last_head_at)
-            per_cell = cell_period_sample(dist, dt, same_regime)
-            if per_cell is not None:
-                if self._boost_down:
-                    self._cell_samples_fast.append(per_cell)
-                    del self._cell_samples_fast[:-CELL_SAMPLE_MAX]
-                    self._cell_dt_fast = sorted(self._cell_samples_fast)[len(self._cell_samples_fast) // 2]
-                else:
-                    self._cell_samples_slow.append(per_cell)
-                    del self._cell_samples_slow[:-CELL_SAMPLE_MAX]
-                    self._cell_dt_slow = sorted(self._cell_samples_slow)[len(self._cell_samples_slow) // 2]
+            pending_sample = (dist, dt, same_regime, bool(self._boost_down))
             self._last_head_cell = head
             self._last_head_at = now
             self._sample_boost_state = self._boost_down
@@ -293,6 +301,25 @@ class SnakeDuelOp(BaseArcadeGameOp):
                          dt_ms, fps, self.tick_interval * 1000.0)
 
         self._control(state, now, raw)
+
+        # 0.3.7 C9：格周期样本落账（要求前后帧门控都 synced；_control 里 tracker.update 已刷新本帧 synced）
+        if pending_sample is not None:
+            p_dist, p_dt, p_same, p_fast = pending_sample
+            per_cell = cell_period_sample(
+                p_dist, p_dt, p_same,
+                synced=bool(self._last_frame_synced and self.tracker.synced), fast=p_fast)
+            if per_cell is not None:
+                if p_fast:
+                    self._cell_samples_fast.append(per_cell)
+                    del self._cell_samples_fast[:-CELL_SAMPLE_MAX]
+                    self._cell_dt_fast = sorted(self._cell_samples_fast)[len(self._cell_samples_fast) // 2]
+                else:
+                    self._cell_samples_slow.append(per_cell)
+                    del self._cell_samples_slow[:-CELL_SAMPLE_MAX]
+                    self._cell_dt_slow = sorted(self._cell_samples_slow)[len(self._cell_samples_slow) // 2]
+        self._last_frame_synced = bool(self.tracker.synced)
+        # 0.3.7 C10：写环形缓冲（纯内存 append，不写盘）
+        self._record_ring(state, now)
 
         if not self._moving and (now - self._play_started_at) >= START_TIMEOUT_S:
             end = self._check_end_screen(screen, now)
@@ -407,7 +434,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      len(state.player_body))
 
         t_dec = time.monotonic()
-        action: SnakeAction = self.brain.decide(state)
+        if state.invincible:
+            # 0.3.7 C8：彩虹无敌态不跑完整策略（身体/颜色不可信，旧版全盘 trace 把整盘当蛇身、转向乱飞撞自己）：
+            # 只做「直行」；直行下一格 越界 / SOLID / 己身（tracked body 已并入 grid 这里再显式并入）才转向。
+            extra_blocked = set(self.tracker.body or ()) | set(state.player_body)
+            turn = invincible_straight_turn(state, cur_dir, extra_blocked)
+            action: SnakeAction = SnakeAction(turn_to=turn, boost=False, reason='invincible_straight')
+        else:
+            action = self.brain.decide(state)
         dec_ms = (time.monotonic() - t_dec) * 1000.0
         self._decide_ms_ema = dec_ms if self._decide_ms_ema <= 0 else (self._decide_ms_ema * 0.85 + dec_ms * 0.15)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
@@ -418,7 +452,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         warn = (not urgent) and lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
         hot = urgent or warn
         if hot and (desired == cur_dir or next_cell_blocked(state, desired) or desired == OPPOSITE[cur_dir]):
-            esc = self._escape_dir(state, cur_dir)
+            # 0.3.7 C7-2：彩虹无敌态禁用基于身体/格内容的转向，只按越界/墙逃命
+            esc = wall_escape_dir(state, cur_dir) if state.invincible else self._escape_dir(state, cur_dir)
             if esc is not None:
                 desired = esc
 
@@ -464,11 +499,15 @@ class SnakeDuelOp(BaseArcadeGameOp):
                  tag)
 
     def _vision_safety(self, state: SnakeState, vision_head: tuple[int, int] | None, now: float) -> None:
-        """门控失步时的视觉保命兜底：本帧视觉蛇头前方不可进入 → 立即发逃命转向。
+        """门控失步时的视觉保命兜底（0.3.7 C7 重写）：前方不可进入 → 立即发逃命转向。
 
         候选朝向 = 门控朝向（tracker.dir）/ 视觉朝向（state.direction）/ 蛇身位移朝向（body[0]-body[1]）。
-        任一候选的下一格是墙 / 障碍 / 自己身体 → safety_turn 给出逃命方向并立刻发键。
-        同一（视觉）格内 HOT_RESEND_S 内不重复发，避免连发把蛇转进另一堵墙。
+        - 触发条件（C7-1）必须含**身体**：越界 / 墙 / SOLID / 下一格 ∈ `tracked body ∪ vision body`
+          （0.3.6 只看 grid，撞自己时身体格在 grid 里是 EMPTY → 不出手）；
+        - 彩虹无敌态（C7-2）：**不能无条件 return，也不能拿失真的身体转向** → 只保留越界/墙硬检查
+          （wall_safety_turn），禁用基于身体/视觉格内容的转向；
+        - 去重（C7-3）：同一 (头, 逃命方向) 去重窗口 VISION_SAFETY_DEDUP_S（120ms），窗口外允许补发
+          （该转向被后续命令覆盖后还能再发，不会卡死）。
         """
         if vision_head is None:
             return
@@ -489,25 +528,30 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 _add(_axis_dir(dr, dc))
         if not cands:
             return
-        res = safety_turn(state, cands)
+        if state.invincible:
+            res = wall_safety_turn(state, cands)
+        else:
+            blocked_cells = set(self.tracker.body or ()) | set(state.player_body)
+            res = safety_turn(state, cands, blocked_cells)
         if res is None:
             return
         blocked_dir, esc = res
-        if self._vision_safety_cell == (hr, hc) and (now - self._vision_safety_at) < HOT_RESEND_S:
+        key = (hr, hc, int(esc))
+        if self._vision_safety_key == key and (now - self._vision_safety_at) < VISION_SAFETY_DEDUP_S:
             return
         if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
             return
-        self._vision_safety_cell = (hr, hc)
+        self._vision_safety_key = key
         self._vision_safety_at = now
         self._urgent_turns += 1
         self._vision_safety_turns += 1
         self._send_direction(esc, hr, hc, now)
         self._cmd_lock_cell = (hr, hc)
         self._cmd_lock_at = time.monotonic()
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，视觉兜底：门控失步但前方%s不可进入）',
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，视觉兜底：门控失步但前方%s%s不可进入）',
                  now - self._play_started_at, hr, hc,
                  DIR_NAMES[blocked_dir].upper(), DIR_NAMES[esc].upper(),
-                 len(body), DIR_NAMES[blocked_dir].upper())
+                 len(body), '越界/墙' if state.invincible else '', DIR_NAMES[blocked_dir].upper())
 
     @staticmethod
     def _escape_dir(state: SnakeState, cur_dir: int) -> int | None:
@@ -554,6 +598,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_input_at = time.monotonic()
         self._last_input_cell = (head_r, head_c)
         self._last_input_dir = int(direction)
+        self._last_cmd = {'dir': direction_name, 'cell': [head_r, head_c],
+                          't': round(self._last_input_at - self._play_started_at, 3)}
 
     def _apply_boost(self, boost: bool) -> None:
         attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
@@ -580,6 +626,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                        forced_reason: str | None = None) -> OperationRoundResult:
         if self._lost_since <= 0:
             self._lost_since = now
+            self._last_frame_synced = False   # C9：丢失帧后「上一帧 synced」不再成立
             self._release_boost()
             if forced_reason is not None:
                 reason = forced_reason
@@ -592,6 +639,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
             dt_ms = self._frame_dt_ema * 1000.0
             log.info('蛇对蛇：画面中暂时丢失玩家蛇（%s，实测帧间隔 %.0fms），等待恢复或结算', reason, dt_ms)
             self._save_debug_once(screen, 'snake_lost', force=True)
+            # 0.3.7 C10：首次丢失 = 疑似死亡 → 把最近 2 秒逐帧环形缓冲落盘一次（之后不重复写）
+            self._dump_ring(now)
         # 0.3.5：丢失期间不再用「运动模型」盲开车——那正是两局撞墙的导火索（模型蛇头跑偏后
         # 在 (24,15) 朝下又急转，实际蛇早已贴墙/已结算）。视觉丢了就只等恢复或结算：不改方向、不按加速。
         lost_for = now - self._lost_since
@@ -656,8 +705,70 @@ class SnakeDuelOp(BaseArcadeGameOp):
         log.info('蛇对蛇：结算 OCR 词 %s；成绩区词 %s（%s / %s）',
                  _fmt_words(words), _fmt_words(roi_words), self._ocr_panel.stat(), self._ocr_full.stat())
         self._save_debug_once(screen, 'snake_end', force=False)
+        self._dump_ring(now)
         log.info('蛇对蛇：识别到结算画面，本局得分=%d', score)
         return self.finish(True, 'ended', score=score)
+
+    # ------------------------------------------------------------ 0.3.7 C10 诊断环形缓冲
+    def _record_ring(self, state: SnakeState, now: float) -> None:
+        """把本帧的关键信息记进内存环形缓冲（最近 RING_SECONDS 秒，纯内存不写盘）。
+
+        每帧：视觉蛇头/朝向/蛇身 + 门控状态 + 最近一次发出的命令。死亡/丢失时由 `_dump_ring` 落盘一次。
+        """
+        try:
+            body = [[int(r), int(c)] for (r, c) in state.player_body[:RING_BODY_LIMIT]]
+            rec = {
+                't': round(now - self._play_started_at, 3),
+                'head': [int(state.player_body[0][0]), int(state.player_body[0][1])],
+                'dir': int(state.direction),
+                'len': len(state.player_body),
+                'inv': bool(state.invincible),
+                'body': body,
+                'trk': {
+                    'head': list(self.tracker.head) if self.tracker.head is not None else None,
+                    'dir': int(self.tracker.dir),
+                    'synced': bool(self.tracker.synced),
+                    'trust': bool(self.tracker.trustworthy),
+                    'rejects': int(self.tracker.rejects),
+                    'resyncs': int(self.tracker.resyncs),
+                },
+                'boost': bool(self._boost_down),
+                'cmd': self._last_cmd,
+            }
+            self._ring.append(rec)
+            cutoff = now - self._play_started_at - RING_SECONDS
+            drop = 0
+            for i, old in enumerate(self._ring):
+                if old['t'] >= cutoff:
+                    break
+                drop = i + 1
+            if drop > 0:
+                del self._ring[:drop]
+            if len(self._ring) > RING_MAX_RECORDS:
+                del self._ring[:len(self._ring) - RING_MAX_RECORDS]
+        except Exception:
+            # 诊断缓冲绝不能影响主循环
+            pass
+
+    def _dump_ring(self, now: float) -> None:
+        """死亡/丢失时把环形缓冲落盘一次（`debug/snake_ring_*.json`）；同一局最多写一次。"""
+        if self._ring_dumped or not self._ring:
+            return
+        self._ring_dumped = True
+        try:
+            data_dir = self.ctx.get_plugin_data_dir(const.APP_ID) / const.DEBUG_DIR_NAME
+            data_dir.mkdir(parents=True, exist_ok=True)
+            file_path = data_dir / f'snake_ring_{int(time.time() * 1000)}.json'
+            payload = {
+                'saved_at': round(now - self._play_started_at, 3),
+                'frames': len(self._ring),
+                'seconds': RING_SECONDS,
+                'records': self._ring,
+            }
+            file_path.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            log.info('蛇对蛇：诊断环形缓冲已落盘 %s（%d 帧 / 最近 %.1fs）', str(file_path), len(self._ring), RING_SECONDS)
+        except Exception:
+            log.error('蛇对蛇：诊断环形缓冲落盘失败', exc_info=True)
 
     # ------------------------------------------------------------ 辅助
     def _handle_continue(self, hit: tuple[str, float, float]) -> None:

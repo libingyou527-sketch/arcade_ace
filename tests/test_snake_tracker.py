@@ -217,14 +217,29 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertIsNone(cell_period_sample(1, 0.90, True))     # 太长 = 停住/加载
         self.assertIsNone(cell_period_sample(1, -0.1, True))
 
+    def test_cell_period_sample_requires_synced_and_tiered_floor(self) -> None:
+        # 0.3.7 C9：前后帧门控未同步一律不收；常速档下限 110ms、加速档下限 65ms（47ms 假样本拒收）
+        self.assertIsNone(cell_period_sample(1, 0.19, True, synced=False))
+        self.assertIsNone(cell_period_sample(1, 0.10, True, synced=True, fast=False))   # 常速 100ms < 110ms
+        self.assertEqual(cell_period_sample(1, 0.11, True, synced=True, fast=False), 0.11)
+        self.assertIsNone(cell_period_sample(1, 0.05, True, synced=True, fast=True))    # 加速 50ms < 65ms
+        self.assertEqual(cell_period_sample(1, 0.065, True, synced=True, fast=True), 0.065)
+        self.assertEqual(cell_period_sample(1, 0.094, True, synced=True, fast=True), 0.094)
+        # 加速档样本不能靠「快档下限」把常速样本放进来：常速档 90ms 仍拒
+        self.assertIsNone(cell_period_sample(1, 0.09, True, synced=True, fast=False))
+
     def test_select_cell_dt_never_mixes_regimes(self) -> None:
         self.assertEqual(select_cell_dt(0.0, 0.09, False), 0.19)
         self.assertEqual(select_cell_dt(0.21, 0.09, False), 0.21)
         self.assertEqual(select_cell_dt(0.21, 0.0, True), 0.09)
-        self.assertEqual(select_cell_dt(0.21, 0.092, True), 0.092)
+        self.assertEqual(select_cell_dt(0.21, 0.0, False), 0.21)
+        # 0.3.7 C9：实测快档限幅 [0.55×slow, 0.95×slow]；默认值（无样本）不参与限幅
+        self.assertEqual(select_cell_dt(0.21, 0.15, True), 0.15)
+        self.assertAlmostEqual(select_cell_dt(0.21, 0.30, True), 0.21 * 0.95, places=6)   # 过快/比慢档还慢 → 压到 0.95×slow
+        self.assertAlmostEqual(select_cell_dt(0.21, 0.05, True), 0.21 * 0.55, places=6)   # 太快 → 抬到 0.55×slow
         self.assertEqual(select_cell_dt(0.0, 0.0, True), 0.09)
-        # 加速档估计意外地不比常速快 → 强制拉开差距
-        self.assertLess(select_cell_dt(0.10, 0.10, True), 0.09)
+        # 加速档估计意外地不比常速快 → 强制拉开差距（仍严格小于常速）
+        self.assertLess(select_cell_dt(0.10, 0.10, True), 0.10)
 
 
 if __name__ == '__main__':

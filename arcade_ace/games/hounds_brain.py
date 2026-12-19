@@ -2,8 +2,8 @@
 
 决策管线（decide，固定优先级）：
   1. 激光列 → 下蹲；踩到地刺 → 立刻离开；
-  2. 记账清理（斯巴达连击 / 距离层 / 无敌块黑名单）；
-  3. 卡死检测：同一格停滞 STUCK_FRAMES 帧 → 清空黑名单并强制破局；
+  2. 记账清理（斯巴达连击 / 百层石块 / 无敌块黑名单）；
+  3. 卡死检测：同一格停滞 STUCK_FRAMES 帧 → 清 `_exhausted` 并强制破局（0.3.7 A3：不清 `_blocked_layers`/`_invincible`）；
   4. 不稳定帧（方块下落动画）：斯巴达连击 > 头顶威胁躲避 > 继续向下挖/落 > 续行 > 抬头吸；
   5. 稳定帧：
      ★ 头顶掉落响应：先「躲」（横移到没有悬空威胁的列，走/挖都算）；
@@ -14,15 +14,22 @@
 
 BFS 路径规划（_reach_map）：把格子建成带权图
   - 走：1；软块：1（同色大块有少量折扣）；斯巴达：5（已打过的按剩余次数）；
-    窗口内的距离层：1；
-  - 硬块 / 地刺 / 无敌块 / 窗口外距离层 / 已拉黑格：不可通行。
+    百层石块(LAYER)：1（一次挖开）；深蓝螺旋无敌块在视觉层就是 HARD → 不可通行；
+  - 硬块 / 地刺 / 无敌块 / 已拉黑格：不可通行。
 从狗所在格做最短路，目标 = 能到达的「最深行」，返回路径第一步动作。
 「换列 / 侧挖 / 提前变道」全部由全图最短路统一给出，不再靠局部打分：
 有路必走、不原地打转；实在没有更深的落点时才退而求其次挖同行的块找路。
+
+0.3.7：
+  - A3：百层石块不再用 depth 窗口门控（depth OCR 滞后不可靠）——视觉 LAYER 即可挖；
+        无敌块在视觉层归 HARD；卡死破局不再清「打不动」黑名单（避免打两次→清空→再打）。
+  - B4：同行可挖推进按「距离 + 挖后可达性」打 40~80 分（不是固定 100 分）。
+  - B5：兜底顺序 头顶可挖 → 同行最近可挖目标 → 向下可挖 → 跳（两次跳 ≥1.2s）。
 """
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -39,7 +46,7 @@ class HoundCell(IntEnum):
     POMEGRANATE = 7 # 艳色石榴
     DOG = 8
     OTHER = 9       # 其他道具/未知
-    LAYER = 10      # 距离层/石块（百米间隔）：攻击一次解锁/击碎；窗口外是无敌块
+    LAYER = 10      # 百层石块（灰蓝钻石石板，仅「百层整」出现）：挖一次击碎解锁；其它花纹块=HARD 永不挖
     SPIKE = 11      # 地刺/陷阱：可视面积小（底色占比介于背景与方块之间），踩上去掉血，永不踏入
 
 
@@ -56,15 +63,14 @@ ALL_BLOCKS = SOFT_BLOCKS + (HoundCell.SPARTAN, HoundCell.HARD, HoundCell.LAYER)
 
 PROFILES: tuple[str, ...] = ('depth', 'pomegranate', 'safe')
 SPARTAN_HITS_TO_BREAK = 5
-LAYER_MAX_ATTEMPTS = 2  # 距离层/暗蓝花纹块攻击尝试上限：2 次仍未消失视为不可破坏，绕路
-# 距离层只在「百层整」附近出现（depth 100/200/…）：其它位置的同类花纹块是不可破坏的无敌块
-# （真机深度 116 那局脚下整排 L 就是无敌块），直接绕开而不是去打。
-LAYER_DEPTH_WINDOW = 3
+LAYER_MAX_ATTEMPTS = 2  # 百层石块攻击尝试上限：2 次仍未消失视为不可破坏，按格拉黑色绕路（深度 OCR 滞后，不再用 depth 窗口门控）
 # 同一格连挖这么多次仍不消失 → 判为无敌块，永久绕开（覆盖视觉把无敌块看成普通块的漏判）。
 # 取 6 而不是 4：斯巴达块要 5 下才碎，硬块在高深度也需要多下，4 下就拉黑会把正常通路一起拉黑。
 INVINCIBLE_DIG_LIMIT = 6
-# 同一格连续这么多帧没走动 → 判定卡住，清空所有「打不动」黑名单并强制破局
+# 同一格连续这么多帧没走动 → 判定卡住，清空「伪斯巴达」记账并强制破局
 STUCK_FRAMES = 22
+# 兜底跳的最小间隔：连跳 30 秒毫无收益（真机 21:26:53-21:27:28 刷了 29 次 stuck/breakout jump）
+STUCK_JUMP_MIN_INTERVAL_S = 1.2
 # 头顶悬空块的空隙 ≤ 这个值时，连斯巴达连击也要先躲（砸下来就是掉血，连击可以之后重打）
 OVERHEAD_URGENT_GAP = 1
 
@@ -144,7 +150,7 @@ class HoundsBrain:
         self._spartan_hits: int = 0
         self._spartan_clear_frames: int = 0   # 连续多少帧把斯巴达格读成「可走」（防裂纹误判清零连击）
         self._spartan_over_frames: int = 0    # 打满 5 下后连续多少帧仍见块（防视觉延迟把刚打穿的块拉黑）
-        # 距离层/石块记账：同一格最多尝试 LAYER_MAX_ATTEMPTS 次，仍未消失则视为不可破坏
+        # 百层石块记账：同一格最多尝试 LAYER_MAX_ATTEMPTS 次，仍未消失则视为不可破坏
         self._layer_pos: tuple[int, int] | None = None
         self._layer_hits: int = 0
         # 同一格最多尝试 LAYER_MAX_ATTEMPTS 次仍不消失 → 加入集合按不可破坏处理（跨列持久记忆）
@@ -163,6 +169,8 @@ class HoundsBrain:
         self._last_dog_cell: tuple[int, int] | None = None
         self._stuck_frames: int = 0
         self._breakout_flip: int = 0
+        # 上一次「已实际发出」的跳的时刻（兜底跳限频，B5）
+        self._last_jump_at: float = -1e9
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -187,10 +195,13 @@ class HoundsBrain:
         # 记账清账（必须在读 _spartan_pos / _layer_pos / _invincible 之前做）
         self._reset_stale_tracking(rows, cols, grid, r, c)
 
-        # 卡住检测：同一格连续 STUCK_FRAMES 帧没有任何位移 → 之前记的「打不动」很可能是误判
-        # （视觉把普通块看成硬块、或斯巴达没打满），清空黑名单并强制破局，别在原地打转。
-        # 注意：正在连续挖掘（dig_down/dig_up/dig_left/dig_right）不算卡死——原地连击斯巴达 5 下
-        # 本来就要 0.5s+，旧版 22 帧就 breakout 会把第 3~5 下拦腰截断（真机「打两下不打了」）。
+        # 卡住检测：同一格连续 STUCK_FRAMES 帧没有任何位移 → 强制破局。
+        # 注意：
+        #  - 正在连续挖掘（dig_down/dig_up/dig_left/dig_right）不算卡死——原地连击斯巴达 5 下
+        #    本来就要 0.5s+，旧版 22 帧就 breakout 会把第 3~5 下拦腰截断（真机「打两下不打了」）。
+        #  - 0.3.7 A3：破局**不再清 `_blocked_layers` / `_invincible`**——真机 21:27 就是「打 2 次拉黑 →
+        #    22 帧卡住清空 → 再打同一块」的死循环；这两份是「已实测打不动」的持久事实，不清。
+        #    只清 `_exhausted`（打满 5 下仍不消失的伪斯巴达）与斯巴达连击记账（可能是连击计数被打断）。
         if state.dog_pos == self._last_dog_cell:
             actively_digging = (self._resume_action is not None
                                 and self._resume_action.kind.startswith('dig'))
@@ -203,9 +214,7 @@ class HoundsBrain:
             self._stuck_frames = 0
         if self._stuck_frames >= STUCK_FRAMES:
             self._stuck_frames = 0
-            self._invincible.clear()
             self._exhausted.clear()
-            self._blocked_layers.clear()
             self._dig_hits = 0
             self._reset_spartan()
             self._reset_layer()
@@ -303,7 +312,7 @@ class HoundsBrain:
                 self._remember_lateral(resp)
                 return resp
 
-        # 3) 继续向下推进：下方可挖（软块/斯巴达/窗口内距离层）→ 挖；可走 → 落
+        # 3) 继续向下推进：下方可挖（软块/斯巴达/百层石块）→ 挖；可走 → 落
         if r + 1 < rows and self._dig_cost(state, (r + 1, c), below) > 0:
             return HoundsAction('dig_down', 'unstable_dig')
         if r + 1 < rows and is_walkable(int(below)):
@@ -332,7 +341,7 @@ class HoundsBrain:
         """狗所在列正上方是否有「悬空可掉落块」：返回 (gap, cell)；无威胁返回 None。
 
         gap = 狗与上方最近实体块之间的空格数（≥1 才会掉下来砸狗）。可掉落块 = 软块 / 斯巴达块
-        （硬块、距离层、无敌块不会掉落；宝石/花纹块不算）。
+        （硬块、百层石块、无敌块不会掉落；宝石/花纹块不算）。
         """
         gap, cell = self._gap_above(state.grid, r, c)
         if gap >= 1 and (is_soft(cell) or int(cell) == int(HoundCell.SPARTAN)):
@@ -364,7 +373,7 @@ class HoundsBrain:
                 cost = self._dig_cost(state, (r, nc), cell)
                 if cost <= 0:
                     continue
-                # 空隙太小（gap≤1，马上砸到）来不及慢慢挖：只认「一下就能破」的软块/真距离层
+                # 空隙太小（gap≤1，马上砸到）来不及慢慢挖：只认「一下就能破」的软块/百层石块
                 if gap <= 1 and cost > 1:
                     continue
                 score = 2.4 - 0.2 * (cost - 1.0)
@@ -468,11 +477,85 @@ class HoundsBrain:
                     dq.append((nr, nc))
         return best
 
+    @staticmethod
+    def _dig_target_of(state: HoundsState, first: str) -> tuple[int, int] | None:
+        """第一步是 dig_xxx 时，它挖的是狗旁边哪一格。"""
+        if state.dog_pos is None:
+            return None
+        r, c = state.dog_pos
+        if first == 'dig_down':
+            return (r + 1, c)
+        if first == 'dig_left':
+            return (r, c - 1)
+        if first == 'dig_right':
+            return (r, c + 1)
+        return None
+
+    def _lateral_bias(self, first: str) -> float:
+        if ((first in ('move_left', 'dig_left') and self._prev_move_dir == 1)
+                or (first in ('move_right', 'dig_right') and self._prev_move_dir == -1)):
+            return -0.2
+        return 0.0
+
+    def _post_dig_space(self, state: HoundsState, target: tuple[int, int]) -> int:
+        """B4「挖后可达性」：把 target 当成空格后，从它出发**只走可走格**能新通到多少格
+        （不含狗当前不靠挖就站得到的区域）。挖开一块后面是空腔 → 分高；孤立死块 → 0。
+        """
+        rows, cols, grid = state.rows, state.cols, state.grid
+        seen: set[tuple[int, int]] = set()
+        if state.dog_pos is not None:
+            dq: deque[tuple[int, int]] = deque([state.dog_pos])
+            seen.add(state.dog_pos)
+            while dq:
+                rr, cc = dq.popleft()
+                for nr, nc in ((rr - 1, cc), (rr + 1, cc), (rr, cc - 1), (rr, cc + 1)):
+                    if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) not in seen \
+                            and is_walkable(int(grid[nr][nc])):
+                        seen.add((nr, nc))
+                        dq.append((nr, nc))
+        seen2: set[tuple[int, int]] = {target}
+        dq = deque([target])
+        new_cells = 0
+        while dq:
+            rr, cc = dq.popleft()
+            for nr, nc in ((rr - 1, cc), (rr + 1, cc), (rr, cc - 1), (rr, cc + 1)):
+                if not (0 <= nr < rows and 0 <= nc < cols):
+                    continue
+                if (nr, nc) in seen2 or (nr, nc) in seen:
+                    continue
+                if is_walkable(int(grid[nr][nc])):
+                    seen2.add((nr, nc))
+                    new_cells += 1
+                    dq.append((nr, nc))
+        return new_cells
+
+    def _same_row_dig_score(self, state: HoundsState, sy: int, r: int, c: int, first: str, cost: float) -> float:
+        """B4：没有更深落点时「同行可挖推进」候选的排序分（40~80，有依据、不随机）。
+
+        40 基础分
+        + min(20, 4 × 挖后可新到达的格数)   —— 挖后可达性（_post_dig_space：这块后面是不是空腔/通路）
+        + 20 / cost                          —— 挖掘代价越小分越高（软块 1 下 +20，斯巴达 5 下 +4）
+        - 0.8 × max(0, sy - r)               —— 距离：目标行离狗所在行越远越扣
+        - 0.05 × |c - 中心列| ± 0.2（与上次横向方向相反时扣）
+        """
+        cols = state.cols
+        center = (cols - 1) / 2.0
+        score = 40.0
+        target = self._dig_target_of(state, first)
+        if target is not None:
+            space = self._post_dig_space(state, target)
+            score += min(20.0, 4.0 * space)
+        score += 20.0 / max(1.0, cost)
+        score -= 0.8 * max(0, sy - r)
+        score -= 0.05 * abs(c - center)
+        score += self._lateral_bias(first)
+        return score
+
     def _plan_next_step(self, state: HoundsState) -> HoundsAction | None:
         """BFS 路径规划：选「能到达的最深行」为目标，返回路径第一步动作。
 
         没有更深落点时，退一步选「同行可挖推进」（挖掉挡路的块本身也是进度：
-        消块涨分、可能打开新通路），不至于原地干等。
+        消块涨分、可能打开新通路）：按 _same_row_dig_score 的 40~80 分排序挑最优（B4）。
         """
         if state.dog_pos is None:
             return None
@@ -480,28 +563,30 @@ class HoundsBrain:
         cols = state.cols
         reach = self._reach_map(state)
         center = (cols - 1) / 2.0
-        best_score: float | None = None
-        best_first: str = ''
+        best_deep: float | None = None
+        best_deep_first: str = ''
+        best_same: float | None = None
+        best_same_first: str = ''
         for (r, c), (cost, first) in reach.items():
             if not first:
                 continue
             if r > sy:
                 score = 1000.0 + (r - sy) * 100.0 - cost * 0.6
+                score -= abs(c - center) * 0.05
+                score += self._lateral_bias(first)
+                if best_deep is None or score > best_deep:
+                    best_deep = score
+                    best_deep_first = first
             elif first.startswith('dig'):
-                # 同行的「可挖推进」：破块本身也是进度（消块加分 + 可能打通新路）
-                score = 100.0 - cost * 0.6
-            else:
-                continue
-            score -= abs(c - center) * 0.05
-            if (first in ('move_left', 'dig_left') and self._prev_move_dir == 1) or (
-                    first in ('move_right', 'dig_right') and self._prev_move_dir == -1):
-                score -= 0.2
-            if best_score is None or score > best_score:
-                best_score = score
-                best_first = first
-        if not best_first:
-            return None
-        return self._action_for_step(state, best_first)
+                score = self._same_row_dig_score(state, sy, r, c, first, cost)
+                if best_same is None or score > best_same:
+                    best_same = score
+                    best_same_first = first
+        if best_deep_first:
+            return self._action_for_step(state, best_deep_first)
+        if best_same_first:
+            return self._action_for_step(state, best_same_first)
+        return None
 
     def _action_for_step(self, state: HoundsState, first: str) -> HoundsAction | None:
         rows, cols, grid = state.rows, state.cols, state.grid
@@ -532,7 +617,12 @@ class HoundsBrain:
         return None
 
     def _fallback_action(self, state: HoundsState, r: int, c: int) -> HoundsAction:
-        """BFS 也找不到可下探/可推进的目标：抬头吸碎可挖块，再不行就跳一下换节奏。"""
+        """BFS 找不到「能下探的 dig 目标」时的兜底（0.3.7 B5 重排）：
+        ① 抬头吸头顶可挖块（eat_upward / clear_above）
+        ② 同行左右扫描：朝最近的可挖目标走/挖（曼哈顿距离=列差，不跑重 BFS）
+        ③ 向下可挖（dig_soft / hit_spartan / unlock_layer）
+        ④ 跳（两次跳之间至少隔 STUCK_JUMP_MIN_INTERVAL_S；间隔内原地 wait 不刷跳）
+        """
         rows, cols, grid = state.rows, state.cols, state.grid
         above = self._cell_type(grid, rows, cols, r - 1, c)
         if r - 1 >= 0 and self._dig_cost(state, (r - 1, c), above) > 0:
@@ -540,6 +630,46 @@ class HoundsBrain:
             if int(above) == int(HoundCell.SPARTAN):
                 return HoundsAction('dig_up', 'eat_upward')
             return HoundsAction('dig_up', 'clear_above')
+
+        # ② 同行左右最近的可挖目标：中间必须是可走格（不然走不过去，该方向作废）
+        best: tuple[float, HoundsAction] | None = None
+        for step in (-1, 1):
+            for dist in range(1, cols):
+                nc = c + step * dist
+                if nc < 0 or nc >= cols:
+                    break
+                cell = int(grid[r][nc])
+                if is_walkable(cell):
+                    continue
+                cost = self._dig_cost(state, (r, nc), cell)
+                if cost > 0:
+                    score = -float(dist) + (0.5 if self._prev_move_dir == step else 0.0) - cost * 0.1
+                    if dist == 1:
+                        act = HoundsAction('dig_right' if step > 0 else 'dig_left', f'dig_col_{nc}')
+                    else:
+                        act = HoundsAction('move_right' if step > 0 else 'move_left', f'switch_col_{nc}')
+                    if best is None or score > best[0]:
+                        best = (score, act)
+                break   # 撞到第一个非空格就停：可挖=目标，不可挖=死路
+        if best is not None:
+            self._remember_lateral(best[1])
+            return best[1]
+
+        # ③ 向下可挖
+        below = self._cell_type(grid, rows, cols, r + 1, c)
+        if r + 1 < rows and self._dig_cost(state, (r + 1, c), below) > 0:
+            self._prev_move_dir = 0
+            if int(below) == int(HoundCell.SPARTAN):
+                hits = self._spartan_hit_count(r + 1, c)
+                return HoundsAction('dig_down',
+                                    'break_spartan' if hits + 1 >= SPARTAN_HITS_TO_BREAK else 'hit_spartan')
+            if is_layer(below):
+                return HoundsAction('dig_down', 'unlock_layer')
+            return HoundsAction('dig_down', 'dig_soft')
+
+        # ④ 跳：限频，别原地连跳
+        if time.monotonic() - self._last_jump_at < STUCK_JUMP_MIN_INTERVAL_S:
+            return HoundsAction('wait', 'stuck_wait')
         self._prev_move_dir = 0
         return HoundsAction('jump', 'stuck_jump')
 
@@ -591,26 +721,19 @@ class HoundsBrain:
         """操作层记录「已实际发出」的动作：不稳定帧用它续行，避免原地干等挨砸。"""
         if action.kind != 'wait':
             self._resume_action = action
+        if action.kind == 'jump':
+            self._last_jump_at = time.monotonic()
 
-    @staticmethod
-    def _layer_window_ok(depth: int) -> bool:
-        """距离层只在「百层整」附近出现；其它位置同花纹块是无敌块，不能打。"""
-        try:
-            d = int(depth or 0)
-        except (TypeError, ValueError):
-            return True
-        if d <= 0:
-            return True   # 深度未知（开局/OCR 未读到）：保守允许，仍受 2 次尝试上限保护
-        m = d % 100
-        return m <= LAYER_DEPTH_WINDOW or m >= 100 - LAYER_DEPTH_WINDOW
+    def _layer_attackable(self, pos: tuple[int, int], cell: int, depth: int = 0) -> bool:
+        """这一格是不是「能挖的百层石块」（0.3.7 A3：不再用 depth 窗口门控——depth OCR 3 秒一次且滞后 ±5）。
 
-    def _layer_attackable(self, pos: tuple[int, int], cell: int, depth: int) -> bool:
-        """这一格的距离层块是不是「真的能打穿解锁」（百层整窗口内、没被拉黑、没判死）。"""
+        百层石块在视觉层就是独立类目 LAYER（灰蓝钻石石板，只在百层整出现）；深蓝螺旋无敌块在视觉层
+        已归 HARD，到不了这里。只保留「按格拉黑（2 次未消失）」「通用无敌块拉黑」两道保险。
+        depth 参数保留只为兼容旧调用签名（不再参与判定）。
+        """
         if not is_layer(int(cell)):
             return False
-        return (self._layer_window_ok(depth)
-                and pos not in self._blocked_layers
-                and pos not in self._invincible)
+        return pos not in self._blocked_layers and pos not in self._invincible
 
     def _reset_stale_tracking(self, rows: int, cols: int, grid: list[list[int]],
                               dog_r: int, dog_c: int) -> None:
@@ -639,7 +762,7 @@ class HoundsBrain:
             else:
                 self._spartan_clear_frames = 0
                 self._spartan_over_frames = 0
-        # 距离层：2 次攻击仍未消失 → 视为不可破坏（拉黑），换路
+        # 百层石块：2 次攻击仍未消失 → 视为不可破坏（拉黑），换路
         if self._layer_pos is not None:
             if self._cell_type(grid, rows, cols, *self._layer_pos) != int(HoundCell.LAYER):
                 self._reset_layer()
@@ -699,10 +822,10 @@ class HoundsBrain:
         self._layer_hits = 0
 
     def note_dig_executed(self, r: int, c: int, cell_type: int | None = None) -> None:
-        """操作层在「确实发出了一次 dig」后调用，累计斯巴达块/距离层连续攻击次数。
+        """操作层在「确实发出了一次 dig」后调用，累计斯巴达块/百层石块连续攻击次数。
 
         cell_type 省略时按旧测试语义视为斯巴达块；操作层应传入目标格真实类型，
-        避免对普通软块/侧挖的计数污染斯巴达与距离层记账。
+        避免对普通软块/侧挖的计数污染斯巴达与百层石块记账。
         """
         if cell_type is None:
             cell_type = int(HoundCell.SPARTAN)
@@ -757,7 +880,7 @@ class HoundsBrain:
         return True
 
     def _breakout_move(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
-        """破局：黑名单已清空，按「下 → 侧 → 上 → 跳」硬推一步（地刺 / 窗口外无敌块仍是墙）。"""
+        """破局：按「下 → 侧 → 上 → 跳」硬推一步（地刺 / 硬块 / 已拉黑的无敌块仍是墙）。"""
         rows, cols, grid = state.rows, state.cols, state.grid
         below = self._cell_type(grid, rows, cols, r + 1, c)
         if r + 1 < rows and is_walkable(int(below)):

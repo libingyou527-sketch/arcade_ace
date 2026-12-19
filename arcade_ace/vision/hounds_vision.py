@@ -245,7 +245,9 @@ class HoundsVision:
         red = cv2.bitwise_or(red_lo, red_hi)
         blue = in_hsv_range(hsv, palette.HOUNDS_BLUE_HSV)
         purple = in_hsv_range(hsv, palette.HOUNDS_PURPLE_HSV)
-        layer = in_hsv_range(hsv, palette.HOUNDS_LAYER_HSV)
+        # 0.3.7：深蓝螺旋花纹块 = 永远不可挖的无敌块（HARD）；灰蓝钻石石板 = 百层块（LAYER，可挖）
+        hard_pattern = in_hsv_range(hsv, palette.HOUNDS_HARD_PATTERN_HSV)
+        layer_stone = in_hsv_range(hsv, palette.HOUNDS_LAYER_STONE_HSV)
         bg = in_hsv_range(hsv, palette.HOUNDS_BG_HSV)
         laser = in_hsv_range(hsv, palette.HOUNDS_LASER_HSV)
 
@@ -253,7 +255,8 @@ class HoundsVision:
         ii_red = cv2.integral(red)
         ii_blue = cv2.integral(blue)
         ii_purple = cv2.integral(purple)
-        ii_layer = cv2.integral(layer)
+        ii_hardp = cv2.integral(hard_pattern)
+        ii_stone = cv2.integral(layer_stone)
         ii_bg = cv2.integral(bg)
 
         flat = [int(HoundCell.EMPTY)] * (self.rows * self.cols)
@@ -267,7 +270,8 @@ class HoundsVision:
             rf = _integral_frac(ii_red, x1, y1, x2, y2, area)
             bf = _integral_frac(ii_blue, x1, y1, x2, y2, area)
             pf = _integral_frac(ii_purple, x1, y1, x2, y2, area)
-            lf = _integral_frac(ii_layer, x1, y1, x2, y2, area)
+            hpf = _integral_frac(ii_hardp, x1, y1, x2, y2, area)
+            sf = _integral_frac(ii_stone, x1, y1, x2, y2, area)
             bgf = _integral_frac(ii_bg, x1, y1, x2, y2, area)
             metrics[idx] = (wf, rf)
 
@@ -301,13 +305,16 @@ class HoundsVision:
             elif (rf >= palette.HOUNDS_CRACKED_SPARTAN_RED_MIN
                   and pf < palette.HOUNDS_CRACKED_SPARTAN_PURPLE_MAX
                   and wf < palette.HOUNDS_CRACKED_SPARTAN_WHITE_MAX
-                  and lf < palette.HOUNDS_LAYER_MIN_FRACTION
+                  and hpf < palette.HOUNDS_HARD_PATTERN_MIN_FRACTION
                   and bgf < palette.HOUNDS_CRACKED_SPARTAN_BG_MAX):
                 # 龟裂的斯巴达块（打 4 下后宝石熄灭、只剩棕褐色裂纹木框）：仍是斯巴达块，还要再打 1 下
                 flat[idx] = int(HoundCell.SPARTAN)
-            elif lf >= palette.HOUNDS_LAYER_MIN_FRACTION:
-                # 距离层/石块（百米间隔的暗蓝花纹横排）：可攻击一次解锁，优先于空格判定
+            elif sf >= palette.HOUNDS_LAYER_STONE_MIN_FRACTION:
+                # 百层石块（灰蓝钻石石板，仅百层整出现）：可挖开一次解锁；必须在空格/地刺判定之前
                 flat[idx] = int(HoundCell.LAYER)
+            elif hpf >= palette.HOUNDS_HARD_PATTERN_MIN_FRACTION:
+                # 深蓝螺旋花纹块：永远打不动的无敌块（旧版误当距离层，已经拉黑不再参与寻路）
+                flat[idx] = int(HoundCell.HARD)
             elif bgf >= palette.HOUNDS_EMPTY_BG_MIN:
                 flat[idx] = int(HoundCell.EMPTY)
             elif bgf >= palette.HOUNDS_TRAP_BG_MIN:

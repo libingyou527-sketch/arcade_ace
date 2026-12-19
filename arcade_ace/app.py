@@ -108,6 +108,10 @@ class ArcadeAceApp(ZApplication):
         self._active_game = queue[0]
         self._log_last_played(queue)
         log.info('电玩店街机大师：任务队列 %s，每款 %d 局', queue, rounds)
+        # 0.3.7 D：明确计时口径——max_total_seconds 是「本次应用运行的全局上限」（从启动起跨全部游戏累计），
+        # 不是单局上限（单局的时长限制走各游戏的 *_max_round_seconds）；0 表示不限。
+        max_total = int(getattr(self.config, 'max_total_seconds', 0) or 0)
+        log.info('电玩店街机大师：全局计时上限 %ds（启动起跨全部游戏累计 / 单局不计；0=不限）', max_total)
         return self.round_success(self.STATUS_QUEUE_READY)
 
     def _log_last_played(self, queue: list[str]) -> None:

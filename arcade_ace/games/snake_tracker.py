@@ -37,24 +37,42 @@ PHASE_SEND_MAX = 0.60          # 非紧急转向键的最晚相位：再晚发�
 # （真值 ~200ms）→ 模型比真蛇快 1.5 倍、同步率塌到 10%、转向错位撞墙。
 CELL_DT_SLOW_DEFAULT = 0.19
 CELL_DT_FAST_DEFAULT = 0.09
-CELL_SAMPLE_MIN_S = 0.04       # 单格样本合理下限（帧间隔 55ms，再小必是假头跳格）
+# 0.3.7 C9：单格样本下限分档（真机 10.0s 局出现「缓172/快47」——快档被 47ms 的假样本污染成 2 倍速）：
+#   常速档 ~170–215ms/格 → 低于 110ms 必是假头跳格/跨格残差；加速档 ~86–100ms/格 → 低于 65ms 必是污染。
+CELL_SAMPLE_MIN_SLOW_S = 0.11
+CELL_SAMPLE_MIN_FAST_S = 0.065
+CELL_SAMPLE_MIN_S = CELL_SAMPLE_MIN_SLOW_S   # （兼容旧名）
 CELL_SAMPLE_MAX_S = 0.60       # 单格样本合理上限（含开局起步迟滞/暂停）
+# 快档估计相对常速的限幅（0.3.7 C9：旧上限 0.85 会把「真实快档比 0.85×slow 更快」的场景低估）
+CELL_FAST_MIN_RATIO = 0.55
+CELL_FAST_MAX_RATIO = 0.95
 
 
-def cell_period_sample(dist: int, dt: float, same_regime: bool) -> float | None:
-    """视觉蛇头变化 → 一个「格周期」样本；跳格 / 换档 / 异常时长一律不收（返回 None）。"""
-    if dist != 1 or not same_regime or dt <= 0:
+def cell_period_sample(dist: int, dt: float, same_regime: bool, *,
+                       synced: bool = True, fast: bool = False) -> float | None:
+    """视觉蛇头变化 → 一个「格周期」样本；跳格 / 换档 / 门控未同步 / 异常时长一律不收（返回 None）。
+
+    0.3.7 C9：只收 `dist==1` 且「前后帧门控都 synced」（调用方传入 synced）；下限分档：
+    快档 dt≥65ms、常速档 dt≥110ms（快档 47ms 这种假样本直接拒收）。
+    """
+    if dist != 1 or not same_regime or not synced or dt <= 0:
         return None
-    if not (CELL_SAMPLE_MIN_S <= dt <= CELL_SAMPLE_MAX_S):
+    lo = CELL_SAMPLE_MIN_FAST_S if fast else CELL_SAMPLE_MIN_SLOW_S
+    if not (lo <= dt <= CELL_SAMPLE_MAX_S):
         return None
     return dt
 
 
 def select_cell_dt(slow: float, fast: float, boost_on: bool) -> float:
-    """按当前加速档位取格周期估计：某档没有样本就用该档默认值，绝不拿另一档顶替。"""
+    """按当前加速档位取格周期估计：某档没有样本就用该档默认值，绝不拿另一档顶替。
+
+    实测快档夹在 [0.55×slow, 0.95×slow]（默认值不受限幅影响）。
+    """
     s = max(0.08, slow if slow > 0 else CELL_DT_SLOW_DEFAULT)
-    f = fast if fast > 0 else CELL_DT_FAST_DEFAULT
-    f = max(0.05, min(f, s * 0.85))
+    if fast > 0:
+        f = max(s * CELL_FAST_MIN_RATIO, min(fast, s * CELL_FAST_MAX_RATIO))
+    else:
+        f = CELL_DT_FAST_DEFAULT
     return f if boost_on else s
 
 

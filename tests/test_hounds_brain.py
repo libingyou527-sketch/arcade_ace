@@ -72,20 +72,26 @@ class TestHoundsBrain(unittest.TestCase):
         # 头顶悬块（空隙≥1）会触发掉块闪避，同样是横移，语义一致
         self.assertIn(action.reason, ('evac_move', 'dodge_drop'))
 
-    def test_layer_only_unlocks_near_hundred_depth(self) -> None:
-        # 非百层整：同花纹块是不可破坏的无敌块，绝不出挖掘键
+    def test_layer_stone_always_diggable_ignoring_depth(self) -> None:
+        # 0.3.7 A3：视觉已把「百层石块（灰蓝钻石，LAYER）」与「深蓝螺旋无敌块（HARD）」分开，
+        # depth 不再做门控（depth OCR 3 秒一次且滞后 ±5）—— 任意 depth 下 LAYER 都直接挖
         grid = make_grid(8, 7)
         grid[4] = [int(HoundCell.LAYER)] * 7
         grid[3][1] = int(HoundCell.BLOCK_RED)
         grid[3][3] = int(HoundCell.BLOCK_RED)
-        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True, depth=57)
-        action = HoundsBrain('depth').decide(state)
-        self.assertNotEqual(action.kind, 'dig_down')
-        # 百层整附近才允许攻击一次解锁
-        state100 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True, depth=100)
-        act100 = HoundsBrain('depth').decide(state100)
-        self.assertEqual(act100.kind, 'dig_down')
-        self.assertEqual(act100.reason, 'unlock_layer')
+        for depth in (57, 100, 111):
+            state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True, depth=depth)
+            act = HoundsBrain('depth').decide(state)
+            self.assertEqual(act.kind, 'dig_down')
+            self.assertEqual(act.reason, 'unlock_layer')
+        # 无敌块（视觉归 HARD）：任何深度都不挖
+        grid2 = make_grid(8, 7)
+        grid2[4] = [int(HoundCell.HARD)] * 7
+        grid2[3][1] = int(HoundCell.BLOCK_RED)
+        grid2[3][3] = int(HoundCell.BLOCK_RED)
+        for depth in (100, 200):
+            state = HoundsState(rows=8, cols=7, grid=grid2, dog_pos=(3, 2), stable=True, depth=depth)
+            self.assertNotEqual(HoundsBrain('depth').decide(state).kind, 'dig_down')
 
     def test_invincible_block_blacklisted_after_six_digs(self) -> None:
         # 视觉把无敌块看成普通块：连挖 6 次不消失 → 拉黑，不再攻击
@@ -126,8 +132,9 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action.kind, 'jump')
         self.assertEqual(action.reason, 'breakout_jump')
 
-    def test_stuck_breakout_digs_after_blacklist_cleared(self) -> None:
-        # 黑名单清空后下方是可挖块 → 破局直接向下挖（原先是「无敌块」被误拉黑）
+    def test_stuck_breakout_does_not_clear_dig_blacklists(self) -> None:
+        # 0.3.7 A3：22 帧卡住破局**不清**「打不动」黑名单
+        # （真机 21:27 死循环：打 2 次拉黑 → 22 帧卡住清空 → 再打同一块）
         grid = spartan_shaft(8, 5)
         grid[3][2] = int(HoundCell.BLOCK_RED)
         brain = HoundsBrain('depth')
@@ -136,9 +143,9 @@ class TestHoundsBrain(unittest.TestCase):
         action = None
         for _ in range(23):
             action = brain.decide(state)
-        self.assertEqual(action.kind, 'dig_down')
-        self.assertEqual(action.reason, 'breakout_dig')
-        self.assertNotIn((3, 2), brain._invincible)
+        self.assertIn((3, 2), brain._invincible)   # 黑名单仍在
+        self.assertNotEqual(action.kind, 'dig_down')   # 不再去打这块
+        self.assertEqual(action.reason, 'breakout_jump')
 
     def test_pomegranate_profile_walks_to_pomegranate(self) -> None:
         grid = make_grid(6, 5)
@@ -457,38 +464,40 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action.kind, 'dig_right')
         self.assertEqual(action.reason, 'hit_spartan')
 
-    # ---------------------------------------------------------- 0.3.4：无敌块（非窗口 LAYER）绝不攻击
-    def test_unstable_never_attacks_invincible_layer(self) -> None:
-        # 非百层整窗口：下方/上方的同花纹块是不可破坏的无敌块，不稳定帧也不许 dig
+    # ---------------------------------------------------------- 0.3.7：无敌块(HARD) 绝不攻击 / 百层石块(LAYER) 可挖
+    def test_unstable_never_attacks_hard_invincible(self) -> None:
+        # 深蓝螺旋无敌块在视觉层就是 HARD：不稳定帧也不许 dig；百层石块(LAYER) 才是可解锁的
         grid = make_grid(8, 7)
-        grid[3][2] = int(HoundCell.LAYER)        # 下方
-        grid[1][2] = int(HoundCell.LAYER)        # 上方
-        state57 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False, depth=57)
-        act = HoundsBrain('depth').decide(state57)
+        grid[3][2] = int(HoundCell.HARD)         # 下方
+        grid[1][2] = int(HoundCell.HARD)         # 上方
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False, depth=100)
+        act = HoundsBrain('depth').decide(state)
         self.assertNotIn(act.kind, ('dig_down', 'dig_up'))
-        # 百层整窗口内才是真距离层：允许解锁
-        state100 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False, depth=100)
-        self.assertEqual(HoundsBrain('depth').decide(state100).kind, 'dig_down')
+        grid2 = make_grid(8, 7)
+        grid2[3][2] = int(HoundCell.LAYER)
+        grid2[1][2] = int(HoundCell.LAYER)
+        state2 = HoundsState(rows=8, cols=7, grid=grid2, dog_pos=(2, 2), stable=False, depth=100)
+        self.assertEqual(HoundsBrain('depth').decide(state2).kind, 'dig_down')
 
-    def test_unstable_dig_up_only_for_real_layer(self) -> None:
-        # 下方堵死 → 下落动画期间只能向上吸：无敌块不吸，窗口内距离层才吸
+    def test_unstable_dig_up_only_for_layer_stone(self) -> None:
+        # 下方堵死 → 下落动画期间只能向上吸：无敌块(HARD)不吸，百层石块(LAYER)才吸
         grid = make_grid(8, 7, default=int(HoundCell.HARD))
         grid[2][2] = int(HoundCell.EMPTY)
+        grid[1][2] = int(HoundCell.HARD)
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False, depth=100)
+        self.assertNotEqual(HoundsBrain('depth').decide(state).kind, 'dig_up')
         grid[1][2] = int(HoundCell.LAYER)
-        state57 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False, depth=57)
-        self.assertNotEqual(HoundsBrain('depth').decide(state57).kind, 'dig_up')
-        state100 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False, depth=100)
-        act100 = HoundsBrain('depth').decide(state100)
-        self.assertEqual(act100.kind, 'dig_up')
-        self.assertEqual(act100.reason, 'unstable_dig_up')
+        act = HoundsBrain('depth').decide(state)
+        self.assertEqual(act.kind, 'dig_up')
+        self.assertEqual(act.reason, 'unstable_dig_up')
 
-    def test_clear_above_skips_invincible_layer(self) -> None:
-        # 头顶是同花纹无敌块（非窗口）：别抬头白打
+    def test_clear_above_skips_hard_invincible(self) -> None:
+        # 头顶是无敌块（HARD）：别抬头白打
         grid = make_grid(8, 7, default=int(HoundCell.HARD))
         grid[2][2] = int(HoundCell.EMPTY)
-        grid[1][2] = int(HoundCell.LAYER)
+        grid[1][2] = int(HoundCell.HARD)
         state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=True,
-                            idle_seconds=1.0, depth=57)
+                            idle_seconds=1.0, depth=100)
         act = HoundsBrain('depth').decide(state)
         self.assertNotEqual(act.kind, 'dig_up')
 
@@ -535,19 +544,19 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action.kind, 'move_left')   # 先走到 (1,1)，下一步才是 dig_down 打红块
 
     def test_bfs_plan_goes_left_through_cracked_spartan_to_pomegranate(self) -> None:
-        # 真机深度 116 截图盘面：脚下整排 L 是无敌块（不可挖），唯一能下去的口在左边：
+        # 真机深度 116 截图盘面：脚下整排是深蓝螺旋无敌块（视觉 HARD，不可挖），唯一能下去的口在左边：
         # (4,3) 空格 → (4,2) 龟裂斯巴达 → (4,1) 斯巴达 → (4,0) 紫块 → (5,0) 石榴
-        P, R, W, S, O, L, H, E = (int(HoundCell.BLOCK_PURPLE), int(HoundCell.BLOCK_RED),
-                                 int(HoundCell.BLOCK_WHITE), int(HoundCell.SPARTAN),
-                                 int(HoundCell.POMEGRANATE), int(HoundCell.LAYER),
-                                 int(HoundCell.HARD), int(HoundCell.EMPTY))
+        P, R, W, S, O, H, E = (int(HoundCell.BLOCK_PURPLE), int(HoundCell.BLOCK_RED),
+                               int(HoundCell.BLOCK_WHITE), int(HoundCell.SPARTAN),
+                               int(HoundCell.POMEGRANATE), int(HoundCell.HARD),
+                               int(HoundCell.EMPTY))
         grid = [
             [P, E, E, E, E, E, E],
             [P, E, E, E, E, E, E],
             [R, R, E, E, E, E, E],
             [P, W, E, E, E, E, E],
             [P, S, S, E, E, E, E],
-            [O, L, L, L, L, L, L],
+            [O, H, H, H, H, H, H],
             [H, W, W, W, P, W, P],
             [H, W, P, P, R, P, R],
             [H, W, S, P, P, W, P],
@@ -562,10 +571,10 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action2.kind, 'dig_left')
         self.assertEqual(action2.reason, 'dig_spartan_2')
 
-    def test_invincible_l_row_never_dug_even_when_row_below_has_soft(self) -> None:
-        # 脚下是无敌块（非百层整的 L 排），即便它下面全是软块：绝不 down 打 L
+    def test_invincible_row_never_dug_even_when_row_below_has_soft(self) -> None:
+        # 脚下是无敌块（视觉 HARD），即便它下面全是软块：绝不 down 打它
         grid = make_grid(8, 7)
-        grid[4] = [int(HoundCell.LAYER)] * 7
+        grid[4] = [int(HoundCell.HARD)] * 7
         grid[5] = [int(HoundCell.BLOCK_RED)] * 7
         state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 3), stable=True, depth=116)
         action = HoundsBrain('depth').decide(state)
@@ -680,6 +689,82 @@ class TestHoundsBrain(unittest.TestCase):
         action = HoundsBrain('depth').decide(state)
         self.assertEqual(action.kind, 'move_left')
         self.assertEqual(action.reason, 'dodge_drop')
+
+    # ---------------------------------------------------------- 0.3.7 B4 同行可挖打分
+    def test_same_row_dig_prefers_bigger_space_behind(self) -> None:
+        # 没有更深落点（四周 HARD 封死）：左右各一块软块，右边挖开后是个能走 3 格的空腔（挖后可达性高）
+        # → 打分 40 + min(20, 4×3) + 20/1 = 72 > 左边 40 + 4 + 20 = 64 → dig_right
+        grid = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)                 # 狗
+        grid[2][1] = int(HoundCell.BLOCK_RED)             # 左边：后面只有 1 格空
+        grid[2][0] = int(HoundCell.EMPTY)
+        grid[2][3] = int(HoundCell.BLOCK_RED)             # 右边：后面 3 格空腔
+        grid[2][4] = int(HoundCell.EMPTY)
+        grid[1][4] = int(HoundCell.EMPTY)
+        grid[0][4] = int(HoundCell.EMPTY)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_right')
+        self.assertEqual(action.reason, 'dig_col_3')
+
+    def test_same_row_dig_prefers_cheaper_block_when_space_equal(self) -> None:
+        # 挖后可达性相同（两侧都是 0 空腔）→ 软块（1 下，+20）优先于斯巴达（5 下，+4）
+        grid = make_grid(6, 7, default=int(HoundCell.HARD))
+        grid[2][3] = int(HoundCell.EMPTY)                 # 狗
+        grid[2][2] = int(HoundCell.SPARTAN)               # 左：斯巴达（孤立死块）
+        grid[2][4] = int(HoundCell.BLOCK_RED)             # 右：软块（孤立死块）
+        state = HoundsState(rows=6, cols=7, grid=grid, dog_pos=(2, 3), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_right')
+        self.assertEqual(action.reason, 'dig_col_4')
+
+    # ---------------------------------------------------------- 0.3.7 B5 fallback 重排
+    def test_fallback_clears_diggable_overhead_first(self) -> None:
+        # 四周全是 HARD、走不动：唯一可挖的是头顶软块 → dig_up / clear_above
+        grid = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[1][2] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_up')
+        self.assertEqual(action.reason, 'clear_above')
+
+    def test_fallback_walks_to_nearest_same_row_diggable(self) -> None:
+        # 头顶 HARD，同行左边隔 1 空格有软块、右边 HARD 封死 → 先走一步靠近软块（不跑 BFS）
+        grid = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[2][1] = int(HoundCell.EMPTY)
+        grid[2][0] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertIn(action.kind, ('move_left', 'dig_left'))
+
+    def test_fallback_skips_direction_blocked_by_hard_block(self) -> None:
+        # 左边紧贴 HARD（死路，后面就算有软块也不去）；右边隔 1 空格有软块 → 向右走
+        grid = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[2][1] = int(HoundCell.HARD)
+        grid[2][0] = int(HoundCell.BLOCK_RED)
+        grid[2][3] = int(HoundCell.EMPTY)
+        grid[2][4] = int(HoundCell.BLOCK_RED)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertIn(action.kind, ('move_right', 'dig_right'))
+        self.assertTrue(action.kind.endswith('right'))
+
+    def test_fallback_jump_is_rate_limited(self) -> None:
+        # 全盘 HARD 无路可走：第一次跳，note_action 记账后 STUCK_JUMP_MIN_INTERVAL_S 内只 wait 不刷跳
+        grid = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid[2][2] = int(HoundCell.EMPTY)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        first = brain.decide(state)
+        self.assertEqual(first.kind, 'jump')
+        self.assertEqual(first.reason, 'stuck_jump')
+        brain.note_action(first)
+        second = brain.decide(state)
+        self.assertEqual(second.kind, 'wait')
+        self.assertEqual(second.reason, 'stuck_wait')
 
 
 if __name__ == '__main__':
