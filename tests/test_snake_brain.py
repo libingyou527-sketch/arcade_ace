@@ -60,11 +60,12 @@ class TestSnakeBrain(unittest.TestCase):
         action = SnakeBrain('boost_marathon').decide(state)
         self.assertTrue(action.boost)
 
-    def test_invincible_kills_adjacent_solid(self) -> None:
+    def test_invincible_still_never_rams_solid(self) -> None:
+        # 0.3.5 硬护栏：哪怕视觉误判成「无敌彩虹态」，也绝不允许朝 SOLID（敌蛇身体/障碍）撞过去
         extra = {(3, 2): int(Cell.SOLID)}
         state = make_state(7, 7, [(3, 3), (4, 3), (5, 3)], Dir.UP, extra=extra, invincible=True)
         action = SnakeBrain('balanced').decide(state)
-        self.assertEqual(action.turn_to, int(Dir.LEFT))
+        self.assertNotEqual(action.turn_to, int(Dir.LEFT))
 
     def test_no_head_returns_none(self) -> None:
         action = SnakeBrain('balanced').decide(SnakeState(rows=5, cols=5, grid=[[0] * 5 for _ in range(5)]))
@@ -113,10 +114,10 @@ class TestSnakeBrain(unittest.TestCase):
         # 下一格是尾巴（这一拍会腾出来）→ 不算堵
         state3 = make_state(10, 10, [(5, 5), (6, 5), (6, 4), (5, 4)], Dir.LEFT)
         self.assertFalse(next_cell_blocked(state3, int(Dir.LEFT)))
-        # 无敌态撞障碍不致命 → 不算紧急
+        # 0.3.5 硬护栏：即使视觉误判成无敌态，SOLID 也一律算堵（绝不朝敌蛇/障碍撞）
         state4 = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT,
                             extra={(5, 6): int(Cell.SOLID)}, invincible=True)
-        self.assertFalse(next_cell_blocked(state4, int(Dir.RIGHT)))
+        self.assertTrue(next_cell_blocked(state4, int(Dir.RIGHT)))
         state5 = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT,
                             extra={(5, 6): int(Cell.SOLID)})
         self.assertTrue(next_cell_blocked(state5, int(Dir.RIGHT)))

@@ -116,8 +116,8 @@ def next_cell_blocked(state: SnakeState, direction: int) -> bool:
     nr, nc = hr + dr, hc + dc
     if not (0 <= nr < rows and 0 <= nc < cols):
         return True
-    if state.invincible:
-        return False          # 无敌态撞障碍只削长度不致命，不当作紧急
+    # 硬护栏（0.3.5）：出界 / 障碍（敌蛇身体等 SOLID）/ 自己身体 一律不可进入——
+    # 哪怕视觉误判成「无敌彩虹态」也不放行：真机 19:55 局 9.79s 误进无敌态后冲着 SOLID 去就是死因之一
     cell = int(state.grid[nr][nc])
     if cell == int(Cell.SOLID):
         return True
@@ -285,8 +285,6 @@ class SnakeBrain:
         best_dir: int | None = None
         best_score: float = -1e18
         best_space: int = 0
-        best_kill = False
-        best_self_hit = False
 
         for d in range(4):
             if d == OPPOSITE[cur_dir]:
@@ -298,24 +296,18 @@ class SnakeBrain:
             nidx = nr * cols + nc
             cell = flat[nidx]
 
-            # 合法性：障碍 / 自己身体（蛇尾即将腾出的格可进入；无敌时撞自己只削长度）
-            kill_solid = False
-            self_hit = False
+            # 硬护栏（0.3.5 写死）：出界 / SOLID（敌蛇身体·障碍）/ 自己身体（尾巴即将腾出的格除外）
+            # 一律是不可入格 —— 即使视觉误判为无敌彩虹态也不放行（真机 9.79s 误进无敌态后冲 SOLID 而死）
             if cell == int(Cell.SOLID):
-                if not state.invincible:
-                    continue
-                kill_solid = True
-            elif cell == int(Cell.PLAYER):
+                continue
+            if cell == int(Cell.PLAYER):
                 is_tail = (nr, nc) == tail and length > 2
                 if not is_tail:
-                    if state.invincible:
-                        self_hit = True
-                    else:
-                        continue
+                    continue
             eat = cell in (int(Cell.FOOD), int(Cell.POWER))
 
-            # 1) 可达空间（洪泛，扣除本步将腾出的尾格；无敌撞障碍时障碍格视为新蛇头）
-            tail_freed = None if (eat or kill_solid or self_hit) else tail_idx
+            # 1) 可达空间（洪泛，扣除本步将腾出的尾格）
+            tail_freed = None if eat else tail_idx
             space = self._flood_flat(flat, rows, cols, nbrs, nr, nc, tail_freed)
 
             score = 0.0
@@ -337,12 +329,20 @@ class SnakeBrain:
             elif open_exits <= 1 and space < 2 * length:
                 score -= 4.0
 
+            # 2.6) 提前转向：进入下一格后「继续直行」的余量太短 → 扣分，让蛇在最后一格之前就拐弯，
+            #      不要把生死压在「已经贴到墙边那一格才发紧急转向」（0.3.5 两局撞墙都是贴到最后一格才急转）
+            run = self._run_len(flat, rows, cols, nr, nc, d)
+            if run <= 1:
+                score -= 1.8
+            elif run == 2:
+                score -= 0.5
+
             # 2.8) 精确吃球：下一格本身就是食物/道具时给强奖励，避免贴着球擦肩而过
             if eat:
                 score += 8.0 if cell == int(Cell.FOOD) else 11.0
 
             # 3) 追道具：用目标反向距离图评估接近/背离，避免死胡同目标
-            if target is not None and dist_map_to_target is not None and not kill_solid and not self_hit:
+            if target is not None and dist_map_to_target is not None:
                 d_target = dist_map_to_target[nidx]
                 if d_target >= 0 and base_dist is not None and base_dist > 0:
                     if d_target < base_dist:
@@ -351,7 +351,7 @@ class SnakeBrain:
                     elif d_target > base_dist:
                         score -= 0.35 * target_weight / 3.0
 
-            # 4) 危险邻接 + 敌方蛇头预判；无敌时主动击杀 SOLID 拿分
+            # 4) 危险邻接 + 敌方蛇头预判（无敌态也不冲 SOLID；只降低贴障碍/贴蛇头的倾向）
             adj_solid = 0
             for ddr in (-1, 0, 1):
                 for ddc in (-1, 0, 1):
@@ -366,13 +366,6 @@ class SnakeBrain:
                     score -= 9.0
                 elif any(abs(nr - er) + abs(nc - ec) == 1 for er, ec in enemy_danger):
                     score -= 2.2
-            else:
-                if kill_solid:
-                    score += 16.0          # 无敌撞蛇/障碍 = 击杀分，优先于普通移动
-                else:
-                    score += 0.8 * adj_solid
-                if self_hit:
-                    score -= 12.0          # 无敌撞自己会削长度，非必要不撞
 
             # 5) 惯性 + 贴边环游（无目标时更倾向沿外圈巡航，留出中央回旋空间）
             if d == cur_dir:
@@ -384,21 +377,15 @@ class SnakeBrain:
                 best_score = score
                 best_dir = d
                 best_space = space
-                best_kill = kill_solid
-                best_self_hit = self_hit
 
         if best_dir is None:
             return SnakeAction(reason='no_legal_move', boost=False)
 
         # 加速策略：直行 + 本步安全 + 前方射线净空且远离边界；无敌彩色蛇身阶段关闭常规加速，
-# 避免高倍速 + 彩虹识别抖动导致转向窗口被压缩而撞墙。
-        # - balanced：空间充足（>=3L+8）且前方 4 格净空/离边界>=3 格才按 J；
-        # - high_score：仅直行追目标且空间>=2.5L+6、前方 3 格净空时短按加速；
-        # - boost_marathon：为成就持续保持加速，仅要求空间>=L+4 且前方 3 格净空（给 17fps 取帧留出反应余量）。
+        # 避免高倍速 + 彩虹识别抖动导致转向窗口被压缩而撞墙。
         boost = False
-        # 「转向的那一帧」也算 unsafe：加速档（≈90ms/格）里转向上沿只有一帧宽，必须立刻松键降回常速档
-        # （旧版只在吃/撞时 unsafe，转向时仍按最短保持 0.45s 继续加速 → 高速转向窗口一帧就错过 → 撞墙）
-        safe_step = (not best_kill) and (not best_self_hit) and (best_dir == cur_dir)
+        # 「转向的那一帧」也算 unsafe：加速档（≈90ms/格）里转向键落点只有一帧宽，必须立刻松键降回常速档
+        safe_step = (best_dir == cur_dir)
         if best_dir == cur_dir:
             if self.profile == 'boost_marathon':
                 boost = (safe_step and not state.invincible
@@ -692,6 +679,20 @@ class SnakeBrain:
                 visited[nr][nc] = True
                 dq.append((nr, nc))
         return cnt
+
+    @staticmethod
+    def _run_len(flat: list[int], rows: int, cols: int, r: int, c: int, d: int) -> int:
+        """从 (r,c) 沿方向 d 连续可通行格数（含 (r,c) 本身；遇 SOLID / 蛇身 / 出界即停）。"""
+        dr, dc = DIR_VEC[int(d)]
+        n = 0
+        while _in_bounds(rows, cols, r, c):
+            cell = flat[r * cols + c]
+            if cell not in (int(Cell.EMPTY), int(Cell.FOOD), int(Cell.POWER)):
+                break
+            n += 1
+            r += dr
+            c += dc
+        return n
 
     @staticmethod
     def _open_exit_count(grid: list[list[int]], rows: int, cols: int,

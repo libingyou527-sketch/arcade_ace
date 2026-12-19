@@ -194,6 +194,9 @@ class HoundsVision:
         self._geom: _HoundsGeom | None = None
         self._last_dog_pos: tuple[int, int] | None = None
         self._dog_miss_frames: int = 0
+        # 狗位跳格确认（防动画帧假狗抢位）：候选新格 + 连续帧计数
+        self._jump_cand: tuple[int, int] | None = None
+        self._jump_cand_n: int = 0
 
     # ------------------------------------------------------------ 网格
     def _geom_for(self, frame_w: int, frame_h: int) -> _HoundsGeom | None:
@@ -255,8 +258,7 @@ class HoundsVision:
 
         flat = [int(HoundCell.EMPTY)] * (self.rows * self.cols)
         metrics: list[tuple[float, float]] = [(0.0, 0.0)] * (self.rows * self.cols)
-        dog_idx = -1
-        dog_score = 0.0
+        dog_cands: list[tuple[float, int]] = []
         for idx, (x1, y1, x2, y2) in enumerate(geom.boxes):
             if x2 <= x1 or y2 <= y1:
                 continue
@@ -277,10 +279,7 @@ class HoundsVision:
                      and rf >= palette.HOUNDS_DOG_RELAX_RED_MIN
                      and wf >= rf * 0.9)
             if strict or relax:
-                score = wf + rf * 2.0 + (0.5 if strict else 0.0)
-                if score > dog_score:
-                    dog_score = score
-                    dog_idx = idx
+                dog_cands.append((wf + rf * 2.0 + (0.5 if strict else 0.0), idx))
                 # 仍做常规分类作为非狗格兜底；最终只把最高分候选格标为 DOG
 
             if wf >= palette.HOUNDS_BLOCK_COLOR_MIN:
@@ -299,6 +298,13 @@ class HoundsVision:
                   and wf >= palette.HOUNDS_POMEGRANATE_WHITE_MIN
                   and pf < 0.07 and wf < 0.15):
                 flat[idx] = int(HoundCell.POMEGRANATE)
+            elif (rf >= palette.HOUNDS_CRACKED_SPARTAN_RED_MIN
+                  and pf < palette.HOUNDS_CRACKED_SPARTAN_PURPLE_MAX
+                  and wf < palette.HOUNDS_CRACKED_SPARTAN_WHITE_MAX
+                  and lf < palette.HOUNDS_LAYER_MIN_FRACTION
+                  and bgf < palette.HOUNDS_CRACKED_SPARTAN_BG_MAX):
+                # 龟裂的斯巴达块（打 4 下后宝石熄灭、只剩棕褐色裂纹木框）：仍是斯巴达块，还要再打 1 下
+                flat[idx] = int(HoundCell.SPARTAN)
             elif lf >= palette.HOUNDS_LAYER_MIN_FRACTION:
                 # 距离层/石块（百米间隔的暗蓝花纹横排）：可攻击一次解锁，优先于空格判定
                 flat[idx] = int(HoundCell.LAYER)
@@ -310,6 +316,41 @@ class HoundsVision:
             else:
                 # 未知占格按硬块（花纹/砖块/尖刺）处理，避免策略误判为可落入的空格
                 flat[idx] = int(HoundCell.HARD)
+
+        # ---- 狗位：候选打分 + 时间连续性门控 ----
+        # 转身/受击闪白/下落的动画帧里会冒出假狗候选（真机日志里狗位 (4,3)/(2,3)/(8,5) 乱跳）。
+        # 狗一帧最多横移 1 格：与上一帧狗位同格/相邻的候选加分；离上一帧 >1 格的候选
+        # 必须连续 HOUNDS_DOG_JUMP_CONFIRM_FRAMES 帧都指向同一新格才认（否则先沿用上一帧位置兜底）。
+        dog_idx = -1
+        if dog_cands:
+            last = self._last_dog_pos
+            best_sc = -1.0
+            best_idx = -1
+            for sc, idx in dog_cands:
+                if last is None:
+                    adj = 9
+                else:
+                    adj = abs(idx // self.cols - last[0]) + abs(idx % self.cols - last[1])
+                sc2 = sc + (palette.HOUNDS_DOG_JUMP_BONUS if adj <= 1 else 0.0)
+                if sc2 > best_sc:
+                    best_sc, best_idx = sc2, idx
+            cand_pos = (best_idx // self.cols, best_idx % self.cols)
+            is_jump = last is not None and (
+                abs(cand_pos[0] - last[0]) + abs(cand_pos[1] - last[1]) > 1)
+            if is_jump:
+                if self._jump_cand == cand_pos:
+                    self._jump_cand_n += 1
+                else:
+                    self._jump_cand = cand_pos
+                    self._jump_cand_n = 1
+                if self._jump_cand_n >= palette.HOUNDS_DOG_JUMP_CONFIRM_FRAMES:
+                    dog_idx = best_idx
+                    self._jump_cand = None
+                    self._jump_cand_n = 0
+            else:
+                dog_idx = best_idx
+                self._jump_cand = None
+                self._jump_cand_n = 0
 
         # 狗在转头/下落动画中单帧占比会短暂跌破阈值：沿用上一帧狗格并做低阈值校验，抑制 no_dog 抖动
         if dog_idx < 0 and self._last_dog_pos is not None:
