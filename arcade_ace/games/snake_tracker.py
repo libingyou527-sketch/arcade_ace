@@ -29,6 +29,31 @@ LAG_RESYNC_CELLS = 2
 MAX_ADVANCE_PER_UPDATE = 3     # 单次更新最多推进的格数（防卡顿后跳一大截）
 TRAIL_LEN = 12                 # 记住模型最近走过的格：视觉滞后在这些格上时绝不回滚
 
+# 格周期两档默认值（12-19 真机实测：常速 170~215ms/格，按住 J 加速 86~100ms/格）。
+# 两档必须分开估计：0.3.3 把两档样本混进同一个中位数窗口 → 加速关掉后估计仍停在 125ms
+# （真值 ~200ms）→ 模型比真蛇快 1.5 倍、同步率塌到 10%、转向错位撞墙。
+CELL_DT_SLOW_DEFAULT = 0.19
+CELL_DT_FAST_DEFAULT = 0.09
+CELL_SAMPLE_MIN_S = 0.04       # 单格样本合理下限（帧间隔 55ms，再小必是假头跳格）
+CELL_SAMPLE_MAX_S = 0.60       # 单格样本合理上限（含开局起步迟滞/暂停）
+
+
+def cell_period_sample(dist: int, dt: float, same_regime: bool) -> float | None:
+    """视觉蛇头变化 → 一个「格周期」样本；跳格 / 换档 / 异常时长一律不收（返回 None）。"""
+    if dist != 1 or not same_regime or dt <= 0:
+        return None
+    if not (CELL_SAMPLE_MIN_S <= dt <= CELL_SAMPLE_MAX_S):
+        return None
+    return dt
+
+
+def select_cell_dt(slow: float, fast: float, boost_on: bool) -> float:
+    """按当前加速档位取格周期估计：某档没有样本就用该档默认值，绝不拿另一档顶替。"""
+    s = max(0.08, slow if slow > 0 else CELL_DT_SLOW_DEFAULT)
+    f = fast if fast > 0 else CELL_DT_FAST_DEFAULT
+    f = max(0.05, min(f, s * 0.85))
+    return f if boost_on else s
+
 
 class SnakeTracker:
     """时间驱动的蛇身模型：按格周期推进，用视觉观测做校正。"""
@@ -115,11 +140,35 @@ class SnakeTracker:
             return 0.0
         return max(0.0, min(1.0, (now - self._t0) / self._cell_dt))
 
+    def set_speed(self, cell_dt: float, now: float) -> None:
+        """运行中切换格周期（加速开/关的那一瞬间调用）：按格内进度分数换算时钟。
+
+        剩余距离占 (1-p)，换档后走完它要 (1-p)*new_dt → t0 = now - p*new_dt。
+        必须在「切换时刻」换算：若等下一帧再算，这 50ms 会被按旧档（90ms/格）记成 0.5 格以上，
+        相位直接顶满 → 模型提前推进一格（提前转向 → 撞墙）。
+        """
+        new_dt = max(0.055, min(0.30, float(cell_dt) if cell_dt else 0.10))
+        if self._head is None or self._cell_dt <= 0 or abs(new_dt - self._cell_dt) <= 1e-9:
+            self._cell_dt = new_dt
+            return
+        p_old = max(0.0, min(1.0, (now - self._t0) / self._cell_dt))
+        self._cell_dt = new_dt
+        self._t0 = now - p_old * new_dt
+
     # ------------------------------------------------------------ 观测更新
     def update(self, head: tuple[int, int] | None, direction: int,
                body: list[tuple[int, int]] | None, now: float, cell_dt: float) -> None:
         dt = float(cell_dt) if cell_dt else 0.10
-        self._cell_dt = max(0.055, min(0.30, dt))
+        new_dt = max(0.055, min(0.30, dt))
+        if self._head is not None and self._cell_dt > 0 and abs(new_dt - self._cell_dt) > 1e-9:
+            # 速度档切换（常速 170~215ms ↔ 加速 86~100ms）：按「格内进度分数」换算时钟——
+            # 剩余距离占 (1-p)，换档后走完它要 (1-p)*new_dt → t0 = now - p*new_dt。
+            # 不换算时 t0 不动，phase 会瞬间跳到 0.9+，模型立即多推进一格（提前一格转向→撞墙）。
+            p_old = max(0.0, min(1.0, (now - self._t0) / self._cell_dt))
+            self._cell_dt = new_dt
+            self._t0 = now - p_old * new_dt
+        else:
+            self._cell_dt = new_dt
         if self._head is None:
             if head is None:
                 return

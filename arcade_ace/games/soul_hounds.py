@@ -80,6 +80,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_action_at: float = 0.0
         self._last_cmd_at: float = 0.0
         self._last_action_grid: list[list[int]] | None = None
+        self._last_dig_sig: tuple[str, int, int] | None = None   # (挖掘方向, 狗行, 狗列) 快速连发判据
+        self._last_dig_at: float = 0.0
         self._stuck_count: int = 0
         self._board_lost_since: float = 0.0
         self._debug_saved: bool = False
@@ -288,11 +290,18 @@ class SoulHoundsOp(BaseArcadeGameOp):
             return
 
         if kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
-            # 连续挖/五连击：同目标同动作按 110ms 快速连发，不再被 0.35s 节流拖慢
-            if same_grid and same_action and now - self._last_action_at < HOUNDS_DIG_RETRY_S:
+            # 连续挖/五连击：同目标同动作按 110ms 快速连发，不再被 0.35s 节流拖慢。
+            # 0.3.4：判据从「整盘完全一致」改成「同一条狗位置 + 同一挖掘方向」——斯巴达块每挨一下
+            # 裂纹/变暗都会让盘面变化（视觉噪声也一直在变），旧判据 same_grid=False 就掉到 0.35s
+            # 节流，5 连击被拖成 ~1.8s，连击窗口一过清零 → 真机「斯巴达块打两下不打了」。
+            dog_pos = state.dog_pos
+            dig_sig = (kind, int(dog_pos[0]), int(dog_pos[1])) if dog_pos is not None else None
+            if self._last_dig_sig == dig_sig and now - self._last_dig_at < HOUNDS_DIG_RETRY_S:
                 return
             self._execute_action(action, state)
             self._mark_executed(action, grid, now)
+            self._last_dig_sig = dig_sig
+            self._last_dig_at = now
             self._stuck_count = 0
             return
 

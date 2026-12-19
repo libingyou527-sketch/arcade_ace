@@ -17,7 +17,7 @@ from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, r
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
                           OPPOSITE, SnakeAction, SnakeBrain, SnakeState, next_cell_blocked)
-from .snake_tracker import SnakeTracker
+from .snake_tracker import SnakeTracker, cell_period_sample, select_cell_dt
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -53,8 +53,7 @@ TURN_PHASE_MAX_CEIL = 0.88     # 窗口上沿硬上限
 INPUT_LEAD_S = 0.035           # 发键到生效的预留时间（≈一个游戏帧 16ms + 输入延迟）→ 上沿 = 1 - INPUT_LEAD_S/cell_dt
                                # （标定：慢速 190ms/格时 = 0.82，与旧常量 PHASE_TURN_MAX 一致；真机 19ms 余量时已撞墙）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
-CELL_SAMPLE_MAX = 7            # 格周期样本窗口（取中位数，抗单次抖动/加速切换污染）
-BOOST_SETTLE_S = 0.25          # 加速开/关后这么久内的格周期样本不可信（速度在变）
+CELL_SAMPLE_MAX = 7            # 每档格周期样本窗口（常速/加速各自独立取中位数，绝不混采）
 
 
 class SnakeDuelOp(BaseArcadeGameOp):
@@ -110,10 +109,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._cross_turns: int = 0
         self._sync_ok_frames: int = 0
         self._sync_frames: int = 0
-        # 加速切换与格周期样本（中位数）
+        # 加速切换与格周期样本（常速 / 加速两档分开估计，各自取中位数）
         self._boost_switches: int = 0
         self._boost_switched_at: float = -1e9
-        self._cell_samples: list[float] = []
+        self._cell_samples_slow: list[float] = []
+        self._cell_samples_fast: list[float] = []
+        self._cell_dt_slow: float = 0.0
+        self._cell_dt_fast: float = 0.0
+        self._sample_boost_state: bool = False   # 上一个蛇头观测时的加速档位（判定「这一格全程同档」）
         self._head_rejects: int = 0     # 视觉蛇头落在 FOOD/POWER/SOLID 标签格被拒的次数
         # 真实帧间隔统计（区别于 tick_interval 这个最小节拍）
         self._last_frame_at: float = 0.0
@@ -203,7 +206,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._sync_frames = 0
         self._boost_switches = 0
         self._boost_switched_at = -1e9
-        self._cell_samples = []
+        self._cell_samples_slow = []
+        self._cell_samples_fast = []
+        self._cell_dt_slow = 0.0
+        self._cell_dt_fast = 0.0
+        self._cell_dt_ema = 0.0
+        self._sample_boost_state = False
+        self._last_head_cell = None
+        self._last_head_at = 0.0
         self._head_rejects = 0
         self._save_debug_once(screen, 'snake_board', force=False)
         log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 蛇头=%s 朝向=%s 眼睛=%s',
@@ -242,24 +252,29 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if self._last_head_cell is None:
             self._last_head_cell = head
             self._last_head_at = now
+            self._sample_boost_state = self._boost_down
         elif head != self._last_head_cell:
             dt = now - self._last_head_at
             dist = abs(head[0] - self._last_head_cell[0]) + abs(head[1] - self._last_head_cell[1])
-            # 视觉蛇头可能一次跳 2~4 格（帧率低/误识别），格周期要按「每格」折算；
-            # 一次跳 >4 格、或加速刚开/关后 BOOST_SETTLE_S 内的样本不可信（速度还在变）→ 丢弃。
-            # 0.3.1 的 EMA 会被 86ms↔190ms 的加速切换来回污染（日志里 86→107→133→192 乱摆），
-            # 改成「最近 7 个样本取中位数」：单次抖动/切换只影响 1 个样本，中位数稳。
-            settled = (now - self._boost_switched_at) >= BOOST_SETTLE_S
-            if 0 < dist <= 4 and settled:
-                per_cell = dt / dist
-                if 0.02 < per_cell < 1.5:
-                    self._cell_samples.append(per_cell)
-                    if len(self._cell_samples) > CELL_SAMPLE_MAX:
-                        del self._cell_samples[0]
-                    srt = sorted(self._cell_samples)
-                    self._cell_dt_ema = srt[len(srt) // 2]
+            # 格周期按「速度档」分开估计（12-19 真机实测：常速 170~215ms/格、按住 J 加速 86~100ms/格）。
+            # 0.3.3 把两档样本混进同一个中位数窗口 → 14.3s 加速关掉后估计还停在 125ms（真值 ~200ms）
+            # → 模型比真蛇快 1.5 倍、同步率塌到 10%、转向错位撞墙（就是「还是直接撞墙了」）。
+            # 只收「相邻 1 格」且「这一格全程同一档位（期间没切过加速）」的样本，两档各自取中位数。
+            same_regime = (self._sample_boost_state == self._boost_down
+                           and self._boost_switched_at < self._last_head_at)
+            per_cell = cell_period_sample(dist, dt, same_regime)
+            if per_cell is not None:
+                if self._boost_down:
+                    self._cell_samples_fast.append(per_cell)
+                    del self._cell_samples_fast[:-CELL_SAMPLE_MAX]
+                    self._cell_dt_fast = sorted(self._cell_samples_fast)[len(self._cell_samples_fast) // 2]
+                else:
+                    self._cell_samples_slow.append(per_cell)
+                    del self._cell_samples_slow[:-CELL_SAMPLE_MAX]
+                    self._cell_dt_slow = sorted(self._cell_samples_slow)[len(self._cell_samples_slow) // 2]
             self._last_head_cell = head
             self._last_head_at = now
+            self._sample_boost_state = self._boost_down
 
         if not self._moving:
             moved_cell = head != self._start_cell
@@ -288,11 +303,12 @@ class SnakeDuelOp(BaseArcadeGameOp):
             dt_ms = self._frame_dt_ema * 1000.0
             sync_pct = (100.0 * self._sync_ok_frames / self._sync_frames) if self._sync_frames > 0 else 0.0
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
-                     ' 格周期=%.0fms 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 拒头=%d %s',
+                     ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 拒头=%d %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
                      (self._cell_dt_ema * 1000.0) if self._cell_dt_ema > 0 else 0.0,
+                     self._cell_dt_slow * 1000.0, self._cell_dt_fast * 1000.0,
                      '偏离模型' if not self.tracker.synced else '与模型一致',
                      self._urgent_turns, self._cross_turns, self._boost_switches, sync_pct,
                      self._head_rejects, self._ocr_panel.stat())
@@ -331,7 +347,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return
 
         # 运动模型：视觉只做校正，蛇头/朝向/蛇身以模型为准（每格 1~2 帧时视觉会跳到食物/敌蛇上）
-        cell_dt = self._cell_dt_ema if self._cell_dt_ema > 0 else 0.10
+        # 格周期按当前加速档取对应档位的估计（常速/加速两档各自独立，绝不混用）
+        cell_dt = select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down)
+        self._cell_dt_ema = cell_dt
         vision_head: tuple[int, int] | None = state.player_body[0]
         # 视觉蛇头落在「食物/道具」标签格 = 误识别（自己的头不会在食物格里）；落在「SOLID」标签格 =
         # 多半是把敌蛇头当成了玩家蛇头（白眼配对允许 SOLID 格，敌蛇同样是白眼+紫色身体）——非无敌态
@@ -376,7 +394,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
         dec_ms = (time.monotonic() - t_dec) * 1000.0
         self._decide_ms_ema = dec_ms if self._decide_ms_ema <= 0 else (self._decide_ms_ema * 0.85 + dec_ms * 0.15)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
-        self._apply_boost(bool(action.boost))
+        # 要转向的这一帧立刻松开加速键：加速档（≈90ms/格）里转向窗口只有一帧宽，先松键降回常速档
+        # （≈190ms/格，tracker 按格内进度换算时钟不跳相位），后续帧的转向键才有时间在格边界落地
+        was_boost = self._boost_down
+        self._apply_boost(bool(action.boost) and desired == cur_dir)
+        if self._boost_down != was_boost:
+            # 加速开/关的瞬间换算模型时钟（不能等下一帧用旧档时间算相位 → 相位顶满、提前推进一格）
+            self.tracker.set_speed(
+                select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down), time.monotonic())
 
         if desired == cur_dir:
             return
@@ -558,6 +583,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
             except Exception:
                 log.error('蛇对蛇：松开加速键失败', exc_info=True)
             self._boost_down = False
+            self._boost_switched_at = time.monotonic()
+            self.tracker.set_speed(
+                select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, False), self._boost_switched_at)
 
     def _check_end_screen(self, screen: Any, now: float | None = None) -> OperationRoundResult | None:
         """OCR 检测真正的结算画面；命中才结束本局并解析成绩。

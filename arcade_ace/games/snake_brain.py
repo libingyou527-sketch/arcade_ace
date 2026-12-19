@@ -396,7 +396,9 @@ class SnakeBrain:
         # - high_score：仅直行追目标且空间>=2.5L+6、前方 3 格净空时短按加速；
         # - boost_marathon：为成就持续保持加速，仅要求空间>=L+4 且前方 3 格净空（给 17fps 取帧留出反应余量）。
         boost = False
-        safe_step = (not best_kill) and (not best_self_hit)
+        # 「转向的那一帧」也算 unsafe：加速档（≈90ms/格）里转向上沿只有一帧宽，必须立刻松键降回常速档
+        # （旧版只在吃/撞时 unsafe，转向时仍按最短保持 0.45s 继续加速 → 高速转向窗口一帧就错过 → 撞墙）
+        safe_step = (not best_kill) and (not best_self_hit) and (best_dir == cur_dir)
         if best_dir == cur_dir:
             if self.profile == 'boost_marathon':
                 boost = (safe_step and not state.invincible

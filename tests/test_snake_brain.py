@@ -179,6 +179,26 @@ class TestSnakeBrain(unittest.TestCase):
             act = brain.decide(state)
         self.assertIsNone(act.target)   # 冷却期内不再死盯这颗球
 
+    def test_turning_releases_boost_immediately(self) -> None:
+        # 加速开着时决定转向：立刻松加速（safe_step 含「本帧要转」），不要靠最短保持 0.45s 继续高速转向
+        def open_state() -> SnakeState:
+            st = make_state(25, 29, [(12, 5), (12, 4), (12, 3)], Dir.RIGHT)
+            st.frame_dt = 0.057
+            st.cell_dt = 0.19
+            return st
+
+        brain = SnakeBrain('balanced')
+        self.assertFalse(brain.decide(open_state()).boost)   # 第 1 帧：确认中
+        self.assertTrue(brain.decide(open_state()).boost)    # 第 2 帧：开启
+        # 正前方 1 格被堵：必须转向（best_dir != cur_dir），保持期内也要立刻松开加速
+        turn = make_state(25, 29, [(12, 5), (12, 4), (12, 3)], Dir.RIGHT,
+                          extra={(12, 6): int(Cell.SOLID)})
+        turn.frame_dt = 0.057
+        turn.cell_dt = 0.19
+        act = brain.decide(turn)
+        self.assertIsNotNone(act.turn_to)
+        self.assertFalse(act.boost)
+
 
 if __name__ == '__main__':
     unittest.main()

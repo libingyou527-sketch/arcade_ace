@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.snake_tracker import SnakeTracker
+from arcade_ace.games.snake_tracker import SnakeTracker, cell_period_sample, select_cell_dt
 
 
 def _body(head: tuple[int, int], n: int, d: int = 0) -> list[tuple[int, int]]:
@@ -184,6 +184,53 @@ class TestSnakeTracker(unittest.TestCase):
             t.update((0, 4), 3, _body((0, 4), 4, 3), now=0.19 + i * 0.02, cell_dt=0.10)
         self.assertEqual(t.head, (0, 4))
         self.assertEqual(t.dir, 3)
+
+    # ------------------------------------------------ 0.3.4 常速/加速两档格周期
+    def test_cell_period_sample_filters_jumps_and_regime_switch(self) -> None:
+        self.assertEqual(cell_period_sample(1, 0.19, True), 0.19)
+        self.assertIsNone(cell_period_sample(2, 0.38, True))     # 跳格不算（旧版按 dist 折算会混进噪声）
+        self.assertIsNone(cell_period_sample(1, 0.19, False))    # 跨档位（期间切过加速）不算
+        self.assertIsNone(cell_period_sample(1, 0.01, True))     # 太短 = 假头跳格
+        self.assertIsNone(cell_period_sample(1, 0.90, True))     # 太长 = 停住/加载
+        self.assertIsNone(cell_period_sample(1, -0.1, True))
+
+    def test_select_cell_dt_never_mixes_regimes(self) -> None:
+        # 0.3.3 撞墙根因：两档样本混在一个中位数窗口 → 加速关掉后还停在 125ms（真值 ~190ms）
+        # 现在：加速关 → 只认常速档（没样本用默认 190ms），绝不拿加速档 90ms 顶替
+        self.assertEqual(select_cell_dt(0.0, 0.09, False), 0.19)
+        self.assertEqual(select_cell_dt(0.21, 0.09, False), 0.21)
+        self.assertEqual(select_cell_dt(0.21, 0.0, True), 0.09)
+        self.assertEqual(select_cell_dt(0.21, 0.092, True), 0.092)
+        self.assertEqual(select_cell_dt(0.0, 0.0, True), 0.09)
+        # 加速档估计意外地不比常速快 → 强制拉开差距
+        self.assertLess(select_cell_dt(0.10, 0.10, True), 0.09)
+
+    def test_cell_dt_switch_keeps_phase_fraction(self) -> None:
+        # 加速(0.09) 走到相位 0.5 时切回常速(0.19)：相位应保持 0.5（按格内进度换算时钟），
+        # 旧版 t0 不动 → 相位瞬间变成 0.24 或 1.0+ → 模型提前/延后推进一格 → 转向错位
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.09)
+        self.assertAlmostEqual(t.phase(0.045), 0.5, places=2)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.045, cell_dt=0.19)
+        self.assertAlmostEqual(t.phase(0.045), 0.5, places=2)
+        self.assertEqual(t.head, (10, 5))
+        # 换档后剩余时间 = (1-0.5)*0.19 = 0.095s：0.13s 时还没到边界、0.15s 时才前进一格
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.13, cell_dt=0.19)
+        self.assertEqual(t.head, (10, 5))
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.15, cell_dt=0.19)
+        self.assertEqual(t.head, (9, 5))
+
+    def test_set_speed_at_switch_moment_keeps_phase(self) -> None:
+        # 加速开着（0.09）走到相位 0.5 时松键：set_speed 必须在切换那一刻换算，
+        # 不能等下一帧（+55ms）用旧档算相位（0.1/0.09 → 顶满 1.0 → 提前推进一格 → 提前转向撞墙）
+        t = SnakeTracker()
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.0, cell_dt=0.09)
+        t.set_speed(0.19, 0.045)
+        self.assertAlmostEqual(t.phase(0.045), 0.5, places=2)
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.10, cell_dt=0.19)
+        self.assertEqual(t.head, (10, 5))       # 还剩 0.04s，不提前推进
+        t.update((10, 5), 0, _body((10, 5), 4), now=0.145, cell_dt=0.19)
+        self.assertEqual(t.head, (9, 5))
 
 
 if __name__ == '__main__':
