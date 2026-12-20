@@ -79,6 +79,10 @@ class SnakeState:
     # 速度信息（秒；0=未知，离线单测/首帧）：格周期估计与实时帧间隔 EMA，加速门禁/迟滞用
     cell_dt: float = 0.0
     frame_dt: float = 0.0
+    # 0.3.8 S5：蛇身链是否可信（彩虹态 trace 断链时置 False，不再用 _dead_reckon 拼散点）；
+    # 0.3.8 S3：彩虹无敌态时限不确定（硬超时 / 蛇头同格不动）→ True，操作层此时不发转向。
+    body_reliable: bool = True
+    inv_uncertain: bool = False
 
     def __post_init__(self) -> None:
         if self.length <= 0:
@@ -207,6 +211,20 @@ def wall_escape_dir(state: SnakeState, cur_dir: int, head: tuple[int, int] | Non
         if not wall_blocked(state, d, head):
             return d
     return None
+
+
+def wall_lookahead_blocked(state: SnakeState, direction: int, steps: int = 2,
+                           head: tuple[int, int] | None = None) -> bool:
+    """0.3.8 S5：只按「越界」判前方 1..steps 格内是否贴墙（body_reliable=False 时不用格内容）。"""
+    if head is None:
+        if not state.player_body:
+            return False
+        head = state.player_body[0]
+    dr, dc = DIR_VEC[int(direction)]
+    for k in range(1, max(1, int(steps)) + 1):
+        if not _in_bounds(state.rows, state.cols, head[0] + dr * k, head[1] + dc * k):
+            return True
+    return False
 
 
 def wall_safety_turn(state: SnakeState, candidate_dirs: list[int],

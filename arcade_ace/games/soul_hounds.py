@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +44,21 @@ HOUNDS_DROP_TAP_S = 0.12
 HOUNDS_MOVE_THROTTLE_S = 0.18
 HOUNDS_OTHER_THROTTLE_S = 0.35
 HOUNDS_MIN_CMD_GAP_S = 0.085   # 任意两次出招最小间隔：两键(80ms)不会在后台 FIFO 队列里堆积
+# 0.3.8 H1：非紧急动作（dig / drop / switch_col / flash 类）必须等「网格 + 狗位连续 2 帧完全一致」才出招；
+# 闪避/打断类（dodge_drop / hit_spartan / break_spartan / spike_escape* / breakout* / laser）保留即时，不能被压。
+HOUNDS_STRICT_HOLD_MAX_S = 0.9   # 逃生阀：被压超过这么久仍不稳定就照常出招，避免动画永不停把狗站死
+_HOUNDS_URGENT_REASONS = ('dodge_drop', 'hit_spartan', 'break_spartan', 'spike_escape', 'spike_escape_dig',
+                          'spike_escape_up', 'spike_escape_jump', 'breakout_drop', 'breakout_dig',
+                          'breakout_side', 'breakout_up', 'breakout_jump', 'laser')
+_HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up', 'drop')
+# 0.3.8 H2：生命减少时把最近 1.5s 诊断环形缓冲落盘（限条数/大小，每局最多 3 次；不是每帧写盘）
+HOUNDS_RING_SECONDS = 1.5
+HOUNDS_RING_MAX_RECORDS = 120
+HOUNDS_RING_MAX_DUMPS = 3
+HOUNDS_RING_MAX_BYTES = 400_000
+# 0.3.8 H3：只做诊断——depth≥100 统计 H 数 / L 数；L=0 且 H 满格时采样一次复调 HOUNDS_LAYER_STONE_HSV（不改阈值）
+HOUNDS_LAYER_DIAG_DEPTH = 100
+HOUNDS_LAYER_DIAG_INTERVAL_S = 5.0
 
 
 class SoulHoundsOp(BaseArcadeGameOp):
@@ -93,6 +109,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._no_dog_diag_saved: bool = False
         self._last_logged_action: str = ''
         self._last_logged_reason: str = ''
+        self._last_logged_hold: bool = False
         self._last_wait_reason: str = ''
         self._next_state_log_at: float = 0.0
         # OCR 节流：HUD / 结算面板 ROI 优先 + 画面指纹缓存；整屏只做低频兜底
@@ -102,6 +119,17 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_full_end_ocr_at: float = -1e9
         # 盘面失效（疑似结算）计时
         self._invalid_since: float = 0.0
+        # 0.3.8 H1：严格稳定判据（网格 + 狗位连续 2 帧完全一致）/ 被压计时
+        self._prev_strict_sig: tuple[int, ...] | None = None
+        self._prev_frame_dog: tuple[int, int] | None = None
+        self._strict_count: int = 0
+        self._strict_hold_since: float = 0.0
+        # 0.3.8 H2：诊断环形缓冲（生命减少时落盘）
+        self._ring: list[dict[str, Any]] = []
+        self._ring_dumps: int = 0
+        # 0.3.8 H3：百层诊断
+        self._layer_diag_at: float = -1e9
+        self._layer_diag_done: bool = False
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -174,12 +202,26 @@ class SoulHoundsOp(BaseArcadeGameOp):
         stable = self._stable_count >= 1
 
         dog = raw.dog_pos
+        # 0.3.8 H1：严格稳定 = 网格（含狗格）与狗位都和上一帧完全一致（连续 2 帧）——非紧急动作（挖/下落/换列/闪）
+        # 只在严格稳定时出招；闪避/打断类不看它。注意 `_update_facing` 会改写 `_prev_dog`，这里用独立的 `_prev_frame_dog`。
+        strict_sig = tuple(int(v) for row in grid for v in row)
+        if self._prev_strict_sig is not None and strict_sig == self._prev_strict_sig \
+                and dog is not None and dog == self._prev_frame_dog:
+            self._strict_count += 1
+        else:
+            self._strict_count = 0
+        self._prev_strict_sig = strict_sig
+        self._prev_frame_dog = dog
+        strict = self._strict_count >= 1
         self._update_facing(dog)
         if dog is not None:
             if self._prev_dog_cell != dog:
                 self._prev_dog_cell = dog
                 self._dog_cell_since = now
         idle_seconds = (now - self._dog_cell_since) if self._dog_cell_since > 0 else 0.0
+
+        if self._depth >= HOUNDS_LAYER_DIAG_DEPTH:
+            self._diag_layer(screen, grid, now)
 
         state = HoundsState(
             rows=raw.board.rows,
@@ -196,8 +238,10 @@ class SoulHoundsOp(BaseArcadeGameOp):
             idle_seconds=idle_seconds,
         )
         action = self.brain.decide(state)
-        self._log_state_if_needed(screen, raw, dog, stable, action, now)
-        if action.kind != 'wait':
+        hold = self._should_hold(action, now, strict)
+        self._record_ring(now, raw, state, action, strict, hold, idle_seconds)
+        self._log_state_if_needed(screen, raw, dog, stable, action, now, hold)
+        if action.kind != 'wait' and not hold:
             self._maybe_execute(action, state, grid, now)
 
         if self.timed_out():
@@ -207,7 +251,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
     # ------------------------------------------------------------ 诊断日志
     def _log_state_if_needed(self, screen: Any, raw: HoundsRawFrame,
                              dog: tuple[int, int] | None, stable: bool,
-                             action: HoundsAction, now: float) -> None:
+                             action: HoundsAction, now: float, hold: bool = False) -> None:
         if dog is None:
             if self._no_dog_since <= 0:
                 self._no_dog_since = now
@@ -223,11 +267,14 @@ class SoulHoundsOp(BaseArcadeGameOp):
             self._no_dog_diag_saved = False
 
         if action.kind != 'wait':
-            if action.kind != self._last_logged_action or action.reason != self._last_logged_reason:
-                log.info('噬魂犬3：动作 %s（%s）狗=%s 稳定=%s 深度=%s',
-                         action.kind, action.reason, dog, stable, self._depth)
+            if action.kind != self._last_logged_action or action.reason != self._last_logged_reason \
+                    or hold != self._last_logged_hold:
+                log.info('噬魂犬3：动作 %s（%s）狗=%s 稳定=%s 深度=%s%s',
+                         action.kind, action.reason, dog, stable, self._depth,
+                         ' [H1 非紧急：等 2 帧严格稳定，先压住]' if hold else '')
             self._last_logged_action = action.kind
             self._last_logged_reason = action.reason
+            self._last_logged_hold = bool(hold)
             self._last_wait_reason = ''
             return
 
@@ -239,6 +286,117 @@ class SoulHoundsOp(BaseArcadeGameOp):
             log.info('噬魂犬3：状态 狗=%s 稳定=%s 深度=%s 能量=%s 动作=%s(%s) 网格=%s',
                      dog, stable, self._depth, self._energy, action.kind, action.reason,
                      _grid_brief(raw.grid))
+
+    # ------------------------------------------------------------ H1：非紧急动作的稳定门控
+    @staticmethod
+    def _is_deferrable(action: HoundsAction) -> bool:
+        """0.3.8 H1：dig / drop / switch_col / flash 类属于「非紧急」；闪避/打断类永远即时。"""
+        if action.reason in _HOUNDS_URGENT_REASONS or action.reason.startswith('spike_escape'):
+            return False
+        if action.kind in _HOUNDS_DEFER_KINDS:
+            return True
+        return action.reason.startswith('switch_col_') or action.reason.startswith('flash_')
+
+    def _should_hold(self, action: HoundsAction, now: float, strict: bool) -> bool:
+        """0.3.8 H1：非紧急动作在「网格 + 狗位连续 2 帧一致」之前先压住；同一段不稳最多压 HOUNDS_STRICT_HOLD_MAX_S。
+
+        逃生阀语义：压满 0.9s 后这一段不稳期间不再压（照常出招），直到盘面重新严格稳定（strict）才重新武装。
+        """
+        if action.kind == 'wait':
+            return False
+        if strict or not self._is_deferrable(action):
+            if strict:
+                self._strict_hold_since = 0.0
+            return False
+        if self._strict_hold_since <= 0:
+            self._strict_hold_since = now
+        return (now - self._strict_hold_since) < HOUNDS_STRICT_HOLD_MAX_S
+
+    # ------------------------------------------------------------ H2：诊断环形缓冲
+    def _record_ring(self, now: float, raw: HoundsRawFrame, state: HoundsState,
+                     action: HoundsAction, strict: bool, hold: bool, idle_seconds: float) -> None:
+        """每帧记一条轻量诊断（不写盘）；窗口 HOUNDS_RING_SECONDS、条数 HOUNDS_RING_MAX_RECORDS。"""
+        try:
+            base = self.round_started_at if self.round_started_at > 0 else now
+            rec = {
+                't': round(now - base, 3),
+                'depth': int(self._depth),
+                'lives': self._lives,
+                'energy': self._energy,
+                'dog': list(state.dog_pos) if state.dog_pos is not None else None,
+                'face': int(state.dog_facing),
+                'stable': bool(state.stable),
+                'strict': bool(strict),
+                'idle': round(idle_seconds, 2),
+                'grid': _grid_brief(raw.grid),
+                'act': action.kind,
+                'why': action.reason,
+                'hold': bool(hold),
+                'last': self._last_action_key,
+                'gap': round(now - self._last_cmd_at, 3),
+            }
+            self._ring.append(rec)
+            cutoff = now - base - HOUNDS_RING_SECONDS
+            drop = 0
+            for i, old in enumerate(self._ring):
+                if old['t'] >= cutoff:
+                    break
+                drop = i + 1
+            if drop > 0:
+                del self._ring[:drop]
+            if len(self._ring) > HOUNDS_RING_MAX_RECORDS:
+                del self._ring[:len(self._ring) - HOUNDS_RING_MAX_RECORDS]
+        except Exception:
+            pass   # 诊断绝不能影响主循环
+
+    def _dump_ring(self, now: float, tag: str) -> None:
+        """生命减少时把最近 1.5s 诊断落盘一次（`debug/hounds_ring_*.json`）；每局限 HOUNDS_RING_MAX_DUMPS 次。"""
+        if not self._ring or self._ring_dumps >= HOUNDS_RING_MAX_DUMPS:
+            return
+        self._ring_dumps += 1
+        try:
+            data_dir = self.ctx.get_plugin_data_dir(const.APP_ID) / const.DEBUG_DIR_NAME
+            data_dir.mkdir(parents=True, exist_ok=True)
+            file_path = data_dir / f'hounds_ring_{int(time.time() * 1000)}_{tag}.json'
+            payload: dict[str, Any] = {
+                'saved_at': round(now, 3),
+                'frames': len(self._ring),
+                'seconds': HOUNDS_RING_SECONDS,
+                'records': self._ring,
+            }
+            text = json.dumps(payload, ensure_ascii=False)
+            if len(text.encode('utf-8')) > HOUNDS_RING_MAX_BYTES:
+                # 超过单文件上限：只留最近一半
+                payload['records'] = self._ring[-max(1, len(self._ring) // 2):]
+                payload['trimmed'] = True
+                text = json.dumps(payload, ensure_ascii=False)
+            file_path.write_text(text, encoding='utf-8')
+            log.info('噬魂犬3：诊断环形缓冲已落盘 %s（%d 帧 / 最近 %.1fs，第 %d/%d 次）',
+                     str(file_path), len(payload['records']), HOUNDS_RING_SECONDS,
+                     self._ring_dumps, HOUNDS_RING_MAX_DUMPS)
+        except Exception:
+            log.error('噬魂犬3：诊断环形缓冲落盘失败', exc_info=True)
+
+    # ------------------------------------------------------------ H3：百层石块只读诊断
+    def _diag_layer(self, screen: Any, grid: list[list[int]], now: float) -> None:
+        """depth≥100：每 5s 打一次 H 数 / L 数；L=0 且 H 满格时采样一次复调灰蓝石板阈值（绝不自动改阈值）。"""
+        if now - self._layer_diag_at < HOUNDS_LAYER_DIAG_INTERVAL_S:
+            return
+        self._layer_diag_at = now
+        try:
+            cells = [int(v) for row in grid for v in row]
+            total = len(cells)
+            n_hard = sum(1 for v in cells if v == int(HoundCell.HARD))
+            n_layer = sum(1 for v in cells if v == int(HoundCell.LAYER))
+            log.info('噬魂犬3：百层诊断 深度=%d H=%d/%d L=%d', self._depth, n_hard, total, n_layer)
+            if n_layer == 0 and total > 0 and n_hard >= int(total * 0.5) and not self._layer_diag_done:
+                self._layer_diag_done = True
+                stats = self.vision.sample_layer_stone(screen, grid)
+                log.info('噬魂犬3：百层诊断采样（L=0 且 H 占 %.0f%%）：%s',
+                         n_hard * 100.0 / total, stats)
+                save_debug_frame(self.ctx, screen, 'hounds_layer_diag')
+        except Exception:
+            log.error('噬魂犬3：百层诊断异常', exc_info=True)
 
     # ------------------------------------------------------------ HUD
     def _update_hud(self, screen: Any, now: float | None = None) -> None:
@@ -255,6 +413,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
             new_lives = hud.lives
             if self._lives is not None and new_lives < self._lives:
                 log.info('噬魂犬3：生命减少 %d -> %d', self._lives, new_lives)
+                # 0.3.8 H2：生命减少时落盘最近 1.5s 诊断（单文件限大小、每局最多 3 次）
+                self._dump_ring(now if now is not None else time.time(), f'lives{self._lives}to{new_lives}')
             self._lives = new_lives
         if hud.depth is not None:
             self._depth = max(self._depth, hud.depth)

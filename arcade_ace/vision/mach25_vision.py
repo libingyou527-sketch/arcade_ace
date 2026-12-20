@@ -1,4 +1,14 @@
-"""25马赫视觉：透视线车道坐标换算 + 尖锥/道具检测 → Mach25RawFrame。"""
+"""25马赫视觉：车锚透视车道换算（pitch(y)=K·(y−Y_H)）+ 尖锥/道具/减速牌/紫屏检测 → Mach25RawFrame。
+
+0.3.8 M1/M2 重写（依据 12-20 录屏 198 帧标定）：
+- 相机**不横向跟车**（车屏幕 x 在 0.26–0.75 之间变），旧的「以 0.5 为屏幕中心」的车道模型是错的：
+  车道换算改为**以车尾蓝焰质心为锚点**：lane_off = (x − car_x) / pitch(y)，pitch(y) = K·(y − Y_H)，
+  再叠加操作层传入的「当前绝对车道号 lane」→ 绝对车道坐标（0 = 中央车道，负左正右）。
+- 紫屏无敌帧（整屏紫）：锥/道具颜色全被紫罩住，检出全是噪声 → 只返回 purple_screen=True 并沿用上一车锚，
+  无敌判决交给操作层做「紫屏 + 速度 OCR≈598」双条件。
+- 道具重标：闹钟（蓝灰圆盘）、加速（绿油桶）；删掉旧版假「减速瓶」；减速牌（红棕三角框）单独记录为 slow_sign，
+  只进日志不参与换道决策。
+"""
 
 from __future__ import annotations
 
@@ -10,39 +20,27 @@ from cv2.typing import MatLike
 
 from ..data import palette
 from ..games.mach25_brain import Hazard, TrackItem
-from .color_utils import Blob, find_blobs, make_mask, morph_close, morph_open, to_hsv
+from .color_utils import Blob, find_blobs, in_hsv_range, make_mask, morph_close, morph_open, to_hsv
 
 # 基准分辨率（用于按画面面积缩放最小斑块阈值）
 _REF_AREA = 1920.0 * 1080.0
 
 
-# ------------------------------------------------------------ 透视投影工具
-def half_width_ratio(y_ratio: float) -> float:
-    """给定归一化 y，返回该处道路半宽占画面宽度的比例（线性透视近似）。"""
-    road = palette.MACH25_ROAD
-    y_horizon = road['y_horizon']
-    y_bottom = road['y_bottom']
-    t = (y_ratio - y_horizon) / max(1e-6, (y_bottom - y_horizon))
-    t = max(0.0, min(1.0, t))
-    return road['top_half'] + (road['bottom_half'] - road['top_half']) * t
+# ------------------------------------------------------------ 车锚透视投影工具
+def lane_pitch(y_ratio: float) -> float:
+    """0.3.8 M1：车锚透视下该 y 处「一条车道的屏幕宽度」占画面宽的比例：pitch(y) = K·(y − Y_H)。"""
+    p = palette.MACH25_LANE_PITCH_K * (y_ratio - palette.MACH25_LANE_PITCH_YH)
+    return max(palette.MACH25_LANE_PITCH_MIN, p)
 
 
-def x_ratio_to_lane(x_ratio: float, y_ratio: float, lane_count: int) -> float:
-    """把归一化屏幕 x 映射到车道坐标（0 为中央车道，负左正右）。"""
-    lane_count = max(1, int(lane_count))
-    half = max(1e-4, half_width_ratio(y_ratio))
-    pos = (x_ratio - 0.5) / half
-    pos = max(-1.35, min(1.35, pos))
-    i_float = (pos + 1.0) * 0.5 * lane_count - 0.5
-    return i_float - (lane_count // 2)
+def x_ratio_to_lane_offset(x_ratio: float, y_ratio: float, car_x: float) -> float:
+    """车锚车道偏移：0 = 与车同车道，负左正右（单位：车道宽）。"""
+    return (x_ratio - car_x) / lane_pitch(y_ratio)
 
 
-def lane_to_x_ratio(lane: float, y_ratio: float, lane_count: int) -> float:
-    """车道坐标 → 归一化屏幕 x（视觉层/调试叠加使用）。"""
-    lane_count = max(1, int(lane_count))
-    i_float = lane + (lane_count // 2)
-    pos = (i_float + 0.5) / lane_count * 2.0 - 1.0
-    return 0.5 + pos * half_width_ratio(y_ratio)
+def lane_offset_to_x_ratio(offset: float, y_ratio: float, car_x: float) -> float:
+    """车道偏移 → 归一化屏幕 x（视觉层/调试叠加/测试使用）。"""
+    return car_x + offset * lane_pitch(y_ratio)
 
 
 @dataclass
@@ -51,6 +49,8 @@ class Mach25RawFrame:
     items: list[TrackItem] = field(default_factory=list)
     frame_id: int = 0
     ok: bool = False
+    car_x: float = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)   # 本帧车锚（蓝焰质心 x）
+    purple_screen: bool = False                                  # 整屏紫（无敌态）
 
 
 class Mach25Vision:
@@ -59,16 +59,45 @@ class Mach25Vision:
     def __init__(self, lane_count: int = 5) -> None:
         self.lane_count: int = max(2, int(lane_count))
         self._frame_counter: int = 0
-        # 静止假锥过滤：记录每个屏幕位置第一次出现的时间与出现次数
+        # 静止假锥过滤：记录每个屏幕位置第一次出现的时间与出现次数（key 用屏幕归一化坐标，不再用车道德）
         self._static_seen: dict[tuple[float, float], tuple[float, int]] = {}
         self._static_blocked: dict[tuple[float, float], float] = {}
         self._band_cache: dict[tuple[int, int, int, int, float], np.ndarray] = {}
+        # 车锚（车尾蓝焰质心 x）；跳变 > MACH25_CAR_ANCHOR_MAX_STEP 需要连续 2 帧自洽才切换
+        self._car_x: float = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)
+        self._car_cand: float | None = None
+        self._car_cand_n: int = 0
 
-    def analyze(self, rgb: MatLike) -> Mach25RawFrame:
+    @property
+    def car_x(self) -> float:
+        return self._car_x
+
+    def reset_play_state(self) -> None:
+        """新一局开始：清掉车锚/静止假锥缓存。"""
+        self._static_seen.clear()
+        self._static_blocked.clear()
+        self._car_x = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)
+        self._car_cand = None
+        self._car_cand_n = 0
+
+    def analyze(self, rgb: MatLike, lane: float = 0.0) -> Mach25RawFrame:
+        """解析一帧。
+
+        lane：操作层认为「玩家当前所在车道（绝对车道号）」——车锚给出的偏移是相对车的，
+        叠加上这个绝对车道号后，锥/道具的 lane 与 brain 的绝对车道坐标系一致。
+        """
         self._frame_counter += 1
         h, w = rgb.shape[:2]
         if h < 100 or w < 100:
-            return Mach25RawFrame(frame_id=self._frame_counter)
+            return Mach25RawFrame(frame_id=self._frame_counter, car_x=self._car_x)
+
+        purple = self._detect_purple_screen(rgb)
+        if not purple:
+            self._update_car_anchor(rgb)
+        if purple:
+            # 整屏紫：锥/道具颜色全被紫罩住（检出全是噪声）→ 不再检测；无敌判决在操作层用「紫屏 + 速度 598」双条件
+            return Mach25RawFrame(frame_id=self._frame_counter, ok=True,
+                                  car_x=self._car_x, purple_screen=True)
 
         y_top = int(h * palette.MACH25_SCAN_Y_TOP)
         y_bottom = int(h * palette.MACH25_SCAN_Y_BOTTOM)
@@ -78,9 +107,69 @@ class Mach25Vision:
         oy_end = min(h, y_bottom + 12)
         hsv = to_hsv(rgb[oy:oy_end])
 
-        hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy)
-        items = self._detect_items(hsv, h, w, y_top, y_bottom, min_area, oy)
-        return Mach25RawFrame(hazards, items, self._frame_counter, True)
+        hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
+        items = self._detect_items(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
+        return Mach25RawFrame(hazards, items, self._frame_counter, True,
+                              car_x=self._car_x, purple_screen=False)
+
+    # ------------------------------------------------------------ 紫屏 / 车锚
+    @staticmethod
+    def _detect_purple_screen(rgb: MatLike) -> bool:
+        """M2：中心区主色紫（实测紫态像素占比 0.605，非紫帧 ≤0.41 → 阈值 0.48）。"""
+        try:
+            h, w = rgb.shape[:2]
+            rx1, ry1, rx2, ry2 = palette.MACH25_PURPLE_ROI
+            crop = rgb[int(ry1 * h):int(ry2 * h), int(rx1 * w):int(rx2 * w)]
+            if crop.size == 0:
+                return False
+            hsv = to_hsv(crop)
+            mask = in_hsv_range(hsv, palette.MACH25_PURPLE_HSV)
+            return float(np.count_nonzero(mask)) / float(mask.size) >= palette.MACH25_PURPLE_MIN_FRACTION
+        except Exception:
+            return False
+
+    def _update_car_anchor(self, rgb: MatLike) -> None:
+        """M1：车尾蓝焰质心作为车锚；像素数上下限 + y 带 + 跳变确认，防单帧蓝紫噪点甩飞锚点。"""
+        try:
+            h, w = rgb.shape[:2]
+            rx1, ry1, rx2, ry2 = palette.MACH25_CAR_ANCHOR_ROI
+            x1 = max(0, int(w * rx1))
+            x2 = min(w, int(w * rx2))
+            y1 = max(0, int(h * ry1))
+            y2 = min(h, int(h * ry2))
+            if x2 - x1 < 10 or y2 - y1 < 10:
+                return
+            hsv = to_hsv(rgb[y1:y2, x1:x2])
+            mask = in_hsv_range(hsv, palette.MACH25_CAR_FLAME_HSV)
+            n = int(np.count_nonzero(mask))
+            scale = float(h * w) / _REF_AREA
+            lo = int(palette.MACH25_CAR_ANCHOR_MIN_PX * scale)
+            hi = int(palette.MACH25_CAR_ANCHOR_MAX_PX * scale)
+            if n < lo or n > hi:
+                return
+            ys, xs = np.nonzero(mask)
+            cx = (float(xs.mean()) + x1) / float(w)
+            cy = (float(ys.mean()) + y1) / float(h)
+            ylo, yhi = palette.MACH25_CAR_ANCHOR_Y_RANGE
+            if not (ylo <= cy <= yhi):
+                return
+            if abs(cx - self._car_x) <= palette.MACH25_CAR_ANCHOR_MAX_STEP:
+                self._car_x = cx
+                self._car_cand = cx
+                self._car_cand_n = 1
+                return
+            # 跳变过大：连续 2 帧候选 x 自洽才切换锚点
+            if self._car_cand is not None and abs(cx - self._car_cand) <= palette.MACH25_CAR_ANCHOR_AGREE:
+                self._car_cand_n += 1
+            else:
+                self._car_cand_n = 1
+            self._car_cand = cx
+            if self._car_cand_n >= 2:
+                self._car_x = cx
+                self._car_cand_n = 0
+                self._car_cand = None
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 区域掩码
     @staticmethod
@@ -127,21 +216,25 @@ class Mach25Vision:
 
     # ------------------------------------------------------------ 尖锥
     def _detect_hazards(self, hsv: MatLike, h: int, w: int, y_top: int, y_bottom: int,
-                        min_area: int, oy: int = 0) -> list[Hazard]:
+                        min_area: int, oy: int = 0, lane: float = 0.0) -> list[Hazard]:
         band = self._band_cached(h, w, y_top, y_bottom, 1.25)[oy:oy + hsv.shape[0]]
         cone_mask = make_mask(hsv, palette.MACH25_CONE_HSV)
         blobs = self._blobs_in_band(cone_mask, band, min_area)
-        hazards: list[Hazard] = []
+        entries: list[tuple[tuple[float, float], Hazard]] = []
         aspect_lo, aspect_hi = palette.MACH25_CONE_ASPECT
         near_y = float(palette.MACH25_NEAR_Y_MAX)
-        car_x, car_half, car_y = palette.MACH25_CAR_ZONE
+        car_half, car_y = palette.MACH25_CAR_ZONE[1], palette.MACH25_CAR_ZONE[2]
+        max_area = float(palette.MACH25_CONE_MAX_AREA) * float(h * w) / _REF_AREA
+        off_max = float(getattr(palette, 'MACH25_LANE_OFFSET_MAX', 2.8))
         for b in blobs:
+            if b.area > max_area:
+                continue
             x_ratio = b.cx / float(w)
             y_ratio = min(0.99, (b.bottom + oy) / float(h))  # 用锥底（更靠近车）
             # 近场整段丢弃：车头/尾焰/车灯都在这里，既躲不掉又最容易误判成锥（真机出现过恒定 y≈0.88 的假锥）
             if y_ratio >= near_y:
                 continue
-            if abs(x_ratio - car_x) < car_half and y_ratio >= car_y:
+            if abs(x_ratio - self._car_x) < car_half and y_ratio >= car_y:
                 continue
             # 形状过滤：锥是竖直的三角，过扁（速度线/条纹）或过细（扫描线）都不是
             if b.h <= 0 or b.w <= 0:
@@ -149,9 +242,12 @@ class Mach25Vision:
             aspect = float(b.h) / float(b.w)
             if aspect < aspect_lo or aspect > aspect_hi:
                 continue
-            lane = x_ratio_to_lane(x_ratio, y_ratio, self.lane_count)
-            hazards.append(Hazard(lane=lane, y=y_ratio, kind='cone'))
-        hazards = self._drop_static(hazards)
+            off = x_ratio_to_lane_offset(x_ratio, y_ratio, self._car_x)
+            if abs(off) > off_max:
+                continue   # 离车超过 ±2.8 条车道：墙上的紫色装饰/噪声
+            key = (round(x_ratio * 50) / 50.0, round(y_ratio * 50) / 50.0)
+            entries.append((key, Hazard(lane=lane + off, y=y_ratio, kind='cone')))
+        hazards = self._drop_static(entries)
         # 同车道近距离合并（保留更近的一个）
         hazards.sort(key=lambda z: -z.y)
         merged: list[Hazard] = []
@@ -161,44 +257,44 @@ class Mach25Vision:
             merged.append(hz)
         return merged
 
-    def _drop_static(self, hazards: list[Hazard]) -> list[Hazard]:
+    def _drop_static(self, entries: list[tuple[tuple[float, float], Hazard]]) -> list[Hazard]:
         """丢掉「钉在屏幕上不动」的斑块：路在滚动，真锥会往下走；恒定的都是背景花纹/UI。"""
         now = time.monotonic()
-        kept: list[Hazard] = []
-        for hz in hazards:
-            key = (round(hz.lane * 2) / 2.0, round(hz.y * 20) / 20.0)
+        kept: list[tuple[tuple[float, float], Hazard]] = []
+        for key, hz in entries:
             first, seen_count = self._static_seen.get(key, (now, 0))
             seen_count += 1
             self._static_seen[key] = (first, seen_count)
             if now - first >= palette.MACH25_STATIC_HAZARD_S and seen_count >= 4:
                 self._static_blocked[key] = now + 3.0
                 continue
-            kept.append(hz)
+            kept.append((key, hz))
         for key in list(self._static_seen):
             if now - self._static_seen[key][0] > 4.0:
                 self._static_seen.pop(key, None)
         for key in list(self._static_blocked):
             if self._static_blocked[key] <= now:
                 self._static_blocked.pop(key, None)
-        self._static_blocked = {k: v for k, v in self._static_blocked.items() if v > now}
-        return [hz for hz in kept
-                if (round(hz.lane * 2) / 2.0, round(hz.y * 20) / 20.0) not in self._static_blocked]
+        return [hz for key, hz in kept if key not in self._static_blocked]
 
     # ------------------------------------------------------------ 道具
     def _detect_items(self, hsv: MatLike, h: int, w: int, y_top: int, y_bottom: int,
-                      min_area: int, oy: int = 0) -> list[TrackItem]:
+                      min_area: int, oy: int = 0, lane: float = 0.0) -> list[TrackItem]:
         band = self._band_cached(h, w, y_top, y_bottom, 1.1)[oy:oy + hsv.shape[0]]
         items: list[TrackItem] = []
+        off_max = float(getattr(palette, 'MACH25_LANE_OFFSET_MAX', 2.8))
         for kind, hsv_range in (
             ('clock', palette.MACH25_CLOCK_HSV),
             ('boost', palette.MACH25_BOOST_HSV),
-            ('slow', palette.MACH25_SLOW_HSV),
+            ('slow_sign', palette.MACH25_SLOW_SIGN_HSV),   # M2：只记录，不进换道决策（brain 里价值 0）
         ):
             m = make_mask(hsv, hsv_range)
             for b in self._blobs_in_band(m, band, min_area, close_ksize=3):
                 if b.w > w * 0.18 or b.h > h * 0.22:
                     continue  # 过大斑块多为界面/特效
                 y_ratio = min(0.99, (b.bottom + oy) / float(h))
-                lane = x_ratio_to_lane(b.cx / float(w), y_ratio, self.lane_count)
-                items.append(TrackItem(kind=kind, lane=lane, y=y_ratio))
+                off = x_ratio_to_lane_offset(b.cx / float(w), y_ratio, self._car_x)
+                if abs(off) > off_max:
+                    continue
+                items.append(TrackItem(kind=kind, lane=lane + off, y=y_ratio))
         return items

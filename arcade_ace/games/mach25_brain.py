@@ -2,14 +2,12 @@
 
 状态抽象：当前车道（整数/浮点）、前方尖锥列表、道具列表（均用「车道坐标 + 归一化 y」表示）。
 
-策略不是只看当前车道左右一格，而是把前方「同一 y 带」的尖锥/道具合并成事件序列（远→近），
-在车道状态空间上做带约束的动态规划：
-- 每一步允许横移 1 格（距离足够时可 2 格），普通锥墙必须提前绕开，避免死胡同；
-- 当前车道即将被撞（y≥0.72）时立即执行 dodge，优先级高于拾取与迟滞；
-- 时钟（加时=分数，且第 3 个触发无敌）最高价值；加速次之；
-- 无敌期间尖锥与加速/减速全部无效，只按时钟，不冒无意义的风险；
-- 追求极致分数时允许「战术吃减速」：前方尖锥密度高且车速较快时主动降速保命；
-- 迟滞判定：与「第一段保持在当前车道」的最优路径分数比较，优势不足则保持，避免左右抖动。
+0.3.8 M3 重写（按 12-20 录屏校准结论）：
+- **保命 > 道具**：先判紧急闪避（当前车道 y≥0.72 有锥），再做「同行锥合成行」的 5 道可达性 DP
+  （只回答「当前车道还能不能过」），最后才跑价值路径 DP 决定要不要为了道具变道；
+- **换邻道前查目标邻道换道窗口**（y∈[0.58,0.90]）内无锥才换；两侧都被占时选窗口威胁最小的一侧；
+- 无敌期间尖锥与加速/减速全部无效，只按时钟；
+- 减速牌（slow_sign）只记录，价值恒 0，不参与换道决策；删除旧版假「减速瓶」。
 """
 
 from __future__ import annotations
@@ -24,7 +22,14 @@ SWITCH_COST = 0.35
 MARGIN_DEFAULT = 0.12
 MARGIN_PACIFIST = 0.05
 MAX_PLAN_EVENTS = 12         # 最多向前规划的事件带数量
-EVENT_MERGE_Y = 0.055        # y 差小于该值的障碍合并成同一个「锥墙事件」
+EVENT_MERGE_Y = 0.055        # y 差小于该值的障碍合并成同一个「同行锥墙事件」
+# ---- M3 新增口径 ----
+CAR_Y = 0.86                 # 车头近似 y（25 马赫近场截断线上方一点）
+IMMEDIATE_Y = 0.72           # 当前车道锥 y ≥ 这个值 → 立刻闪
+DODGE_Y = 0.55               # 当前车道锥 y ≥ 这个值 → 变道原因记为 dodge
+SWITCH_WINDOW_Y = (0.58, 0.90)   # 换道窗口：目标车道在这个 y 带里有锥就不换
+ROW_SMALL_GAP = 0.05         # 两行锥 y 间距 < 这个值 → 来不及横移（step=0）
+ROW_DOUBLE_GAP = 0.16        # 两行锥 y 间距 ≥ 这个值 → 允许一次横移 2 格
 
 
 @dataclass
@@ -38,7 +43,7 @@ class Hazard:
 
 @dataclass
 class TrackItem:
-    """路面道具。kind ∈ {'clock', 'boost', 'slow', 'other'}。"""
+    """路面道具。kind ∈ {'clock', 'boost', 'slow_sign', 'other'}；slow_sign 只记录不参与决策。"""
 
     kind: str
     lane: float
@@ -93,14 +98,65 @@ class Mach25Brain:
         return half_lo, half_hi
 
     @staticmethod
-    def threat_at(lane: float, hazards: list[Hazard], tolerance: float = HAZARD_TOLERANCE) -> float:
-        """候选车道的最近威胁值：0 表示无威胁，越大越靠近车。"""
+    def threat_at(lane: float, hazards: list[Hazard], tolerance: float = HAZARD_TOLERANCE,
+                  y_max: float | None = None) -> float:
+        """候选车道的最近威胁值：0 表示无威胁，越大越靠近车（y_max 给定时只看 y ≤ y_max 的锥）。"""
         t = 0.0
         for h in hazards:
-            if abs(h.lane - lane) < tolerance and h.y > t:
+            if abs(h.lane - lane) < tolerance and h.y > t and (y_max is None or h.y <= y_max):
                 t = h.y
         return t
 
+    @staticmethod
+    def window_threat(lane: float, hazards: list[Hazard], tolerance: float = HAZARD_TOLERANCE) -> float:
+        """M3：换道窗口（y ∈ SWITCH_WINDOW_Y）内目标车道的最近威胁；0 表示窗口内无锥、可以换过去。"""
+        y_lo, y_hi = SWITCH_WINDOW_Y
+        t = 0.0
+        for h in hazards:
+            if abs(h.lane - lane) < tolerance and y_lo <= h.y <= y_hi and h.y > t:
+                t = h.y
+        return t
+
+    # ------------------------------------------------------------ 同行锥合成行 → 5 道可达性 DP
+    @staticmethod
+    def _row_passable(lane: int, ev: _Event, tolerance: float = HAZARD_TOLERANCE) -> bool:
+        for h in ev.hazards:
+            if abs(h.lane - lane) < tolerance:
+                return False
+        return True
+
+    @staticmethod
+    def _row_step(gap: float) -> int:
+        if gap < ROW_SMALL_GAP:
+            return 0
+        if gap < ROW_DOUBLE_GAP:
+            return 1
+        return 2
+
+    def can_survive(self, rows: list[_Event], start: int, lo: int, hi: int) -> bool:
+        """M3：从 start 车道出发，逐「同行锥行」做可达性 DP：存在一条每行都踩在无锥车道的路线 → True。
+
+        只回答「能不能过」，不做收益/代价寻优（那是 _solve_path 的事），所以很便宜。
+        """
+        if not rows:
+            return True
+        reach = {start}
+        prev_y = CAR_Y
+        # 按「离车从近到远」的顺序走（y 大的先遇到）
+        for ev in sorted(rows, key=lambda e: -e.y):
+            step = self._row_step(max(0.0, prev_y - ev.y))
+            nxt: set[int] = set()
+            for l in reach:
+                for c in range(max(lo, l - step), min(hi, l + step) + 1):
+                    if self._row_passable(c, ev):
+                        nxt.add(c)
+            if not nxt:
+                return False
+            reach = nxt
+            prev_y = ev.y
+        return True
+
+    # ------------------------------------------------------------ 道具价值
     def item_bonus(self, lane: float, state: Mach25State) -> float:
         """某条车道上（横向容差内）所有道具的综合收益。"""
         if self.profile == 'pacifist':
@@ -114,8 +170,10 @@ class Mach25Brain:
     def _item_value(self, item: TrackItem, state: Mach25State) -> float:
         if self.profile == 'pacifist':
             return 0.0
+        if item.kind == 'slow_sign':
+            return 0.0          # M2：减速牌只记录，绝不为了它/躲它变道（它撞到不死，只是降速）
         if state.invincible:
-            # 无敌期间尖锥免疫；加速/减速全部无效，只有时钟仍会加时结算
+            # 无敌期间尖锥免疫；加速/减速全部无效，只有时钟仍会加时结算（M3：无敌只吃时钟）
             return 2.6 if item.kind == 'clock' else 0.0
 
         if item.kind == 'clock':
@@ -138,14 +196,6 @@ class Mach25Brain:
             if state.speed >= 1.35:
                 base *= 0.55      # 已经高速时边际收益下降
             return base
-        if item.kind == 'slow':
-            # 战术减速：前方锥墙密集且当前速度较快时，主动降速换来更高的生存/容错
-            dense = sum(1 for h in state.hazards if h.y >= 0.42)
-            if self.profile in ('high_score', 'survive') and dense >= 5 and state.speed > 1.02:
-                return 0.55
-            if self.profile == 'survive' and dense >= 4:
-                return 0.35
-            return -1.4
         if item.kind == 'other':
             return 0.35 if self.profile in ('high_score', 'survive') else 0.15
         return 0.0
@@ -204,7 +254,7 @@ class Mach25Brain:
         # 远处道具可能因后续画面滚动而变化，距离越远折扣越大
         return v * (0.85 + 0.15 * min(1.0, max(0.0, ev.y)))
 
-    # ------------------------------------------------------------ 动态规划
+    # ------------------------------------------------------------ 动态规划（价值层）
     def _solve_path(self, events: list[_Event], cur: int, lo: int, hi: int,
                     state: Mach25State, first_fixed: int | None = None) -> tuple[float, list[int]]:
         """求解事件带上的最优车道序列，返回 (总分, 每个事件带上的目标车道列表)。"""
@@ -214,7 +264,7 @@ class Mach25Brain:
         # 当前车道是否马上被撞：此时第一步只允许相邻一格，且必须尽快离开
         ignore = state.invincible and self.profile != 'pacifist'
         cur_near_blocked = (not ignore) and any(
-            abs(h.lane - cur) < HAZARD_TOLERANCE and h.y >= 0.72 for h in state.hazards
+            abs(h.lane - cur) < HAZARD_TOLERANCE and h.y >= IMMEDIATE_Y for h in state.hazards
         )
 
         memo: dict[tuple[int, int], tuple[float, list[int]]] = {}
@@ -268,44 +318,76 @@ class Mach25Brain:
         if not events:
             return Mach25Action(0, 'keep', cur)
 
+        # 同行锥合成行（只含锥的事件带）→ 可达性 DP 的行
+        rows = [] if ignore_hazards else [ev for ev in events if ev.hazards]
+        hazards = [] if ignore_hazards else state.hazards
+        cur_threat = 0.0 if ignore_hazards else self.threat_at(cur, state.hazards)
+
+        # ---- 1) 贴脸紧急：当前车道 y ≥ IMMEDIATE_Y 有锥 → 立刻闪 ----
+        if cur_threat >= IMMEDIATE_Y:
+            adj = [l for l in (cur - 1, cur + 1) if lo <= l <= hi]
+            if adj:
+                # 两侧都有威胁时选「换道窗口内威胁最小」的一侧；再按可达性 + 价值路径排
+                best_lane: int | None = None
+                best_key: tuple[float, int, float] | None = None
+                for lane in adj:
+                    wt = self.window_threat(lane, hazards)
+                    feasible = 0 if self.can_survive(rows, lane, lo, hi) else 1
+                    s, _p = self._solve_path(events, cur, lo, hi, state, first_fixed=lane)
+                    key = (wt, feasible, -s)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_lane = lane
+                if best_lane is not None and best_lane != cur:
+                    return Mach25Action(1 if best_lane > cur else -1, 'dodge', best_lane)
+            return Mach25Action(0, 'keep', cur)
+
+        # ---- 2) 可达性 DP：当前车道「还能不能过」；不能过而某邻道能过 → 提前换 ----
+        if rows and not self.can_survive(rows, cur, lo, hi):
+            adj = [l for l in (cur - 1, cur + 1) if lo <= l <= hi]
+            viable = [l for l in adj if self.can_survive(rows, l, lo, hi)]
+            pool = viable if viable else adj
+            if pool:
+                scored: list[tuple[float, float, int]] = []
+                for lane in pool:
+                    wt = self.window_threat(lane, hazards)
+                    s, _p = self._solve_path(events, cur, lo, hi, state, first_fixed=lane)
+                    scored.append((wt, -s, lane))
+                scored.sort()
+                # 有可行邻道时，优先「换道窗口内无锥」的；窗口里都有锥（都不可行）→ 选威胁最小的
+                top_wt = scored[0][0]
+                chosen = scored[0][2]
+                if viable and top_wt > 0.0:
+                    ok = [t for t in scored if t[0] <= 0.0]
+                    if ok:
+                        chosen = ok[0][2]
+                reason = 'dodge' if cur_threat >= DODGE_Y else 'switch'
+                return Mach25Action(1 if chosen > cur else -1, reason, chosen)
+            return Mach25Action(0, 'keep', cur)
+
+        # ---- 3) 价值层：为道具/更优路线变道（保命已在上面两步保证） ----
         best_score, path = self._solve_path(events, cur, lo, hi, state)
         target = path[0] if path else cur
-
-        # 与「第一段继续留在当前车道」的最优后续比较，防止无意义抖动
         stay_score, _ = self._solve_path(events, cur, lo, hi, state, first_fixed=cur)
-
-        cur_threat = 0.0 if ignore_hazards else self.threat_at(cur, state.hazards)
-        immediate_danger = cur_threat >= 0.72
-
-        if immediate_danger:
-            # 紧急闪避：只在相邻车道里选「眼前更安全且后续更优」的一条
-            adj = [cur - 1, cur + 1]
-            best_adj: int | None = None
-            best_adj_score = -1e18
-            for lane in adj:
-                if lane < lo or lane > hi:
-                    continue
-                adj_threat = self.threat_at(lane, state.hazards)
-                if adj_threat >= 0.80:
-                    continue
-                s, _p = self._solve_path(events, cur, lo, hi, state, first_fixed=lane)
-                # 眼前威胁越低越优先，其次看整条路径
-                s -= 6.0 * adj_threat
-                if s > best_adj_score:
-                    best_adj_score = s
-                    best_adj = lane
-            if best_adj is not None and best_adj != cur:
-                return Mach25Action(1 if best_adj > cur else -1, 'dodge', best_adj)
-            # 两侧都危险：退而求其次，朝全局最优路径走
-            if target != cur:
-                return Mach25Action(1 if target > cur else -1, 'dodge', target)
 
         if target == cur:
             return Mach25Action(0, 'keep', cur)
-
         if best_score - stay_score < margin:
             return Mach25Action(0, 'keep', cur)
 
-        if cur_threat >= 0.55:
+        # M3：换邻道前查「第一步要踩进去的邻道」换道窗口内无锥才换；有锥 → 看另一侧，都不行就保持
+        step_dir = 1 if target > cur else -1
+        step_lane = cur + step_dir
+        if self.window_threat(step_lane, hazards) > 0.0:
+            other = cur - step_dir
+            alt = None
+            if lo <= other <= hi and self.window_threat(other, hazards) <= 0.0 \
+                    and self.can_survive(rows, other, lo, hi):
+                alt = other
+            if alt is None:
+                return Mach25Action(0, 'keep_window_blocked', cur)
+            target = alt
+
+        if cur_threat >= DODGE_Y:
             return Mach25Action(1 if target > cur else -1, 'dodge', target)
         return Mach25Action(1 if target > cur else -1, 'switch', target)

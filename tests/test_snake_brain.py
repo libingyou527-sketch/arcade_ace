@@ -6,7 +6,7 @@ import unittest
 
 from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
                                           lookahead_blocked, next_cell_blocked, safety_cell_blocked, safety_turn,
-                                          wall_blocked, wall_safety_turn)
+                                          wall_blocked, wall_lookahead_blocked, wall_safety_turn)
 
 
 def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
@@ -317,6 +317,20 @@ class TestSnakeBrain(unittest.TestCase):
         # 越界 → 转向
         edge = make_state(10, 10, [(5, 9), (5, 8)], Dir.RIGHT, invincible=True)
         self.assertIsNotNone(invincible_straight_turn(edge, int(Dir.RIGHT)))
+
+    def test_wall_lookahead_blocked_only_checks_bounds(self) -> None:
+        # 0.3.8 S5：body_reliable=False（彩虹 trace 断链）时只看越界，不用不可信的格内容
+        state = make_state(10, 10, [(5, 8), (5, 7)], Dir.RIGHT)
+        self.assertFalse(wall_blocked(state, int(Dir.RIGHT)))            # 下一格 (5,9) 还在界内
+        self.assertTrue(wall_lookahead_blocked(state, int(Dir.RIGHT), 2))  # 前方 2 格内贴墙
+        state2 = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT)
+        self.assertFalse(wall_lookahead_blocked(state2, int(Dir.RIGHT), 2))
+        # 格内容（SOLID/敌身）不参与：有 SOLID 也不算墙
+        solid = make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT, extra={(5, 6): int(Cell.SOLID)})
+        self.assertFalse(wall_lookahead_blocked(solid, int(Dir.RIGHT), 2))
+        # 默认 body_reliable=True / inv_uncertain=False
+        self.assertTrue(solid.body_reliable)
+        self.assertFalse(solid.inv_uncertain)
 
 
 if __name__ == '__main__':

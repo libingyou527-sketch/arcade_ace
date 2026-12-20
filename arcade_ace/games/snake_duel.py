@@ -18,7 +18,8 @@ from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, r
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
                           OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                          lookahead_blocked, next_cell_blocked, safety_turn, wall_escape_dir, wall_safety_turn)
+                          lookahead_blocked, next_cell_blocked, safety_turn, wall_blocked, wall_escape_dir,
+                          wall_lookahead_blocked, wall_safety_turn)
 from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, _axis_dir, cell_period_sample, select_cell_dt
 
 if TYPE_CHECKING:
@@ -47,6 +48,9 @@ START_TAP_INTERVAL_S = 0.28    # 启动阶段重复点按当前朝向的间隔
 TURN_INPUT_COOLDOWN_S = 0.055  # 两次方向输入的最小间隔（防止按键在队列里堆积）
 CELL_WARN_AHEAD = 2            # 墙前预警距离：前方 2 格内出现不可进入格就按"紧急"发键（不看相位上限）
 HOT_RESEND_S = 0.09            # 紧急/预警时，同一格内允许隔这么久补发一次（高速档按键可能没生效）
+# 0.3.8 S4：同 (头, 方向) 最多补发这么多次（真机彩虹态 1.93s 狂发 20 条补发）；另有全局补发频率上限
+HOT_RESEND_MAX = 3
+HOT_RESEND_GLOBAL_S = 0.30     # 两次 hot 补发之间的全局最小间隔
 VISION_SAFETY_DEDUP_S = 0.12   # 0.3.7 C7：视觉兜底同一 (头,逃命方向) 去重窗口（100~150ms，窗口外可补发）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
 CELL_SAMPLE_MAX = 5            # 0.3.7 C9：每档格周期样本窗口（最近 5 个取中位；收紧采样后窗口改短、收敛更快）
@@ -103,6 +107,12 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._urgent_turns: int = 0
         self._cmd_lock_cell: tuple[int, int] | None = None     # 本格已发过转向键（同格只发一次）
         self._cmd_lock_at: float = -1e9                        # 本格最近一次发键时刻（紧急补发用）
+        # 0.3.8 S4：hot 补发计数（同 (头,方向) 最多 HOT_RESEND_MAX 次，另有全局间隔）
+        self._hot_resend_key: tuple[int, int, int] | None = None
+        self._hot_resend_count: int = 0
+        self._last_hot_resend_at: float = -1e9
+        self._stale_frames: int = 0
+        self._inv_uncertain_frames: int = 0
         self._vision_safety_key: tuple[int, int, int] | None = None  # 视觉兜底最近 (头,逃命方向) 键
         self._vision_safety_at: float = -1e9
         self._vision_safety_turns: int = 0                       # 视觉兜底发键次数（诊断）
@@ -206,6 +216,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 相位/同步/加速诊断计数清零（每局独立统计）
         self._cmd_lock_cell = None
         self._cmd_lock_at = -1e9
+        self._hot_resend_key = None
+        self._hot_resend_count = 0
+        self._last_hot_resend_at = -1e9
+        self._stale_frames = 0
+        self._inv_uncertain_frames = 0
         self._vision_safety_key = None
         self._vision_safety_at = -1e9
         self._vision_safety_turns = 0
@@ -247,8 +262,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
         # 长时间丢失时不再用旧的上一帧状态参与蛇头配对打分，直接靠眼睛重新捕获
         ref_state = self._prev_state if self._lost_since <= 0 else None
-        raw = self._analyze(screen, ref_state)
-        state = self.vision.build_state(raw, ref_state) if raw.ok else None
+        # 0.3.8 S1：门控上一帧失步（synced=False）或 stale → 本帧视觉兜底只接受「移动候选」（排除同格假头）
+        move_only = bool(ref_state is not None and (not self.tracker.synced or self.tracker.stale))
+        raw = self._analyze(screen, ref_state, move_only=move_only)
+        state = self.vision.build_state(raw, ref_state, now=now) if raw.ok else None
         hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
         if state is None or hud_gone:
             return self._on_state_lost(screen, now, raw, '计分板消失' if hud_gone and state is not None else None)
@@ -334,7 +351,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
             dt_ms = self._frame_dt_ema * 1000.0
             sync_pct = (100.0 * self._sync_ok_frames / self._sync_frames) if self._sync_frames > 0 else 0.0
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
-                     ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 拒头=%d 兜底=%d 重同步=%d %s',
+                     ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 冻结=%d 不确定=%d'
+                     ' 拒头=%d 兜底=%d 重同步=%d %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
@@ -342,6 +360,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      self._cell_dt_slow * 1000.0, self._cell_dt_fast * 1000.0,
                      '门控拒绝' if not self.tracker.synced else '门控一致',
                      self._urgent_turns, self._cross_turns, self._boost_switches, sync_pct,
+                     self._stale_frames, self._inv_uncertain_frames,
                      self._head_rejects, self._vision_safety_turns, self.tracker.resyncs,
                      self._ocr_panel.stat())
 
@@ -353,9 +372,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         return self.tick_wait()
 
     # ------------------------------------------------------------ 逐帧控制
-    def _analyze(self, screen: Any, ref_state: SnakeState | None) -> SnakeRawFrame:
+    def _analyze(self, screen: Any, ref_state: SnakeState | None,
+                 move_only: bool = False) -> SnakeRawFrame:
         t0 = time.monotonic()
-        raw = self.vision.analyze(screen, ref_state)
+        raw = self.vision.analyze(screen, ref_state, move_only=move_only)
         ms = (time.monotonic() - t0) * 1000.0
         self._analyze_ms_ema = ms if self._analyze_ms_ema <= 0 else (self._analyze_ms_ema * 0.85 + ms * 0.15)
         return raw
@@ -414,10 +434,20 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 self._head_rejects += 1
 
         self.tracker.set_bounds(state.rows, state.cols)
-        self.tracker.update(vision_head, cur_dir, state.player_body, now, cell_dt)
+        self.tracker.update(vision_head, cur_dir, state.player_body, now, cell_dt,
+                            in_play=bool(self._moving))
         self._sync_frames += 1
         if self.tracker.synced:
             self._sync_ok_frames += 1
+        if self.tracker.stale:
+            self._stale_frames += 1
+        if bool(getattr(state, 'inv_uncertain', False)):
+            self._inv_uncertain_frames += 1
+        if self.tracker.stale or bool(getattr(state, 'inv_uncertain', False)):
+            # 0.3.8 S4：stale（同格冻结超时）/ inv_uncertain（彩虹态时限不确定）→ 不发转向、保持当前方向，
+            # 也不发反向急转（真机 22:09 局就是在这两种状态下连发 20 条补发把蛇带进死路）
+            self._apply_boost(False)
+            return
         if not self.tracker.trustworthy:
             # 失步帧：不做常规转向决策，但本帧视觉看到前方不可进入 → 立即保命转向
             self._vision_safety(state, vision_head, now)
@@ -434,12 +464,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      len(state.player_body))
 
         t_dec = time.monotonic()
-        if state.invincible:
+        # 0.3.8 S5：彩虹态 + body_reliable=False（trace 断链、不再用 _dead_reckon 拼散点）→ 只按越界/墙硬检查，
+        # 不拿不可信的 grid SOLID 做紧急判定；body_reliable=True 时维持原 invincible_straight_turn。
+        wall_only = bool(state.invincible and not state.body_reliable)
+        if wall_only:
+            action: SnakeAction = SnakeAction(turn_to=None, boost=False, reason='invincible_wall_only')
+        elif state.invincible:
             # 0.3.7 C8：彩虹无敌态不跑完整策略（身体/颜色不可信，旧版全盘 trace 把整盘当蛇身、转向乱飞撞自己）：
             # 只做「直行」；直行下一格 越界 / SOLID / 己身（tracked body 已并入 grid 这里再显式并入）才转向。
             extra_blocked = set(self.tracker.body or ()) | set(state.player_body)
             turn = invincible_straight_turn(state, cur_dir, extra_blocked)
-            action: SnakeAction = SnakeAction(turn_to=turn, boost=False, reason='invincible_straight')
+            action = SnakeAction(turn_to=turn, boost=False, reason='invincible_straight')
         else:
             action = self.brain.decide(state)
         dec_ms = (time.monotonic() - t_dec) * 1000.0
@@ -447,11 +482,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
 
         # 硬护栏：下一格是墙/障碍/敌蛇/自己身体 → 必须换道（brain 已排除不可入格；这里再兜底一次）
-        urgent = next_cell_blocked(state, cur_dir)
-        # 0.3.6 墙前 2 格预警：还没贴墙就把转向发出去，给按键生效留 1~2 格缓冲
-        warn = (not urgent) and lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
+        if wall_only:
+            # 0.3.8 S5：身体不可信 → 只判越界/墙
+            urgent = wall_blocked(state, cur_dir)
+            warn = (not urgent) and wall_lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
+        else:
+            urgent = next_cell_blocked(state, cur_dir)
+            # 0.3.6 墙前 2 格预警：还没贴墙就把转向发出去，给按键生效留 1~2 格缓冲
+            warn = (not urgent) and lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
         hot = urgent or warn
-        if hot and (desired == cur_dir or next_cell_blocked(state, desired) or desired == OPPOSITE[cur_dir]):
+        if hot and (desired == cur_dir or desired == OPPOSITE[cur_dir]
+                    or (not wall_only and next_cell_blocked(state, desired))):
             # 0.3.7 C7-2：彩虹无敌态禁用基于身体/格内容的转向，只按越界/墙逃命
             esc = wall_escape_dir(state, cur_dir) if state.invincible else self._escape_dir(state, cur_dir)
             if esc is not None:
@@ -474,15 +515,30 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return
         same_cell = self._cmd_lock_cell == (head_r, head_c)
         if same_cell:
-            # 同格已发过：普通转向等蛇头离开这一格；hot 时允许隔 HOT_RESEND_S 补发
-            # （高速档按键可能没生效：蛇继续直行到了下一格、或者在贴墙格上必须重试）
+            # 同格已发过：普通转向等蛇头离开这一格；hot 时允许隔 HOT_RESEND_S 补发，
+            # 但 0.3.8 S4 加了上限：同 (头,方向) ≤ HOT_RESEND_MAX 次 + 全局 ≥ HOT_RESEND_GLOBAL_S 间隔
             if not hot or (now - self._cmd_lock_at) < HOT_RESEND_S:
+                return
+            rkey = (head_r, head_c, desired)
+            if self._hot_resend_key != rkey:
+                self._hot_resend_key = rkey
+                self._hot_resend_count = 0
+            if self._hot_resend_count >= HOT_RESEND_MAX:
+                return
+            if (now - self._last_hot_resend_at) < HOT_RESEND_GLOBAL_S:
                 return
         if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
             return
 
         if hot:
             self._urgent_turns += 1
+            if same_cell:
+                self._hot_resend_count += 1
+                self._last_hot_resend_at = now
+        else:
+            # 换头/新格首发的普通转向：补发计数清零
+            self._hot_resend_key = None
+            self._hot_resend_count = 0
         self._send_direction(desired, head_r, head_c, now)
         self._cmd_lock_cell = (head_r, head_c)
         self._cmd_lock_at = now
@@ -588,6 +644,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
             enemy_heads=list(state.enemy_heads),
             cell_dt=float(self._cell_dt_ema or 0.0),
             frame_dt=float(self._frame_dt_ema or 0.0),
+            body_reliable=bool(state.body_reliable),
+            inv_uncertain=bool(state.inv_uncertain),
         )
 
     def _send_direction(self, direction: int, head_r: int, head_c: int, now: float) -> None:
@@ -723,14 +781,18 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 'dir': int(state.direction),
                 'len': len(state.player_body),
                 'inv': bool(state.invincible),
+                'brel': bool(state.body_reliable),
+                'invunc': bool(state.inv_uncertain),
                 'body': body,
                 'trk': {
                     'head': list(self.tracker.head) if self.tracker.head is not None else None,
                     'dir': int(self.tracker.dir),
                     'synced': bool(self.tracker.synced),
                     'trust': bool(self.tracker.trustworthy),
+                    'stale': bool(self.tracker.stale),
                     'rejects': int(self.tracker.rejects),
                     'resyncs': int(self.tracker.resyncs),
+                    'stale_rejects': int(self.tracker.stale_rejects),
                 },
                 'boost': bool(self._boost_down),
                 'cmd': self._last_cmd,

@@ -241,6 +241,70 @@ class TestSnakeTracker(unittest.TestCase):
         # 加速档估计意外地不比常速快 → 强制拉开差距（仍严格小于常速）
         self.assertLess(select_cell_dt(0.10, 0.10, True), 0.10)
 
+    # ------------------------------------------------ 0.3.8 S1 同格冻结（假头自锁）检测
+    def test_same_cell_freeze_becomes_stale_after_threshold(self) -> None:
+        # 0.3.8 S1：彩虹态白眼锁死同格 (13,9) → 同格同向超 max(0.35s, 2.2×cell_dt) 判 stale 拒收
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((13, 9), 0, _body((13, 9), 7), now=100.0, cell_dt=0.19)
+        # 0.42s 内仍一致（同格不算冻结）
+        self.assertTrue(t.update((13, 9), 0, _body((13, 9), 7), now=100.30, cell_dt=0.19))
+        self.assertFalse(t.stale)
+        self.assertTrue(t.synced)
+        # 超过 2.2×0.19=0.418s 仍同格同向 → 拒收 + stale
+        self.assertFalse(t.update((13, 9), 0, _body((13, 9), 7), now=100.45, cell_dt=0.19))
+        self.assertTrue(t.stale)
+        self.assertFalse(t.synced)
+        self.assertFalse(t.trustworthy)
+        self.assertEqual(t.stale_rejects, 1)
+        # 持续同格：每帧都 stale 拒收
+        for k in range(3):
+            self.assertFalse(t.update((13, 9), 0, _body((13, 9), 7), now=100.5 + 0.05 * k, cell_dt=0.19))
+            self.assertTrue(t.stale)
+        self.assertEqual(t.stale_rejects, 4)
+
+    def test_same_cell_freeze_only_counted_in_play(self) -> None:
+        # 0.3.8 S1：暂停/倒计时/结算帧（in_play=False）不累计 stale 计时
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((13, 9), 0, _body((13, 9), 7), now=100.0, cell_dt=0.19)
+        self.assertTrue(t.update((13, 9), 0, _body((13, 9), 7), now=101.0, cell_dt=0.19, in_play=False))
+        self.assertFalse(t.stale)
+        self.assertTrue(t.synced)
+        self.assertEqual(t.stale_rejects, 0)
+        # 比赛进行中（in_play=True）才开始按阈值判 stale
+        self.assertTrue(t.update((13, 9), 0, _body((13, 9), 7), now=101.1, cell_dt=0.19))
+        self.assertFalse(t.update((13, 9), 0, _body((13, 9), 7), now=101.6, cell_dt=0.19))
+        self.assertTrue(t.stale)
+
+    def test_same_cell_direction_change_gets_one_frame_grace(self) -> None:
+        # 0.3.8 S1：同格但方向变了 → 1 帧转向宽限（重置同格计时），不计冻结
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((13, 9), 0, _body((13, 9), 7), now=100.0, cell_dt=0.19)
+        self.assertTrue(t.update((13, 9), 0, _body((13, 9), 7), now=100.40, cell_dt=0.19))
+        # 同格但朝向 0→1：宽限一帧（计时从这一帧重算）
+        self.assertTrue(t.update((13, 9), 1, _body((13, 9), 7), now=100.45, cell_dt=0.19))
+        self.assertFalse(t.stale)
+        self.assertEqual(t.stale_dir_grace, 1)
+        # 宽限后同格同向再超过阈值才 stale
+        self.assertFalse(t.update((13, 9), 1, _body((13, 9), 7), now=100.95, cell_dt=0.19))
+        self.assertTrue(t.stale)
+
+    def test_stale_recovers_when_head_moves(self) -> None:
+        # 冻结拒收后蛇头真的移动 1 格（沿朝向）→ 恢复正常 synced 且 stale 清零
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((13, 9), 1, _body((13, 9), 7, 1), now=100.0, cell_dt=0.19)
+        self.assertFalse(t.update((13, 9), 1, _body((13, 9), 7, 1), now=100.6, cell_dt=0.19))
+        self.assertTrue(t.stale)
+        self.assertTrue(t.update((13, 10), 1, _body((13, 10), 7, 1), now=100.7, cell_dt=0.19))
+        self.assertFalse(t.stale)
+        self.assertTrue(t.synced)
+        # 新格计时重新开始：刚进格不会立刻 stale
+        self.assertTrue(t.update((13, 10), 1, _body((13, 10), 7, 1), now=100.8, cell_dt=0.19))
+        self.assertFalse(t.stale)
+
 
 if __name__ == '__main__':
     unittest.main()

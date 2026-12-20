@@ -47,6 +47,12 @@ CELL_SAMPLE_MAX_S = 0.60       # 单格样本合理上限（含开局起步迟�
 CELL_FAST_MIN_RATIO = 0.55
 CELL_FAST_MAX_RATIO = 0.95
 
+# 0.3.8 S1：同格观测冻结检测（真机 12-20 22:09 局：彩虹态白眼锁死在 (13,9) 1.93s，门控每帧都 synced，
+# 导致「假头自锁」→ 一直在同格发补发转向）。同格同向持续超过 max(STALE_MIN_S, STALE_CELL_RATIO×cell_dt)
+# 判 stale 并拒收；同格但方向变化给 1 帧转向宽限（不重置计时会把正常转向误判成冻结）。
+STALE_MIN_S = 0.35
+STALE_CELL_RATIO = 2.2
+
 
 def cell_period_sample(dist: int, dt: float, same_regime: bool, *,
                        synced: bool = True, fast: bool = False) -> float | None:
@@ -108,6 +114,12 @@ class SnakeTracker:
         self.steps: int = 0                # 接受过的格推进次数
         self.resyncs: int = 0              # 硬同步次数（诊断）
         self.rejects: int = 0              # 被拒绝的跳格观测次数（诊断）
+        # 0.3.8 S1：同格冻结检测
+        self._same_cell_since: float = 0.0  # 最近一次「接受新格」的时刻（同格计时起点）
+        self._last_obs_dir: int | None = None
+        self._stale: bool = False
+        self.stale_rejects: int = 0        # 同格冻结拒收次数（诊断）
+        self.stale_dir_grace: int = 0      # 方向变化宽限次数（诊断）
 
     # ------------------------------------------------------------ 状态
     def reset(self) -> None:
@@ -125,6 +137,11 @@ class SnakeTracker:
         self.steps = 0
         self.resyncs = 0
         self.rejects = 0
+        self._same_cell_since = 0.0
+        self._last_obs_dir = None
+        self._stale = False
+        self.stale_rejects = 0
+        self.stale_dir_grace = 0
 
     def set_bounds(self, rows: int, cols: int) -> None:
         self._rows = int(rows)
@@ -163,6 +180,11 @@ class SnakeTracker:
         return self._synced and self._last_update_had_head
 
     @property
+    def stale(self) -> bool:
+        """0.3.8 S1：本帧是否因「同格同向冻结超时」被拒收（stale）。"""
+        return self._stale
+
+    @property
     def mismatch_target(self) -> tuple[int, int] | None:
         return self._mismatch_target
 
@@ -197,9 +219,15 @@ class SnakeTracker:
         self._pending_at = 0.0
 
     def update(self, head: tuple[int, int] | None, direction: int | None,
-               body: list[tuple[int, int]] | None, now: float, cell_dt: float) -> bool:
-        """喂一帧视觉观测；返回本帧观测是否与门控状态一致（synced）。"""
+               body: list[tuple[int, int]] | None, now: float, cell_dt: float,
+               in_play: bool = True) -> bool:
+        """喂一帧视觉观测；返回本帧观测是否与门控状态一致（synced）。
+
+        0.3.8 S1：新增 `in_play`（只在比赛进行中才累计 stale；暂停/倒计时/结算帧不计）与
+        「同格同向持续超阈值 → stale 拒收」；同格但方向变化给 1 帧宽限。
+        """
         self._cell_dt = max(0.04, float(cell_dt or 0.10))
+        self._stale = False
         if head is None:
             self._last_update_had_head = False
             self._synced = False
@@ -216,6 +244,27 @@ class SnakeTracker:
         dc = head[1] - self._head[1]
         if dr == 0 and dc == 0:
             # 同格：一致。朝向**不**跟视觉改（0.3.6：朝向以位移为准，防视觉把 UP 读成 DOWN）
+            if in_play:
+                obs_dir = int(direction) if direction is not None and 0 <= int(direction) < 4 else None
+                if (obs_dir is not None and self._last_obs_dir is not None
+                        and obs_dir != self._last_obs_dir):
+                    # 0.3.8 S1：同格但方向变了 → 给 1 帧转向宽限（重置同格计时，不算冻结）
+                    self._same_cell_since = now
+                    self.stale_dir_grace += 1
+                if obs_dir is not None:
+                    self._last_obs_dir = obs_dir
+                limit = max(STALE_MIN_S, STALE_CELL_RATIO * self._cell_dt)
+                if self._same_cell_since > 0 and (now - self._same_cell_since) > limit:
+                    # 0.3.8 S1：同格同向冻结超时（真机 1.93s 假头自锁）→ 拒收，交给视觉兜底/重同步
+                    self._synced = False
+                    self._stale = True
+                    self.rejects += 1
+                    self.stale_rejects += 1
+                    return False
+            else:
+                # 0.3.8 S1：暂停/倒计时/结算帧（in_play=False）不累计冻结计时——计时起点随帧顺延，
+                # 否则暂停 1s 回来第一帧就会因「墙钟超时」被误判 stale。
+                self._same_cell_since = now
             self._synced = True
             self._mismatch_target = None
             self._clear_pending()
@@ -285,4 +334,7 @@ class SnakeTracker:
         self._head = head
         self._body = list(body) if body else [head]
         self._t0 = now
+        self._same_cell_since = now
+        self._last_obs_dir = vis_dir
+        self._stale = False
         self._synced = True

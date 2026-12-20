@@ -1,10 +1,14 @@
-"""25马赫策略算法单元测试（纯标准库 unittest）。"""
+"""25马赫策略算法单元测试（纯标准库 unittest）。
+
+0.3.8 M3/M6：按新策略重写——保命（贴脸闪避 / 同行锥行可达性 DP）> 换道窗口检查（目标邻道无锥才换）> 道具价值；
+无敌只吃时钟；减速牌 slow_sign 只记录不参与决策（旧「战术吃减速」测试删除）。
+"""
 
 from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.mach25_brain import Hazard, Mach25Brain, Mach25State, TrackItem
+from arcade_ace.games.mach25_brain import Hazard, Mach25Brain, Mach25State, TrackItem, _Event
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -18,6 +22,29 @@ class TestMach25Brain(unittest.TestCase):
         state = Mach25State(lane=0.0, hazards=[Hazard(lane=0.0, y=0.8)], lane_count=5)
         action = Mach25Brain('high_score').decide(state)
         self.assertNotEqual(action.steer, 0)
+        self.assertEqual(action.reason, 'dodge')
+
+    def test_dodge_picks_side_without_window_cone(self) -> None:
+        # 本车道贴脸锥；左侧邻道窗口内也有锥（y=0.85），右侧干净 → 只能往右
+        state = Mach25State(
+            lane=0.0,
+            hazards=[Hazard(lane=0.0, y=0.80), Hazard(lane=-1.0, y=0.85)],
+            lane_count=5,
+        )
+        action = Mach25Brain('high_score').decide(state)
+        self.assertEqual(action.steer, 1)
+        self.assertEqual(action.reason, 'dodge')
+        self.assertEqual(action.target_lane, 1)
+
+    def test_dodge_both_sides_blocked_picks_smaller_threat(self) -> None:
+        # 两侧都有锥时选「威胁最小」的一侧：左 0.62 < 右 0.88 → 往左（旧版会无脑先试左边/右边）
+        state = Mach25State(
+            lane=0.0,
+            hazards=[Hazard(lane=0.0, y=0.80), Hazard(lane=-1.0, y=0.62), Hazard(lane=1.0, y=0.88)],
+            lane_count=5,
+        )
+        action = Mach25Brain('high_score').decide(state)
+        self.assertEqual(action.steer, -1)
         self.assertEqual(action.reason, 'dodge')
 
     def test_keeps_lane_without_hazards(self) -> None:
@@ -43,7 +70,14 @@ class TestMach25Brain(unittest.TestCase):
         self.assertEqual(action.steer, 1)
         self.assertEqual(action.target_lane, 1)
 
-    def test_invincible_ignores_hazards_and_hunts_clock_not_boost(self) -> None:
+    def test_slow_sign_ignored(self) -> None:
+        # M2：减速牌只记录，不进决策（不为了躲它变道、也不为了吃它变道）
+        state = Mach25State(lane=0.0, hazards=[], items=[TrackItem(kind='slow_sign', lane=1.0, y=0.6)], lane_count=5)
+        action = Mach25Brain('high_score').decide(state)
+        self.assertEqual(action.steer, 0)
+        self.assertEqual(action.reason, 'keep')
+
+    def test_invincible_only_hunts_clock(self) -> None:
         # 无敌期间加速/减速无效，只有时钟仍加时：不应为了加速变道
         state = Mach25State(
             lane=0.0,
@@ -76,31 +110,36 @@ class TestMach25Brain(unittest.TestCase):
         self.assertEqual(action.steer, 1)
         self.assertEqual(action.target_lane, 2)
 
-    def test_immediate_danger_dodges_to_open_adjacent_lane(self) -> None:
+    def test_switch_window_blocks_bad_neighbor_step(self) -> None:
+        # 价值层想走到 lane 2（-2..0 有锥墙），但第一步 lane 1 的换道窗口里有锥（y=0.62）
+        # → 不能踩进 lane 1，改走另一侧 lane -1（窗口干净）
         state = Mach25State(
             lane=0.0,
-            hazards=[Hazard(lane=-2.0, y=0.85), Hazard(lane=-1.0, y=0.85),
-                     Hazard(lane=0.0, y=0.85)],
+            hazards=[Hazard(lane=-2.0, y=0.45), Hazard(lane=-1.0, y=0.45),
+                     Hazard(lane=0.0, y=0.45), Hazard(lane=1.0, y=0.62)],
             lane_count=5,
         )
         action = Mach25Brain('high_score').decide(state)
-        self.assertEqual(action.steer, 1)
-        self.assertEqual(action.reason, 'dodge')
+        self.assertEqual(action.steer, -1)
+        self.assertEqual(action.target_lane, -1)
 
-    def test_tactical_slow_when_dense_and_fast(self) -> None:
-        dense = [Hazard(lane=-2.0, y=y) for y in (0.45, 0.52, 0.60, 0.68, 0.75)]
-        fast = Mach25State(
-            lane=0.0, hazards=dense,
-            items=[TrackItem(kind='slow', lane=1.0, y=0.40)],
-            lane_count=5, speed=1.2,
-        )
-        normal = Mach25State(
-            lane=0.0, hazards=dense,
-            items=[TrackItem(kind='slow', lane=1.0, y=0.40)],
-            lane_count=5, speed=1.0,
-        )
-        self.assertEqual(Mach25Brain('high_score').decide(fast).steer, 1)
-        self.assertEqual(Mach25Brain('high_score').decide(normal).steer, 0)
+    def test_row_reachability_dp(self) -> None:
+        # 同行锥合成行 → 5 道可达性 DP：只回答「能不能过」
+        b = Mach25Brain('high_score')
+        wall = _Event(y=0.60, hazards=[Hazard(lane=x, y=0.60) for x in (-2.0, -1.0, 0.0, 1.0)])
+        self.assertTrue(b.can_survive([wall], 0, -2, 2))
+        self.assertTrue(b.can_survive([wall], 2, -2, 2))
+        self.assertFalse(b.can_survive([wall], -2, -2, 2))
+        self.assertTrue(b.can_survive([], 0, -2, 2))
+        # 第二行全堵死（5 道全锥）→ 谁都过不去
+        full = _Event(y=0.72, hazards=[Hazard(lane=float(x), y=0.72) for x in (-2, -1, 0, 1, 2)])
+        self.assertFalse(b.can_survive([wall, full], 0, -2, 2))
+
+    def test_window_threat(self) -> None:
+        haz = [Hazard(lane=1.0, y=0.62), Hazard(lane=1.0, y=0.40)]
+        self.assertAlmostEqual(Mach25Brain.window_threat(1.0, haz), 0.62)
+        self.assertEqual(Mach25Brain.window_threat(-1.0, haz), 0.0)
+        self.assertEqual(Mach25Brain.window_threat(1.0, [Hazard(lane=1.0, y=0.40)]), 0.0)
 
     def test_boundary_not_exceeded(self) -> None:
         state = Mach25State(lane=2.0, hazards=[Hazard(lane=2.0, y=0.8)], lane_count=5)

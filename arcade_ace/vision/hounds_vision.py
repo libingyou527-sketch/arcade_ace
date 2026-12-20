@@ -387,6 +387,57 @@ class HoundsVision:
         laser_cols = self._detect_laser_cols(board, laser)
         return HoundsRawFrame(board, grid, dog_pos, laser_cols, self._frame_counter)
 
+    def sample_layer_stone(self, rgb: MatLike, grid: list[list[int]] | None = None) -> dict:
+        """0.3.8 H3：只读诊断——用 `HOUNDS_LAYER_STONE_HSV` 复算每格灰蓝「百层石板」占格率并汇总。
+
+        不修改任何阈值、不修改视觉状态；仅在 depth≥100 且 L=0 且 H 满格时由操作层调用一次并记日志，
+        用于判断「百层块被看成 HARD」是否因为阈值（S 下限等）没命中。
+        """
+        out: dict = {'ok': False}
+        try:
+            if rgb is None or getattr(rgb, 'ndim', 0) != 3 or rgb.shape[2] < 3:
+                return out
+            frame_h, frame_w = rgb.shape[:2]
+            geom = self._geom_for(frame_w, frame_h)
+            if geom is None:
+                return out
+            board = geom.board
+            crop = rgb[board.y1:board.y2, board.x1:board.x2]
+            hsv = to_hsv(crop)
+            stone = in_hsv_range(hsv, palette.HOUNDS_LAYER_STONE_HSV)
+            ii_stone = cv2.integral(stone)
+            thr = float(palette.HOUNDS_LAYER_STONE_MIN_FRACTION)
+            sfs: list[float] = []
+            hard_sfs: list[float] = []
+            for idx, (x1, y1, x2, y2) in enumerate(geom.boxes):
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                sf = _integral_frac(ii_stone, x1, y1, x2, y2, float((x2 - x1) * (y2 - y1)))
+                sfs.append(sf)
+                if grid is not None:
+                    r, c = divmod(idx, self.cols)
+                    if 0 <= r < len(grid) and 0 <= c < len(grid[r]) and int(grid[r][c]) == int(HoundCell.HARD):
+                        hard_sfs.append(sf)
+            if sfs:
+                ordered = sorted(sfs)
+                n = len(ordered)
+                out = {
+                    'ok': True,
+                    'threshold': thr,
+                    'n_cells': n,
+                    'max_sf': round(ordered[-1], 3),
+                    'mean_sf': round(sum(ordered) / n, 3),
+                    'p90_sf': round(ordered[int(0.9 * (n - 1))], 3),
+                    'n_ge_thr': sum(1 for v in sfs if v >= thr),
+                    'n_hard': len(hard_sfs),
+                    'hard_max_sf': round(max(hard_sfs), 3) if hard_sfs else 0.0,
+                    'hard_mean_sf': round(sum(hard_sfs) / len(hard_sfs), 3) if hard_sfs else 0.0,
+                    'hard_n_ge_thr': sum(1 for v in hard_sfs if v >= thr),
+                }
+        except Exception:
+            out = {'ok': False}
+        return out
+
     @staticmethod
     def _detect_laser_cols(board: GridBoard, laser_mask: np.ndarray) -> tuple[int, ...]:
         """检测贯穿整个棋盘的竖直激光列（深层关卡机制）。"""

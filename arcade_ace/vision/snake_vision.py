@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 
 import cv2
@@ -22,6 +23,13 @@ from ..games.snake_brain import (
 from .color_utils import find_blobs, in_hsv_range, morph_open, to_hsv
 from .grid_board import GridBoard
 
+# 0.3.8 S3：彩虹无敌态硬超时（实测彩虹约 2.5s）。到点强制退出 invincible（转 inv_uncertain），
+# 不能靠 inv_evidence 恒真无限续；「头在动」从进入彩虹后第 2 帧起判（进入瞬间同格是正常的）。
+INV_MAX_S = 3.0
+INV_STILL_MAX_FRAMES = 2
+# 0.3.8 S2：连续这么多帧没有任何「外推 1 格/2 格」候选 → 允许一次重同步候选（单独计分，不与正常候选混排）
+HEAD_RESYNC_AFTER = 3
+
 
 @dataclass
 class SnakeRawFrame:
@@ -40,6 +48,8 @@ class SnakeRawFrame:
     eyes_detected: bool = False
     # 本帧识别到的玩家蛇身格数（诊断日志用）
     player_cell_count: int = 0
+    # 0.3.8 S2：本帧蛇头来自「重同步候选」（连续多帧无正常候选后单独开出，诊断/日志用）
+    head_resync: bool = False
 
     @property
     def ok(self) -> bool:
@@ -75,6 +85,15 @@ class SnakeVision:
         self._inv_exit: int = 0
         # 食物/道具确认票：同一格连续 N 帧都有食物色才采纳（彩虹蛇身、眼睛高光、浮字只闪一帧）
         self._food_seen: dict[tuple[int, int], int] = {}
+        # 0.3.8 S2：蛇头连续未命中计数 + 重同步次数（诊断）
+        self._head_miss_streak: int = 0
+        self.head_resyncs: int = 0
+        # 0.3.8 S3：彩虹无敌态计时（硬超时 / 蛇头不动 → inv_uncertain）
+        self._inv_since: float = 0.0
+        self._inv_frames: int = 0
+        self._inv_still: int = 0
+        self._inv_uncertain: bool = False
+        self._inv_locked: bool = False
 
     # ------------------------------------------------------------ 棋盘定位
     @staticmethod
@@ -195,7 +214,11 @@ class SnakeVision:
         return cnt >= palette.SNAKE_FOOD_CONFIRM_FRAMES
 
     # ------------------------------------------------------------ 采样
-    def analyze(self, rgb: MatLike, prev_state: SnakeState | None = None) -> SnakeRawFrame:
+    def analyze(self, rgb: MatLike, prev_state: SnakeState | None = None,
+                move_only: bool = False) -> SnakeRawFrame:
+        """0.3.8 S1/S2：`move_only=True`（门控失步/stale 后的兜底帧）时只接受「移动候选」——
+        直接排除与 prev 蛇头同格的候选，外推一致（前 1~2 格 / 90° 转向 1 格）优先；连续
+        HEAD_RESYNC_AFTER 帧都没有正常候选时，才单独开一次「重同步候选」兜底（不与正常候选混排）。"""
         self._frame_counter += 1
         if rgb is None or getattr(rgb, 'ndim', 0) != 3 or rgb.shape[2] < 3:
             return SnakeRawFrame(None, [], self._frame_counter)
@@ -273,9 +296,22 @@ class SnakeVision:
 
         # 定位蛇头：双眼/单眼共用同一份白色掩码连通域，避免重复计算
         eyes = self._eye_blobs_from_mask(eye_mask, board)
-        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes)
+        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes, move_only=move_only)
         if obs is None:
-            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state, eyes=eyes)
+            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state, eyes=eyes, move_only=move_only)
+        resync = False
+        if obs is None and prev_state is not None:
+            # 0.3.8 S2：连续 HEAD_RESYNC_AFTER 帧无任何正常候选 → 允许一次重同步候选（单独计分）
+            self._head_miss_streak += 1
+            if self._head_miss_streak >= HEAD_RESYNC_AFTER:
+                obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes,
+                                                move_only=False, resync=True)
+                if obs is not None:
+                    resync = True
+                    self.head_resyncs += 1
+                    self._head_miss_streak = 0
+        elif obs is not None:
+            self._head_miss_streak = 0
         if obs is None and prev_state is None:
             obs = self._fallback_initial_head(hsv_crop, player_mask, board, labels, bx1, by1)
 
@@ -288,6 +324,7 @@ class SnakeVision:
             head_dir=obs.direction if obs is not None else None,
             eyes_detected=bool(obs is not None and obs.by_eyes),
             player_cell_count=player_count,
+            head_resync=resync,
         )
 
     # ------------------------------------------------------------ 眼睛/蛇头检测
@@ -330,7 +367,8 @@ class SnakeVision:
 
     def _detect_head_by_eyes(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
                              prev_state: SnakeState | None,
-                             eyes: list[tuple[float, float, int]] | None = None) -> _HeadObs | None:
+                             eyes: list[tuple[float, float, int]] | None = None,
+                             move_only: bool = False, resync: bool = False) -> _HeadObs | None:
         if eyes is None:
             eyes = self._eye_blobs(rgb, board)
         if len(eyes) < 2:
@@ -339,6 +377,9 @@ class SnakeVision:
         gap_min = palette.SNAKE_EYE_GAP_MIN_RATIO
         gap_max = palette.SNAKE_EYE_GAP_MAX_RATIO
         prev_cell = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
+        # 0.3.8 S2：罚分改「距预期格」（沿旧朝向 1~2 格 + 90° 转向 1 格）；move_only 时排除同格假头
+        expected = _expected_cells(prev_state) if prev_state is not None else []
+        resync_max_dist = max(3, len(prev_state.player_body)) if (resync and prev_state is not None) else 0
         best_score = -1e18
         best: _HeadObs | None = None
         for i in range(len(eyes)):
@@ -361,12 +402,20 @@ class SnakeVision:
                 row = _round_half_up(gy)
                 if not board.in_bounds(row, col):
                     continue
+                if move_only and prev_cell is not None and (row, col) == prev_cell:
+                    continue  # 0.3.8 S1/S2：失步兜底只接受移动候选，绝不落回同格假头
+                if resync and prev_cell is not None:
+                    if abs(row - prev_cell[0]) + abs(col - prev_cell[1]) > resync_max_dist:
+                        continue  # 重同步候选：离 tracked 蛇头太远的不要（长度合理约束）
                 if labels[row][col] not in ('PLAYER', 'SOLID'):
                     continue
                 head_label = labels[row][col]
                 include_solid = head_label == 'SOLID'
                 body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
-                if include_solid:
+                if resync:
+                    if body_nbrs < 1:
+                        continue  # 重同步候选：必须与蛇身连通
+                elif include_solid:
                     if body_nbrs < 1:
                         continue
                 elif body_nbrs != 1:
@@ -383,7 +432,10 @@ class SnakeVision:
                     px, py = gx, gy
 
                 score = min(a_area, b_area) * 0.01 - minor * 8.0
-                if prev_cell is not None:
+                if expected:
+                    d_exp = min(abs(row - er) + abs(col - ec) for er, ec in expected)
+                    score -= d_exp * 1.5
+                elif prev_cell is not None:
                     score -= (abs(row - prev_cell[0]) + abs(col - prev_cell[1])) * 1.5
                 if prev_state is not None and prev_state.direction == direction:
                     score += 0.35
@@ -394,7 +446,8 @@ class SnakeVision:
 
     def _detect_head_by_single_eye(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
                                    prev_state: SnakeState | None,
-                                   eyes: list[tuple[float, float, int]] | None = None) -> _HeadObs | None:
+                                   eyes: list[tuple[float, float, int]] | None = None,
+                                   move_only: bool = False) -> _HeadObs | None:
         """一帧只识别到一只眼睛（另一只被描边/特效遮挡）时的兜底。"""
         if eyes is None:
             eyes = self._eye_blobs(rgb, board)
@@ -402,6 +455,7 @@ class SnakeVision:
             return None
         cell_w, cell_h = board.cell_w, board.cell_h
         prev_cell = prev_state.player_body[0] if (prev_state is not None and prev_state.player_body) else None
+        expected = _expected_cells(prev_state) if prev_state is not None else []
         best_score = -1e18
         best: _HeadObs | None = None
         for ex, ey, area in eyes:
@@ -410,6 +464,8 @@ class SnakeVision:
             col = _round_half_up(gx)
             row = _round_half_up(gy)
             if not board.in_bounds(row, col):
+                continue
+            if move_only and prev_cell is not None and (row, col) == prev_cell:
                 continue
             if labels[row][col] not in ('PLAYER', 'SOLID'):
                 continue
@@ -425,7 +481,9 @@ class SnakeVision:
             if direction is None:
                 continue
             score = area * 0.01
-            if prev_cell is not None:
+            if expected:
+                score -= min(abs(row - er) + abs(col - ec) for er, ec in expected) * 1.5
+            elif prev_cell is not None:
                 score -= (abs(row - prev_cell[0]) + abs(col - prev_cell[1])) * 1.5
             if prev_state is not None and prev_state.direction == direction:
                 score += 0.35
@@ -474,9 +532,17 @@ class SnakeVision:
         self._inv_enter = 0
         self._inv_exit = 0
         self._food_seen.clear()
+        self._head_miss_streak = 0
+        self.head_resyncs = 0
+        self._inv_since = 0.0
+        self._inv_frames = 0
+        self._inv_still = 0
+        self._inv_uncertain = False
+        self._inv_locked = False
 
     # ------------------------------------------------------------ 状态构建
-    def build_state(self, raw: SnakeRawFrame, prev_state: SnakeState | None = None) -> SnakeState | None:
+    def build_state(self, raw: SnakeRawFrame, prev_state: SnakeState | None = None,
+                    now: float | None = None) -> SnakeState | None:
         """把采样帧转成策略层需要的 SnakeState；玩家蛇不可识别时返回 None。"""
         if not raw.ok or raw.board is None:
             return None
@@ -533,6 +599,34 @@ class SnakeVision:
         elif self._inv_on and self._inv_exit >= 3:
             self._inv_on = False
         generic_mode = self._inv_on or inv_evidence
+
+        # 0.3.8 S3：彩虹硬超时（实测 ~2.5s，上限 3.0s）+「头在动」判据（从进入彩虹后第 2 帧起判）。
+        # 超时或连续 INV_STILL_MAX_FRAMES 帧蛇头同格 → inv_uncertain=True：不再当无敌态处理（操作层也不发转向）。
+        now_f = float(now) if now is not None else time.monotonic()
+        if generic_mode:
+            if self._inv_since <= 0:
+                self._inv_since = now_f
+                self._inv_frames = 0
+                self._inv_still = 0
+            self._inv_frames += 1
+            if self._inv_frames >= 2 and prev_head is not None and head == prev_head:
+                self._inv_still += 1
+            else:
+                self._inv_still = 0
+            if self._inv_still >= INV_STILL_MAX_FRAMES:
+                self._inv_uncertain = True
+            if (now_f - self._inv_since) >= INV_MAX_S:
+                self._inv_uncertain = True
+                self._inv_on = False
+                self._inv_locked = True
+        else:
+            self._inv_still = 0
+            if self._inv_exit >= 3:
+                self._inv_locked = False
+                self._inv_uncertain = False
+                self._inv_since = 0.0
+                self._inv_frames = 0
+        invincible = bool(generic_mode and not self._inv_uncertain)
 
         # 朝向：眼睛检测给出的朝向优先
         direction: int | None = raw.head_dir
@@ -612,14 +706,18 @@ class SnakeVision:
         # 保证长度/占格不被低估（低估会让策略以为空间很宽裕，从而撞上自己身体）。
         # 0.3.6：阈值从「短 2 格以上」收紧为「只要变短就推算」——真机日志长度 5→6→5→6→3→4→6→7→6→4
         # 逐帧 −1 抖动会一路缩水（每帧都差 1 格，永远触发不了旧阈值），网格里身体格缺一块 → 撞自己。
+        # 0.3.8 S5：彩虹态（generic_mode）trace 断了就断，绝不再 `_dead_reckon` 拼散点蛇身 → body_reliable=False。
+        body_reliable = True
         if prev_state is not None and prev_state.player_body:
             prev_body = prev_state.player_body
             if len(body) < len(prev_body):
-                body = _dead_reckon(prev_body, head)
+                if generic_mode:
+                    body_reliable = False
+                else:
+                    body = _dead_reckon(prev_body, head)
             elif len(body) > len(prev_body) + 1:
                 body = body[:len(prev_body) + 1]
         player_cells = set(body)
-        invincible = bool(generic_mode)
 
         grid = [[CELL_EMPTY] * board.cols for _ in range(board.rows)]
         for r in range(board.rows):
@@ -650,6 +748,8 @@ class SnakeVision:
             length=max(1, len(body)),
             frame_id=raw.frame_id,
             head_pos=(float(head_pos[0]), float(head_pos[1])),
+            body_reliable=body_reliable,
+            inv_uncertain=bool(self._inv_uncertain),
         )
 
     @staticmethod
@@ -672,6 +772,22 @@ class SnakeVision:
 
 def _round_half_up(v: float) -> int:
     return int(math.floor(v + 0.5))
+
+
+def _expected_cells(prev_state: SnakeState | None) -> list[tuple[int, int]]:
+    """0.3.8 S2：按上一帧蛇头/朝向外推的「预期格」：沿朝向 1~2 格 + 左右 90° 转向 1 格。"""
+    if prev_state is None or not prev_state.player_body:
+        return []
+    hr, hc = prev_state.player_body[0]
+    d = int(prev_state.direction)
+    out: list[tuple[int, int]] = []
+    dr, dc = DIR_VEC[d]
+    out.append((hr + dr, hc + dc))
+    out.append((hr + dr * 2, hc + dc * 2))
+    for nd in ((d + 1) % 4, (d + 3) % 4):
+        dr, dc = DIR_VEC[nd]
+        out.append((hr + dr, hc + dc))
+    return out
 
 
 def _dead_reckon(prev_body: list[tuple[int, int]], head: tuple[int, int]) -> list[tuple[int, int]]:

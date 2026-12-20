@@ -29,6 +29,7 @@ from zzz_od.operation.zzz_operation import ZOperation
 from .. import const
 from ..core.input_driver import DEFAULT_ESC_PRESS_TIME, press_key_sustained
 from ..data import games as game_data
+from ..data import palette
 from ..games.base import find_word_pos, ocr_words_with_pos
 from ..screens import ensure_screens
 from .leave_round import LeaveRoundOperation
@@ -58,6 +59,11 @@ _ROUND_SCREEN_HINTS: tuple[str, ...] = (
 # 25 马赫车辆解锁账本：车名 → 是否可开局。靠「按 J 后是否出现比赛倒计时」行为验证写账，
 # 只在本进程内有效（OCR 读锁定说明不可靠，这是唯一骗不过去的判据）。
 _VEHICLE_LOCKED: dict[str, bool] = {}
+# 0.3.8 M4：按 J 后等待比赛 HUD 的最长时间（录屏实测 按 J → HUD 出现 ≈4.5s，旧值 2.4s 必然误判未解锁）；
+# 首次遍历 5 辆建账本的总时间上限 25s。
+_MACH25_CONFIRM_WAIT_S = 7.0
+_MACH25_PROBE_TOTAL_S = 25.0
+_MACH25_PROBE_MAX_VEHICLES = 5
 
 
 class EnterArcadeGameOperation(ZOperation):
@@ -365,19 +371,33 @@ class EnterArcadeGameOperation(ZOperation):
 
     # ------------------------------------------------------------ 开始游戏
     def _race_started_now(self) -> bool:
-        """25 马赫「真的进比赛了吗」：左上角出现倒计时数字才算。
+        """25 马赫「真的进比赛了吗」：顶部中央「SS'CC」倒计时 或 左上「KM/H <速度>」HUD 出现。
 
-        选车页这一块只有返回箭头（没有数字），所以这是最便宜也最可靠的判据；
-        不看「页面还是不是准备页」，因为加载过场/黑屏也会被识别成非准备页。
+        选车页这两块都没有比赛 HUD（中央是 MACH 25 大 Logo，OCR 最多读出 2 位数字 "25"，
+        所以倒计时只认 4 位 `SS'CC`，不再认 1~3 位数字，避免把 Logo 当倒计时）。
         """
         screen = self.screenshot()
         if screen is None:
             return False
+        return self._race_hud_now(screen)
+
+    def _race_hud_now(self, screen: Any) -> bool:
         h, w = screen.shape[:2]
-        roi = (int(w * 0.01), int(h * 0.01), int(w * 0.34), int(h * 0.22))
+        # ① 顶部中央「SS'CC」倒计时：4 位数字（前两位 00–99 秒）
+        tr = palette.MACH25_HUD_TIME_ROI
+        roi = (int(w * tr[0]), int(h * tr[1]), int(w * tr[2]), int(h * tr[3]))
         for text, _, _ in ocr_words_with_pos(self.ctx, screen, roi):
             digits = ''.join(ch for ch in text if ch.isdigit())
-            if 1 <= len(digits) <= 3 and 0 <= int(digits) <= 180:
+            if len(digits) == 4 and 0 <= int(digits[:2]) <= 99:
+                return True
+        # ② 左上「KM/H <速度>」：认 KM/H 字样或 100–700 的三位速度值
+        sr = palette.MACH25_HUD_SPEED_ROI
+        sroi = (int(w * sr[0]), int(h * sr[1]), int(w * sr[2]), int(h * sr[3]))
+        for text, _, _ in ocr_words_with_pos(self.ctx, screen, sroi):
+            if 'KM' in text.upper():
+                return True
+            digits = ''.join(ch for ch in text if ch.isdigit())
+            if 2 <= len(digits) <= 3 and 100 <= int(digits) <= 700:
                 return True
         return False
 
@@ -396,14 +416,24 @@ class EnterArcadeGameOperation(ZOperation):
             log.info('25马赫：选车页按配置切换 %d 次（选择困难症）', desired)
 
         limit = max(6, desired + 2)
+        # 0.3.8 M4：单辆按 J 最多等 7s（视频实测 按 J→HUD ≈4.5s），首次遍历最多 5 辆、总预算 ≤25s；
+        # 中途任何一次「倒计时/HUD 出现」立即进比赛；账本读不到车名不阻塞；7s 内既无倒计时也无 HUD 才判未解锁。
+        budget_end = time.time() + _MACH25_PROBE_TOTAL_S
+        probed = 0
         for tries in range(1, limit + 1):
+            if probed >= _MACH25_PROBE_MAX_VEHICLES or time.time() >= budget_end - 1.0:
+                log.warning('25马赫：车辆遍历预算用完（已试 %d 辆 / %.0fs 上限），停止继续试车',
+                            probed, _MACH25_PROBE_TOTAL_S)
+                break
             label = self._mach25_vehicle_label()
             if label is not None and _VEHICLE_LOCKED.get(label) and tries < limit:
                 log.info('25马赫：车辆「%s」账本记录为未解锁，跳过', label)
                 self._tap_vehicle_key()
                 time.sleep(0.34)
                 continue
-            if self._mach25_press_confirm():
+            probed += 1
+            remain = max(1.5, min(_MACH25_CONFIRM_WAIT_S, budget_end - time.time()))
+            if self._mach25_press_confirm(timeout=remain):
                 if label is not None:
                     _VEHICLE_LOCKED[label] = False
                 log.info('25马赫：车辆「%s」可用，已进入比赛（第 %d 次尝试）',
@@ -411,8 +441,8 @@ class EnterArcadeGameOperation(ZOperation):
                 return True
             if label is not None:
                 _VEHICLE_LOCKED[label] = True
-            log.info('25马赫：车辆「%s」按 J 后 2.4s 内无倒计时 → 判为未解锁，换下一辆（第 %d 次）',
-                     label or '未识别名称', tries)
+            log.info('25马赫：车辆「%s」按 J 后 %.1fs 内无倒计时也无 HUD → 判为未解锁，换下一辆（第 %d 次）',
+                     label or '未识别名称', _MACH25_CONFIRM_WAIT_S, tries)
             if tries < limit:
                 self._tap_vehicle_key()
                 time.sleep(0.42)
@@ -420,34 +450,38 @@ class EnterArcadeGameOperation(ZOperation):
         return False
 
     def _mach25_vehicle_label(self) -> str | None:
-        """尽力读出车辆名用于解锁账本；读不到就返回 None（不写账本，避免错记）。"""
+        """尽力读出车辆名用于解锁账本；读不到就返回 None（不写账本，避免错记，且绝不阻塞流程）。
+
+        0.3.8 M4：车名横幅在 y≈0.44–0.54（视频实测「涡喷出租车」在 0.486；下方 0.55–0.58 是车辆说明
+        「有20秒额外的行驶时间」，旧 ROI 0.55–0.92 读到的是说明而不是车名）。
+        """
         screen = self.screenshot()
         if screen is None:
             return None
         words = ocr_words_with_pos(self.ctx, screen)
         h = screen.shape[0]
-        # 车名一般在画面下半部的中间横幅上；取该带内最长的中文词
         cand = [(t, y) for t, _, y in words
-                if 0.55 * h <= y <= 0.92 * h and 2 <= len(t) <= 12
+                if 0.44 * h <= y <= 0.54 * h and 2 <= len(t) <= 12
                 and all('\u4e00' <= ch <= '\u9fff' for ch in t)]
         if not cand:
             return None
         cand.sort(key=lambda item: len(item[0]), reverse=True)
         return cand[0][0]
 
-    def _mach25_press_confirm(self) -> bool:
+    def _mach25_press_confirm(self, timeout: float = _MACH25_CONFIRM_WAIT_S) -> bool:
         key = str(getattr(self.config, 'key_attack', 'j') or 'j')
         try:
             press_key_sustained(self.ctx.controller, key, 0.06)
         except Exception:
             log.error('25马赫：按确认键 %r 失败', key, exc_info=True)
             return False
-        log.info('25马赫：选车页按确认键 %s', key)
-        deadline = time.time() + 2.4
+        log.info('25马赫：选车页按确认键 %s（最多等 %.1fs 看倒计时/HUD）', key, timeout)
+        started = time.time()
+        deadline = started + timeout
         while time.time() < deadline:
             time.sleep(0.35)
             if self._race_started_now():
-                log.info('25马赫：左上角倒计时出现，确认已进入比赛')
+                log.info('25马赫：倒计时/HUD 出现（%.1fs），确认已进入比赛', time.time() - started)
                 time.sleep(0.5)
                 return True
         return False

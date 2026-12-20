@@ -1,4 +1,10 @@
-"""25马赫 操作：透视觉障碍解析 + 车道状态机 + 限频 HUD/结算 OCR。"""
+"""25马赫 操作：车锚视觉 + 紫屏/无敌判决 + 车道状态机 + 限频 HUD/结算 OCR。
+
+0.3.8 M2/M3/M5 重写：
+- 视觉 `analyze(screen, lane=self._lane)` 用「车尾蓝焰锚点」换算车道，车道坐标 = 绝对车道号；
+- 无敌判决 = 紫屏（中心主色紫）+ 速度 OCR≈598 双条件，速度 OCR 失败时不判无敌；
+- 结算：中心面板 ROI 每 0.8s OCR，连续 2 次命中 END_WORDS 才结束；`time_left ≤ 0` 也走结束；240s 兜底保留。
+"""
 
 from __future__ import annotations
 
@@ -23,11 +29,14 @@ from .mach25_brain import Mach25Action, Mach25Brain, Mach25State
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
-END_WORDS: tuple[str, ...] = ('再来一次', '重新开始', '本局得分', '挑战结束', '最高分', '游戏结束', '本局成绩', '再来一局')
-_HUD_SCORE_ROI = (0.66, 0.01, 1.00, 0.16)
-_HUD_TIME_ROI = (0.01, 0.01, 0.34, 0.22)
+END_WORDS: tuple[str, ...] = tuple(palette.MACH25_END_WORDS)
+_HUD_SPEED_ROI = palette.MACH25_HUD_SPEED_ROI
+_HUD_TIME_ROI = palette.MACH25_HUD_TIME_ROI
+_HUD_SCORE_ROI = palette.MACH25_HUD_SCORE_ROI
+_END_PANEL_ROI = palette.MACH25_END_PANEL_ROI
 _HUD_INTERVAL_S = float(palette.MACH25_HUD_OCR_INTERVAL_S)
-_END_OCR_INTERVAL_S = 1.0
+_END_OCR_INTERVAL_S = float(palette.MACH25_END_OCR_INTERVAL_S)
+_END_HITS_REQUIRED = int(palette.MACH25_END_HITS_REQUIRED)
 _STATIC_DIFF_THRESHOLD = 1.6
 _STATIC_HOLD_SECONDS = 1.1
 
@@ -59,16 +68,20 @@ class Mach25Op(BaseArcadeGameOp):
 
         self._last_hud_at: float = -1e9
         self._time_left: float | None = None
+        self._speed_kmh: int | None = None
+        self._speed_kmh_at: float = -1e9      # 上一次成功读到速度的时刻（读数过期即视为 OCR 失败 → 不判无敌）
         self._score: int = 0
         # 从道具驶过车头（y 接近底部且同车道）粗略估计车速与时钟计数，供多步策略运营使用
         self._speed_est: float = 1.0
         self._speed_until: float = 0.0
         self._clocks_collected: int = 0
         self._last_pickup_at: dict[str, float] = {}
+        self._invincible: bool = False
 
         self._prev_gray: np.ndarray | None = None
         self._static_since: float = 0.0
         self._last_end_ocr_at: float = -1e9
+        self._end_hits: int = 0
         self._debug_saved: bool = False
         self._finished: bool = False
         # 诊断：旧版全程零日志，无法区分「没识别到锥」和「识别到但没发键」，真机表现为小车不动
@@ -77,7 +90,7 @@ class Mach25Op(BaseArcadeGameOp):
         self._last_steer_reason: str = ''
         self._nohazard_since: float = 0.0
         self._nohazard_saved: bool = False
-        # 开局门禁：只有确认「比赛已开始」（左上角出现倒计时数字）之后才允许发方向键。
+        # 开局门禁：只有确认「比赛已开始」（倒计时/KM/H HUD 出现）之后才允许发方向键。
         # 真机事故：还停在选车界面时就开始空转，左右键把车一辆辆换过去，日志里看到一堆假锥。
         self._race_ready: bool = False
         self._last_gate_ocr_at: float = -1e9
@@ -111,7 +124,14 @@ class Mach25Op(BaseArcadeGameOp):
             if gate == 'wait':
                 return self.tick_wait()
 
-        raw = self.vision.analyze(screen)
+        # 限频 HUD OCR（放在决策之前：无敌判决要用到上一拍读到的速度）
+        if now - self._last_hud_at >= _HUD_INTERVAL_S:
+            self._last_hud_at = now
+            self._update_hud(screen)
+            if self._time_left is not None and self._time_left <= 0:
+                return self.finish(True, 'time_up', score=self._score)
+
+        raw = self.vision.analyze(screen, lane=self._lane)
         self._frames_total += 1
         if not raw.ok:
             if self._frames_total in (1, 30) or self._frames_total % 300 == 0:
@@ -119,11 +139,24 @@ class Mach25Op(BaseArcadeGameOp):
                             screen.shape[1], screen.shape[0])
         self._observe_pickups(raw, now)
 
+        # M2：无敌 = 紫屏（中心主色紫）+ 速度 OCR≈598 双条件；速度没读到（None）/ 读数已过期一律不判无敌
+        speed_fresh = (self._speed_kmh is not None
+                       and (now - self._speed_kmh_at) <= _HUD_INTERVAL_S * 2.6)
+        invincible = bool(raw.purple_screen and speed_fresh
+                          and abs(int(self._speed_kmh) - int(palette.MACH25_INV_SPEED_KMH))
+                          <= int(palette.MACH25_INV_SPEED_TOL))
+        if invincible != self._invincible:
+            self._invincible = invincible
+            if invincible:
+                self._clocks_collected = 0
+            log.info('25马赫：%s无敌（紫屏=%s 速度=%s KM/H，车锚=%.3f）',
+                     '进入' if invincible else '退出', raw.purple_screen, self._speed_kmh, raw.car_x)
+
         state = Mach25State(
             lane=self._lane,
             hazards=raw.hazards,
             items=raw.items,
-            invincible=False,
+            invincible=invincible,
             time_left=self._time_left,
             score=self._score,
             lane_count=self.lane_count,
@@ -132,32 +165,46 @@ class Mach25Op(BaseArcadeGameOp):
             clocks_collected=self._clocks_collected,
         )
         action = self.brain.decide(state)
-        safety = self._safety_steer(raw)
+        safety = self._safety_steer(raw, invincible)
         if safety != 0:
             # 保命优先：动态规划有时会为了后续收益留在原车道，但锥已经贴脸时先躲再说
             action = Mach25Action(safety, 'safety_dodge', None)
         self._apply_steer(action.steer)
-        self._diagnose(screen, raw, action, now)
+        self._diagnose(screen, raw, action, now, invincible)
 
-        # 限频 HUD OCR
-        if now - self._last_hud_at >= _HUD_INTERVAL_S:
-            self._last_hud_at = now
-            self._update_hud(screen)
-            if self._time_left is not None and self._time_left <= 0:
-                return self.finish(True, 'time_up', score=self._score)
-
-        # 静止画面检测（撞锥/结算后画面基本不再滚动）
-        if self._check_static(screen, now) and now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S:
+        # M5：结算面板 —— 中心 ROI 每 0.8s OCR，连续 2 次命中 END_WORDS 才判结束
+        if now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S:
             self._last_end_ocr_at = now
-            words = ocr_words_with_pos(self.ctx, screen)
-            texts = [t for t, _, _ in words]
-            if any(kw in t for kw in END_WORDS for t in texts):
-                score = max(self._score, self._extract_score(words))
-                return self.finish(True, 'ended', score=score)
+            end = self._check_end_panel(screen)
+            if end is not None:
+                return end
 
         if self.timed_out():
             return self.finish(True, 'timeout', score=self._score)
         return self.tick_wait()
+
+    # ------------------------------------------------------------ 结算面板
+    def _check_end_panel(self, screen: Any) -> OperationRoundResult | None:
+        h, w = screen.shape[:2]
+        try:
+            words = ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _END_PANEL_ROI))
+        except Exception:
+            return None
+        hits = [t for t, _, _ in words if any(kw in t for kw in END_WORDS)]
+        if not hits:
+            self._end_hits = 0
+            return None
+        self._end_hits += 1
+        if self._end_hits < _END_HITS_REQUIRED:
+            return None
+        score = max(self._score, self._extract_score(words))
+        save_debug_frame(self.ctx, screen, 'mach25_end')
+        log.info('25马赫：识别到结算画面（%s），本局结束；得分 %d', '／'.join(hits)[:60], score)
+        return self.finish(True, 'ended', score=score)
+
+    @staticmethod
+    def _roi(w: int, h: int, rel: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
+        return int(w * rel[0]), int(h * rel[1]), int(w * rel[2]), int(h * rel[3])
 
     def _observe_pickups(self, raw: Any, now: float) -> None:
         """道具驶过车头（y≥0.86 且同车道）时估计拾取效果，仅用于策略调权。"""
@@ -172,7 +219,7 @@ class Mach25Op(BaseArcadeGameOp):
                 if it.kind == 'boost':
                     self._speed_est = 1.25
                     self._speed_until = now + 5.0
-                elif it.kind == 'slow':
+                elif it.kind in ('slow', 'slow_sign'):
                     self._speed_est = 0.85
                     self._speed_until = now + 3.5
                 elif it.kind == 'clock':
@@ -187,16 +234,17 @@ class Mach25Op(BaseArcadeGameOp):
         """确认「真的在比赛里」；没确认前不发任何方向键，只在静止画面按确认键。
 
         返回 'ready'（已进入比赛）/ 'wait'（继续等）/ 'abort'（超时，结束本局）。
-        判定依据：左上角 HUD 出现倒计时数字（选车界面这一块只有返回箭头，没有数字）。
+        判定依据：顶部中央出现「SS'CC」倒计时，或左上出现「KM/H <速度>」（选车界面这两块都没有数字）。
         """
         if now - self._last_gate_ocr_at >= 0.6:
             self._last_gate_ocr_at = now
             self._update_hud(screen)
-        if self._time_left is not None:
+        if self._time_left is not None or self._speed_kmh is not None:
             self._race_ready = True
             self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
             self._static_since = 0.0
-            log.info('25马赫：确认进入比赛（剩余时间 %s），车道重置为 %d', self._time_left, round(self._lane))
+            log.info('25马赫：确认进入比赛（剩余时间 %s，速度 %s KM/H），车道重置为 %d',
+                     self._time_left, self._speed_kmh, round(self._lane))
             if bool(getattr(self.config, 'debug_save_frames', False)):
                 save_debug_frame(self.ctx, screen, 'mach25_race')
             return 'ready'
@@ -204,19 +252,19 @@ class Mach25Op(BaseArcadeGameOp):
         # 兜底：倒计时 OCR 没读到，但画面已经在滚动且能识别到尖锥 —— 这就是比赛画面。
         # （选车页是纯静止的，绝不会滚动；否则一旦本机 HUD 字体对不上就会白白 abort）
         if self.elapsed() >= 2.5 and not self._check_static(screen, now):
-            probe = self.vision.analyze(screen)
+            probe = self.vision.analyze(screen, lane=self._lane)
             if probe.ok and len(probe.hazards) >= 1:
                 self._race_ready = True
                 self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
                 self._static_since = 0.0
-                log.info('25马赫：未读到倒计时，但画面滚动且识别到 %d 个尖锥 → 判定已进入比赛',
+                log.info('25马赫：未读到 HUD，但画面滚动且识别到 %d 个尖锥 → 判定已进入比赛',
                          len(probe.hazards))
                 if bool(getattr(self.config, 'debug_save_frames', False)):
                     save_debug_frame(self.ctx, screen, 'mach25_race')
                 return 'ready'
 
         if self.elapsed() >= float(palette.MACH25_GATE_TIMEOUT_S):
-            log.warning('25马赫：%.0fs 内没有确认到比赛画面（左上角无倒计时），退出本局。'
+            log.warning('25马赫：%.0fs 内没有确认到比赛画面（无倒计时/无 KM/H），退出本局。'
                         '常见原因：还停在选车界面、确认键不是 J，或分辨率变化导致 HUD 区域对不上',
                         self.elapsed())
             return 'abort'
@@ -233,23 +281,30 @@ class Mach25Op(BaseArcadeGameOp):
         return 'wait'
 
     # ------------------------------------------------------------ 保命闪避
-    def _safety_steer(self, raw: Any) -> int:
-        """最近锥已经贴到本车道时无条件闪到相邻安全车道（不依赖动态规划是否愿意动）。"""
+    def _safety_steer(self, raw: Any, invincible: bool = False) -> int:
+        """最近锥已经贴到本车道时无条件闪到相邻车道（M3：查目标邻道换道窗口；两侧都有威胁选威胁最小）。"""
+        if invincible:
+            return 0
         near = [h for h in raw.hazards
                 if abs(float(h.lane) - self._lane) < 0.6 and float(h.y) >= 0.55]
         if not near:
             return 0
+        cur_t = max(float(h.y) for h in near)
+        cands: list[tuple[float, int]] = []
         for cand in (self._lane - 1, self._lane + 1):
             if cand < self._lo or cand > self._hi:
                 continue
-            blocked = any(abs(float(h.lane) - cand) < 0.6 and float(h.y) >= 0.55
-                          for h in raw.hazards)
-            if not blocked:
-                return -1 if cand < self._lane else 1
+            cands.append((Mach25Brain.window_threat(cand, list(raw.hazards)), cand))
+        if not cands:
+            return 0
+        cands.sort()
+        wt, lane = cands[0]
+        if wt <= 0.0 or wt < cur_t:
+            return -1 if lane < self._lane else 1
         return 0
 
     # ------------------------------------------------------------ 诊断
-    def _diagnose(self, screen: Any, raw: Any, action: Any, now: float) -> None:
+    def _diagnose(self, screen: Any, raw: Any, action: Any, now: float, invincible: bool) -> None:
         """可观测性：首帧存图 + 每 2s 一条状态 + 动作变化即时打日志 + 长时间无锥告警。"""
         if not self._debug_saved:
             self._debug_saved = True
@@ -261,7 +316,7 @@ class Mach25Op(BaseArcadeGameOp):
                      round(self._lane) + action.steer, len(raw.hazards))
         self._last_steer_reason = action.reason if action.steer != 0 else ''
 
-        if not raw.hazards:
+        if not raw.hazards and not raw.purple_screen:
             if self._nohazard_since <= 0:
                 self._nohazard_since = now
             elif not self._nohazard_saved and now - self._nohazard_since >= 4.0:
@@ -276,14 +331,16 @@ class Mach25Op(BaseArcadeGameOp):
         if now - self._last_diag_at >= 2.0:
             self._last_diag_at = now
             near = max(raw.hazards, key=lambda h: h.y) if raw.hazards else None
+            extra = ''
             if near is not None:
-                log.info('25马赫：状态 车道=%d 尖锥=%d 道具=%d 最近锥=(车道%.1f y=%.2f) 动作=%s%s 车速×%.2f',
-                         round(self._lane), len(raw.hazards), len(raw.items),
-                         near.lane, near.y, action.reason, f'{action.steer:+d}' if action.steer else '',
-                         self._speed_est)
-            else:
-                log.info('25马赫：状态 车道=%d 无尖锥 道具=%d 动作=%s 车速×%.2f',
-                         round(self._lane), len(raw.items), action.reason, self._speed_est)
+                extra = f' 最近锥=(车道{near.lane:.1f} y={near.y:.2f})'
+            slow_signs = sum(1 for it in raw.items if getattr(it, 'kind', '') == 'slow_sign')
+            log.info('25马赫：状态 车道=%d 尖锥=%d 道具=%d%s 动作=%s%s 车速×%.2f KM/H=%s 车锚=%.3f%s%s',
+                     round(self._lane), len(raw.hazards), len(raw.items), extra,
+                     action.reason, f'{action.steer:+d}' if action.steer else '',
+                     self._speed_est, self._speed_kmh, raw.car_x,
+                     f' 减速牌={slow_signs}' if slow_signs else '',
+                     ' 无敌' if invincible else '')
 
     # ------------------------------------------------------------ 转向
     def _apply_steer(self, steer: int) -> None:
@@ -307,9 +364,7 @@ class Mach25Op(BaseArcadeGameOp):
     def _update_hud(self, screen: Any) -> None:
         h, w = screen.shape[:2]
         # 分数（右上）
-        score_roi = (int(w * _HUD_SCORE_ROI[0]), int(h * _HUD_SCORE_ROI[1]),
-                     int(w * _HUD_SCORE_ROI[2]), int(h * _HUD_SCORE_ROI[3]))
-        score_words = ocr_words_with_pos(self.ctx, screen, score_roi)
+        score_words = ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_SCORE_ROI))
         best_score = self._score
         for text, _, _ in score_words:
             val = parse_score_text(text)
@@ -317,15 +372,37 @@ class Mach25Op(BaseArcadeGameOp):
                 best_score = val
         self._score = best_score
 
-        # 剩余时间（左上）：取 0~120 之间的数字
-        time_roi = (int(w * _HUD_TIME_ROI[0]), int(h * _HUD_TIME_ROI[1]),
-                    int(w * _HUD_TIME_ROI[2]), int(h * _HUD_TIME_ROI[3]))
-        time_words = ocr_words_with_pos(self.ctx, screen, time_roi)
-        for text, _, _ in time_words:
-            val = parse_score_text(text)
-            if val is not None and 0 <= val <= 180:
-                self._time_left = float(val)
+        # 速度（左上 KM/H <速度>）：M2 无敌双条件之一
+        for text, _, _ in ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_SPEED_ROI)):
+            digits = ''.join(ch for ch in text if ch.isdigit())
+            if 2 <= len(digits) <= 3:
+                val = int(digits)
+                if 100 <= val <= 700:
+                    self._speed_kmh = val
+                    self._speed_kmh_at = time.time()
+                    break
+
+        # 剩余时间（顶部中央「SS'CC」倒计时）
+        for text, _, _ in ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_TIME_ROI)):
+            val = self._parse_race_time(text)
+            if val is not None:
+                self._time_left = val
                 break
+
+    @staticmethod
+    def _parse_race_time(text: str) -> float | None:
+        """顶部中央「SS'CC」倒计时 → 秒（如 52'25 → 52.25；吃了时钟会加时，所以不设上限阈值）。"""
+        digits = ''.join(ch for ch in text if ch.isdigit())
+        if len(digits) == 4:
+            sec = int(digits[:2])
+            cs = int(digits[2:])
+            if 0 <= sec <= 99 and 0 <= cs <= 99:
+                return sec + cs / 100.0
+        if len(digits) in (2, 3):
+            v = int(digits)
+            if 0 <= v <= 99:
+                return float(v)
+        return None
 
     # ------------------------------------------------------------ 静止检测
     def _check_static(self, screen: Any, now: float) -> bool:
