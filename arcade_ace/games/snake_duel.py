@@ -143,6 +143,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_hot_resend_at: float = -1e9
         self._stale_frames: int = 0
         self._inv_uncertain_frames: int = 0
+        self._blind_frames: int = 0          # 0.3.9 S26：盲帧（raw.head_cell=None）保守沿用帧数（诊断）
         self._vision_safety_key: tuple[int, int, int] | None = None  # 视觉兜底最近 (头,逃命方向) 键
         self._vision_safety_at: float = -1e9
         self._vision_safety_turns: int = 0                       # 视觉兜底发键次数（诊断）
@@ -264,6 +265,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_hot_resend_at = -1e9
         self._stale_frames = 0
         self._inv_uncertain_frames = 0
+        self._blind_frames = 0
         self._vision_safety_key = None
         self._vision_safety_at = -1e9
         self._vision_safety_turns = 0
@@ -318,7 +320,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
         move_only = bool(ref_state is not None and (not self.tracker.synced or self.tracker.stale
                                                      or self.tracker.stalled(now)))
         raw = self._analyze(screen, ref_state, move_only=move_only)
-        state = self.vision.build_state(raw, ref_state, now=now) if raw.ok else None
+        # 0.3.9 S26：盲帧（眼睛本帧没检出 raw.head_cell=None）且非彩虹态 → 保守沿用上帧状态，
+        # 不再让 build_state 从橙色格里「猜头」拼蛇身（20:31 局 27.19s 猜中旧身体格 (17,21)，
+        # 拼出断链蛇身，兜底拿假头乱发键）。`_control` 见到 raw.head_cell=None 直接保持方向等下一帧眼睛确认。
+        blind_hold = (raw.ok and getattr(raw, 'head_cell', None) is None and ref_state is not None
+                      and not bool(getattr(ref_state, 'invincible', False))
+                      and not bool(getattr(raw, 'eyes_detected', False)))
+        if blind_hold:
+            state = ref_state
+            self._blind_frames += 1
+        else:
+            state = self.vision.build_state(raw, ref_state, now=now) if raw.ok else None
         hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
         if state is None or hud_gone:
             return self._on_state_lost(screen, now, raw, '计分板消失' if hud_gone and state is not None else None)
@@ -469,6 +481,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
                              DIR_NAMES[cur_dir].upper(), self._start_tap_count - 1, now - self._play_started_at)
             return
 
+        # 0.3.9 S26：盲帧（raw.head_cell=None，非彩虹态）→ 不改方向、不按加速、不清 pending（转向键可能
+        # 还在飞行路上）、不喂 tracker、不跑视觉兜底（没有可信蛇头时任何兜底转向都是拿假头赌命）。
+        # 下一帧眼睛重新检出蛇头后走正常门控；pending 由 _effective_dir 按「到达生效格 / 观察头不符 / TTL」清理。
+        if raw is not None and getattr(raw, 'head_cell', None) is None and not bool(getattr(state, 'invincible', False)):
+            self._apply_boost(False)
+            return
+
         # 格周期按当前加速档取对应档位的估计（只用来算 phase 护栏；两档独立、绝不混用）
         cell_dt = select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down)
         self._cell_dt_ema = cell_dt
@@ -540,8 +559,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if not self.tracker.trustworthy or stalled:
             # 失步帧（含 S7 拒头帧 / S9 寻回头龄超时）：不做常规转向决策，但视觉保命兜底照挂 ——
             # 0.3.9 S7 起 _vision_safety 不再因 vision_head=None 早退（依次取原始眼对头 / tracker.head）
-            self._lead_pending = None
-            self._lead_eff = None
+            # 0.3.9 S26：不再在这里清 _lead_pending/_lead_eff —— 20:29 局 20.14s 一帧拒头把刚发出的
+            # LEFT 待生效转向清掉，20.27s 门控重同步后忘了 LEFT，蛇拐进 (8,0) 魔豆直接撞墙。
+            # 待生效转向由 _effective_dir 自己按「到达生效格 / 观察头既非发出格也非生效格 / TTL」作废。
             self._vision_safety(state, vision_head, now, raw=raw)
             return
         state = self._tracked_state(state)
@@ -979,6 +999,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 'invunc': bool(state.inv_uncertain),
                 'body': body,
                 'raw_head': raw_head,
+                'blind': bool(raw is not None and raw.head_cell is None),
                 'orange': orange,
                 # 0.3.9 S19/S20：本帧 FOOD/POWER 格（连通域质心归格后）与刺球格（2×2）——逐帧核对位置/偏移用
                 'food': food_cells,

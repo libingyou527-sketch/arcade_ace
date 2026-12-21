@@ -283,14 +283,17 @@ class Mach25Brain:
         for it in state.items:
             if 0.08 <= it.y <= 1.05:
                 points.append((it.y, it, 'i'))
-        points.sort(key=lambda z: z[0])
+        # 0.3.9 M21：按 y 降序（离车最近的先遇到）—— 与 can_survive 的时间顺序一致；
+        # 旧版升序导致 _solve_path 的 path[0] 取到最远事件的车道（20:30 局 20.45s 为捡远处时钟，
+        # 无视 y=0.765 的锥直接选 target=+2，实车横移撞锥）。
+        points.sort(key=lambda z: -z[0])
 
         events: list[_Event] = []
         for y, obj, typ in points:
-            if not events or y - events[-1].y > EVENT_MERGE_Y:
+            if not events or events[-1].y - y > EVENT_MERGE_Y:
                 events.append(_Event(y=y))
             else:
-                events[-1].y = max(events[-1].y, y)
+                events[-1].y = min(events[-1].y, y)
             if typ == 'h':
                 events[-1].hazards.append(obj)  # type: ignore[arg-type]
             else:
@@ -352,24 +355,32 @@ class Mach25Brain:
             if i == 0 and first_fixed is not None:
                 allowed = [first_fixed]
             elif i == 0:
-                gap = max(0.0, ev.y)
-                max_step = 1 if cur_near_blocked else (3 if gap >= 0.16 else 2)
+                # 0.3.9 M21：最近事件离车纵向距离 = CAR_Y − ev.y（旧版用 ev.y 本身 → 0.765 的贴脸锥
+                # 被当成「距离 0.765」一次允许跨 3 条车道）；步长与 _row_step / can_survive 同口径
+                gap = max(0.0, CAR_Y - ev.y)
+                max_step = 1 if cur_near_blocked else self._row_step(gap)
                 allowed = [l for l in lanes if abs(l - prev_lane) <= max_step]
             else:
-                gap = max(0.0, ev.y - events[i - 1].y)
-                max_step = 2 if gap >= 0.16 else 1
+                # events 已按 y 降序（近→远），两事件间距 = 上一个更近事件的 y − 当前 y
+                gap = max(0.0, events[i - 1].y - ev.y)
+                max_step = self._row_step(gap)
                 allowed = [l for l in lanes if abs(l - prev_lane) <= max_step]
 
             best_score = -1e18
             best_path: list[int] = [prev_lane]
+            best_lane = prev_lane
             for lane in allowed:
                 move_cost = SWITCH_COST * abs(lane - prev_lane)
                 reward = self._event_reward(lane, ev, state)
                 penalty = self._event_penalty(lane, ev, state)
                 future, fpath = solve(i + 1, lane)
                 total = reward - penalty - move_cost + future
-                if total > best_score:
+                # 同分时倾向在更近的事件就完成变道（别等到贴脸事件才横移；无敌捡时钟用例）
+                tie_earlier_move = (abs(total - best_score) <= 1e-9
+                                    and abs(lane - prev_lane) > abs(best_lane - prev_lane))
+                if total > best_score + 1e-9 or tie_earlier_move:
                     best_score = total
+                    best_lane = lane
                     best_path = [lane] + fpath
             memo[key] = (best_score, best_path)
             return memo[key]
@@ -392,6 +403,9 @@ class Mach25Brain:
         margin = MARGIN_PACIFIST if self.profile == 'pacifist' else MARGIN_DEFAULT
 
         events = self._build_events(state)
+        if ignore_hazards:
+            # 0.3.9 M21：无敌期锥不构成威胁，纯锥事件不参与规划（否则近处锥占掉最近事件位，远处的时钟被当成次近事件）
+            events = [ev for ev in events if ev.items]
         if not events:
             return Mach25Action(0, 'keep', cur)
 

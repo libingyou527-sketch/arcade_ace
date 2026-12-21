@@ -963,23 +963,28 @@ class SnakeVision:
 
     def _guess_blind_head(self, player_cells: set[tuple[int, int]],
                           prev_state: SnakeState) -> tuple[int, int]:
-        """0.3.9 S23：盲帧猜头 —— 在离上帧蛇头 ≤ SNAKE_BLIND_HEAD_MAX_STEP 格的橙格中，
-        选「能串出最长蛇身链」的候选（并列取离上帧蛇头最近）。
+        """0.3.9 S23/S27：盲帧猜头 —— 只在上帧蛇头附近（≤ SNAKE_BLIND_HEAD_MAX_STEP 格）的橙格中猜。
 
-        19:25 局 47.31s：橙蛇自贴成 U 形，真头 (17,22) 有 2 个邻格、不是端点；旧版「邻居数≤1 端点」
-        只能选到尾巴 (21,20) → 整条蛇反向、body 变成乱序散点、`_dead_reckon` 拼出垃圾。
+        0.3.9 S27：候选必须排除「上帧身体格（尾巴除外）」—— 蛇往前走一格后，新头格不可能是旧身体；
+        旧版按「最长链」选，20:31 局 27.19s 橙身部分缺失时把旧身体格 (17,21) 当新头，
+        `_dead_reckon` 拼出 [(17,21),(19,20),...] 这种断链蛇身，随后兜底拿假头乱发键。
+        现在：优先离上帧蛇头最近的新橙格（距离 1 即真实一步）；一个都没有（真头被特效遮住）→
+        返回上帧蛇头保持不变，绝不把旧身体格当新头。
         """
         prev_head = prev_state.player_body[0]
+        prev_body_excl_tail = set(prev_state.player_body[:-1]) if len(prev_state.player_body) > 2 else set()
         max_step = int(getattr(palette, 'SNAKE_BLIND_HEAD_MAX_STEP', 3))
         near = [p for p in player_cells
-                if abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]) <= max_step]
-        pool = near if near else list(player_cells)
+                if p not in prev_body_excl_tail
+                and abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]) <= max_step]
+        if not near:
+            return prev_head
         best: tuple[int, int] | None = None
-        best_key: tuple[int, int] | None = None
-        for p in pool:
+        best_key: tuple[int, int, int] | None = None
+        for p in near:
             chain_len = self._trace_chain_len(p, player_cells, prev_head)
             dist = abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1])
-            key = (-chain_len, dist)
+            key = (dist, 0 if p not in set(prev_state.player_body) else 1, -chain_len)
             if best_key is None or key < best_key:
                 best_key = key
                 best = p

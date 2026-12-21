@@ -185,8 +185,16 @@ class Mach25Vision:
                 self._car_cand_n = 1
                 return True
             # 跳变过大：连续 2 帧候选 x 自洽才切换锚点
-            if self._car_cand is not None and abs(cx - self._car_cand) <= palette.MACH25_CAR_ANCHOR_AGREE:
-                self._car_cand_n += 1
+            # 0.3.9 M23：除了「两帧位置接近」，也接受「两帧等速」（第二帧位移 ≈ 第一帧位移）——
+            # 转向时车锚每帧横移 0.10~0.15（> AGREE=0.08），旧口径在连续快速横移期间永远凑不出「自洽」，
+            # 20:30 局 20.82~21.16s 整整 0.35s anchor_ok=False，闭环看不到车已在动、次次按到 MAX。
+            if self._car_cand is not None:
+                agree = abs(cx - self._car_cand) <= palette.MACH25_CAR_ANCHOR_AGREE
+                velocity_ok = abs((cx - self._car_cand) - (self._car_cand - self._car_x)) <= palette.MACH25_CAR_ANCHOR_AGREE
+                if agree or velocity_ok:
+                    self._car_cand_n += 1
+                else:
+                    self._car_cand_n = 1
             else:
                 self._car_cand_n = 1
             self._car_cand = cx

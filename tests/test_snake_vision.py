@@ -334,6 +334,17 @@ class TestSnakeS23BlindHeadGuess(unittest.TestCase):
         self.assertEqual(v._neighbor_count((5, 5), body_cells), 2)
         self.assertEqual(v._neighbor_count((7, 5), body_cells), 1)
 
+    def test_blind_head_never_picks_previous_body_cell(self) -> None:
+        # 0.3.9 S27：20:31 局 27.19s 真头被遮，只剩旧身体格 (17,21) 的橙块 → 旧版猜成新头拼断链蛇身；
+        # 现在旧身体格（尾巴除外）不进候选，没有新橙格 → 回退上帧蛇头。
+        prev_body = [(19, 20), (19, 21), (18, 21), (17, 21), (17, 20)]
+        prev = SnakeState(rows=ROWS, cols=COLS, grid=[[0] * COLS for _ in range(ROWS)],
+                          player_body=prev_body, direction=3)
+        v = SnakeVision()
+        self.assertEqual(v._guess_blind_head({(17, 21), (18, 21)}, prev), (19, 20))
+        # 有真正新橙格 (18,20) 时选它（dist=2 且在旧身体外）
+        self.assertEqual(v._guess_blind_head({(17, 21), (18, 20)}, prev), (18, 20))
+
 
 if __name__ == '__main__':
     unittest.main()

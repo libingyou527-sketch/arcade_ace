@@ -112,8 +112,8 @@ class TestMach25Brain(unittest.TestCase):
         self.assertEqual(action.target_lane, 2)
 
     def test_switch_window_blocks_bad_neighbor_step(self) -> None:
-        # 价值层想走到 lane 2（-2..0 有锥墙），但第一步 lane 1 的换道窗口里有锥（y=0.62）
-        # → 不能踩进 lane 1，改走另一侧 lane -1（窗口干净）
+        # 0.3.9 M21：y 越大越靠近车（CAR_Y=0.86）：lane1 y=0.62 的锥先经过，y=0.45 的 -2..0 锥墙在后。
+        # 旧版事件按 y 升序 → 把远墙当最近事件，断言往左打进 -1（墙里）；修正后绝不能向左，最多直行/向右。
         state = Mach25State(
             lane=0.0,
             hazards=[Hazard(lane=-2.0, y=0.45), Hazard(lane=-1.0, y=0.45),
@@ -121,8 +121,22 @@ class TestMach25Brain(unittest.TestCase):
             lane_count=5,
         )
         action = Mach25Brain('high_score', m3_enabled=True).decide(state)
-        self.assertEqual(action.steer, -1)
-        self.assertEqual(action.target_lane, -1)
+        self.assertNotEqual(action.steer, -1)
+        self.assertIn(action.steer, (0, 1))
+
+    def test_nearest_event_blocks_far_item_detour(self) -> None:
+        # 0.3.9 M21 回归（20:30 局 20.45s ring 状态）：远处时钟在 +1.66，近处 y=0.765 有锥；
+        # 旧版 path[0] 取到最远事件 → target=+2 一路往右；修正后最近事件优先，最多走到相邻 0 道，不再一口跨 2 道。
+        state = Mach25State(
+            lane=-1.15,
+            hazards=[Hazard(lane=1.5, y=0.765)],
+            items=[TrackItem(kind='clock', lane=1.66, y=0.591)],
+            lane_count=5,
+        )
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
+        self.assertNotEqual(action.target_lane, 2)
+        self.assertEqual(action.steer, 1)
+        self.assertEqual(action.target_lane, 0)
 
     def test_row_reachability_dp(self) -> None:
         # 同行锥合成行 → 5 道可达性 DP：只回答「能不能过」

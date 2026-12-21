@@ -414,6 +414,22 @@ class TestLateTurnTrapGuard(unittest.TestCase):
         self.assertIsNotNone(ate_at, '12 步内应绕外圈吃到中心洞金豆')
         self.assertEqual(body[0], (7, 24))
 
+    def test_s25_lead_dead_corridor_not_chosen(self) -> None:
+        # 0.3.9 S25 回归：20:31 局 26.95s lead 态（观察头 (19,20) 朝左，提前一格头 (19,19) 朝左，魔豆在 (18,20)）：
+        # 旧版选 UP 进 (18,19)（再直行 (17,19) 是己身），实际键在观察头生效吃豆后撞 (17,20)；现在不得选 UP。
+        body = [(19, 19), (19, 20), (19, 21), (18, 21), (17, 21), (17, 20), (17, 19), (16, 19), (16, 20),
+                (15, 20), (14, 20)]
+        state = make_state(25, 25, body, Dir.LEFT, extra={(18, 20): int(Cell.FOOD)})
+        action = SnakeBrain('high_score').decide(state)
+        self.assertNotEqual(action.turn_to, int(Dir.UP))
+
+    def test_s25_wall_trapped_food_not_chosen(self) -> None:
+        # 0.3.9 S25 回归：20:29 局 19.95s lead 态（头 (8,1) 朝上，魔豆贴左墙 (8,0)）：进去后下一格出界，必须直行，不得选 LEFT。
+        body = [(8, 1), (9, 1), (9, 2), (10, 2), (10, 1), (10, 0)]
+        state = make_state(25, 25, body, Dir.UP, extra={(8, 0): int(Cell.FOOD)})
+        action = SnakeBrain('high_score').decide(state)
+        self.assertNotEqual(action.turn_to, int(Dir.LEFT))
+
     def test_urgent_turn_when_straight_blocked_still_allowed(self) -> None:
         # 直行下一格就是 SOLID（本格必须转）：S18 不启用，必须给出非直行转向
         state = make_state(10, 10, [(5, 8), (5, 7), (5, 6)], Dir.RIGHT,

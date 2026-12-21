@@ -40,6 +40,16 @@
   的「按键未生效」误报；
 - M20：每帧环形缓冲（车道/车锚/全部锥/全部道具/动作/按住状态，最近 6s），开局/结算/超时落盘
   `debug/mach25_ring_*.json`；动作变化日志补打前 4 个近锥；代码戳纳入 brain/vision/palette 的 mtime。
+
+0.3.9 M21–M25（12-21 20:30 局：M3 开，7611 分约 22s「闪避不及时」）：
+- M21（brain）：事件按 y 降序（近→远）重建，`_solve_path` 首事件步长改用 `CAR_Y − ev.y`，修复「最近锥被最远道具挤掉、
+  为远处时钟一次跨 2 道撞锥」；
+- M22（操作）：闭环到位目标一律「最近整数车道 + 本步方向」（相邻车道），不再拿 action 的 ±2 远处收益目标做到位判据；
+  急闪（safety_dodge / 贴脸锥 threat≥0.55）可覆盖 0.45s 松手冷却；
+- M23（视觉/操作）：车锚跳变确认加「等速一致」（快速横移时不再整段失锚）；`analyze` 用旧车道号算出的锥/道具 raw lane
+  在 `_update_lane_from_anchor` 后按 `delta = 新车道 − 旧车道` 整体平移，修复车锚恢复瞬间 safety 反向；
+- M24（操作）：HUD/结算 OCR 改后台守护线程（`_submit_ocr/_drain_ocr_results/_finish` 收口），主循环不再被同步 OCR
+  冻住 0.18~0.37s；`_timer_release` 轮询收紧到 0.008s，MAX=0.30 兜底更贴近阈值。
 """
 
 from __future__ import annotations
@@ -151,6 +161,16 @@ class Mach25Op(BaseArcadeGameOp):
         self._last_edge_skip_at: float = -1e9
         self._anchor_fallback_frames: int = 0
         self._res_checked: bool = False
+        # 0.3.9 M24：HUD/结算 OCR 后台线程 —— 旧版同步 OCR 每 0.8~1.0s 阻塞主循环 0.18~0.37s
+        # （20:30 局 ring 实证 20.45→20.82 间隔 367ms，期间锥已贴脸却无帧可看/无决策）。主循环只提交
+        # 截图与读取结果，期间照常做视觉/策略/松手判定；`_ocr_busy` 保证同类任务不重复排队。
+        self._ocr_cond = threading.Condition()
+        self._ocr_jobs: list[tuple[str, Any, float, int, int]] = []
+        self._ocr_busy: set[str] = set()
+        self._ocr_results: list[tuple[str, float, Any]] = []
+        self._ocr_thread: threading.Thread | None = None
+        self._ocr_stop: bool = True
+        self._anchor_recover_streak: int = 0
 
         self._last_hud_at: float = -1e9
         self._time_left: float | None = None
@@ -192,7 +212,7 @@ class Mach25Op(BaseArcadeGameOp):
         screen = self.grab()
         if screen is None:
             if self.elapsed() > 3.0 and self.frame_reader.fail_count > 20:
-                return self.finish(False, 'no_frame', score=self._score)
+                return self._finish(False, 'no_frame', score=self._score)
             return self.tick_wait()
 
         if not self._debug_saved and bool(getattr(self.config, 'debug_save_frames', False)):
@@ -206,23 +226,26 @@ class Mach25Op(BaseArcadeGameOp):
         if not self._race_ready:
             gate = self._gate(screen, now)
             if gate == 'abort':
-                return self.finish(False, 'not_started', score=self._score)
+                return self._finish(False, 'not_started', score=self._score)
             if gate == 'wait':
                 return self.tick_wait()
 
-        # 0.3.9 M14：打方向窗口（按住中 / 刚松手 0.12s 内）推迟所有 OCR —— OCR 是同步阻塞调用
-        # （12-21 17:45 局 0.20s 的 right 被拖成 0.41s → 滑到 1.56 道撞障碍）。推迟不丢数据：
-        # `_last_hud_at` 不前移，松手窗口过后下一帧照常 OCR。
-        defer_ocr = self._ocr_deferred()
-        # 限频 HUD OCR（放在决策之前：无敌判决要用到上一拍读到的速度）
-        if (not defer_ocr) and now - self._last_hud_at >= _HUD_INTERVAL_S:
-            self._last_hud_at = now
-            self._update_hud(screen)
-            if self._time_left is not None and self._time_left <= 0:
-                self._dump_ring(now)
-                return self.finish(True, 'time_up', score=self._score)
+        # 0.3.9 M24：先消费后台 OCR 结果（HUD 分数/速度/倒计时、结算面板两次命中）
+        drained = self._drain_ocr_results(now, screen)
+        if drained is not None:
+            return drained
 
-        raw = self.vision.analyze(screen, lane=self._lane)
+        # 0.3.9 M14/M24：打方向窗口（按住中 / 刚松手 0.12s 内）不提交新 OCR；OCR 本身在后台线程执行，
+        # 主循环不再被同步 OCR 阻塞（旧版每 0.8~1.0s 卡 0.18~0.37s）。推迟不丢数据：`_last_hud_at` 不前移。
+        defer_ocr = self._ocr_deferred()
+        if ((not defer_ocr) and (now - self._last_hud_at >= _HUD_INTERVAL_S)
+                and (not self._ocr_busy_kind('hud'))):
+            self._last_hud_at = now
+            self._submit_ocr('hud', screen, now)
+
+        # 0.3.9 M23：记录 analyze 时传入的旧车道号，车锚更新后把锥/道具车道号平移到新的实测车道基准
+        lane_used = self._lane
+        raw = self.vision.analyze(screen, lane=lane_used)
         self._frames_total += 1
         if not self._res_checked:
             self._res_checked = True
@@ -233,6 +256,15 @@ class Mach25Op(BaseArcadeGameOp):
                             screen.shape[1], screen.shape[0])
         # 0.3.9 M7/M8：self._lane 只由本帧实测 car_x 换算；锚点 fallback → 保持上次实测值
         self._update_lane_from_anchor(raw)
+        # 0.3.9 M23：锥/道具的 lane 是在 analyze 内用旧 lane + 相对偏移算的；若本帧车锚让 _lane 变了
+        # （尤其车锚丢失多帧后刚恢复，一次跳 0.5~0.7 道），不修正会把锥判到反方向（20:30 局 21.22s
+        # 车锚从 -1.15 恢复到 -0.48，真锥在车右 0.19 道却被算成左 0.48 道 → safety 往右打）。
+        delta_lane = self._lane - lane_used
+        if abs(delta_lane) > 1e-6:
+            for hz in raw.hazards:
+                hz.lane = float(hz.lane) + delta_lane
+            for it in raw.items:
+                it.lane = float(it.lane) + delta_lane
         self._observe_pickups(raw, now)
 
         # M2：无敌 = 紫屏（中心主色紫）+ 速度 OCR≈598 双条件；速度没读到（None）/ 读数已过期一律不判无敌
@@ -266,31 +298,33 @@ class Mach25Op(BaseArcadeGameOp):
         if safety != 0:
             # 保命优先：动态规划有时会为了后续收益留在原车道，但锥已经贴脸时先躲再说
             action = Mach25Action(safety, 'safety_dodge', None)
+        # 0.3.9 M21：急闪（safety_dodge / 当前车道有贴脸锥）允许覆盖松手冷却 —— 20:30 局 20.33s 与
+        # 21.22~21.30s 两次贴脸锥都因 0.45s 冷却期被 `_apply_steer` 直接 return 掉，车没躲成。
+        urgent = bool(safety != 0) or (
+            action.steer != 0
+            and Mach25Brain.threat_at(int(round(self._lane)), raw.hazards) >= 0.55)
         self._poll_steer(raw)                 # 先看正在按住的方向是否到位/超时 → 松手
-        self._apply_steer(action.steer, raw, target_lane=action.target_lane)  # 再决定要不要按下新方向（冷却 + 闭环到位）
+        self._apply_steer(action.steer, raw, target_lane=action.target_lane, urgent=urgent)
         self._diagnose(screen, raw, action, now, invincible)
         self._record_ring(raw, action, now, invincible)
 
-        # M5：结算面板 —— 中心 ROI 每 0.8s OCR，连续 2 次命中 END_WORDS 才判结束
-        # 0.3.9 M14：同样避开打方向窗口 —— 本帧刚按下方向键时 defer_ocr（帧首算的）还是 False，这里要重算一次
-        if (not defer_ocr) and (not self._ocr_deferred()) and now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S:
+        # M5/M24：结算面板 OCR 也走后台线程（每 0.8s 提交一次，结果在 _drain_ocr_results 里消费，
+        # 连续 2 次命中 END_WORDS 才判结束），不再同步阻塞主循环
+        if ((not defer_ocr) and (not self._ocr_deferred())
+                and now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S
+                and (not self._ocr_busy_kind('end'))):
             self._last_end_ocr_at = now
-            end = self._check_end_panel(screen)
-            if end is not None:
-                return end
+            self._submit_ocr('end', screen, now)
 
         if self.timed_out():
             self._dump_ring(time.time())
-            return self.finish(True, 'timeout', score=self._score)
+            return self._finish(True, 'timeout', score=self._score)
         return self.tick_wait()
 
     # ------------------------------------------------------------ 结算面板
-    def _check_end_panel(self, screen: Any) -> OperationRoundResult | None:
-        h, w = screen.shape[:2]
-        try:
-            words = ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _END_PANEL_ROI))
-        except Exception:
-            return None
+    def _apply_end_words(self, words: list[tuple[str, float, float]], screen: Any,
+                         now: float | None = None) -> OperationRoundResult | None:
+        """0.3.9 M9/M24：消费一次结算面板 OCR 词表（同步/后台线程结果共用）；连续 2 次命中才结束。"""
         hits = [t for t, _, _ in words if any(kw in t for kw in END_WORDS)]
         if not hits:
             self._end_hits = 0
@@ -304,8 +338,95 @@ class Mach25Op(BaseArcadeGameOp):
         save_debug_frame(self.ctx, screen, 'mach25_end')
         log.info('25马赫：识别到结算画面（%s），本局结束；本轮得分 %d（HUD 实时分 %d）',
                  '／'.join(hits)[:60], score, self._score)
-        self._dump_ring(time.time())
-        return self.finish(True, 'ended', score=score)
+        self._dump_ring(time.time() if now is None else now)
+        return self._finish(True, 'ended', score=score)
+
+    def _check_end_panel(self, screen: Any) -> OperationRoundResult | None:
+        """同步版结算面板检查（单测/兜底用；对局主循环走后台 OCR `_submit_ocr('end', ...)`）。"""
+        h, w = screen.shape[:2]
+        try:
+            words = ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _END_PANEL_ROI))
+        except Exception:
+            return None
+        return self._apply_end_words(words, screen, time.time())
+
+    # ------------------------------------------------------------ 异步 OCR 后台线程（M24）
+    def _finish(self, ok: bool, reason: str, score: int | None = None) -> OperationRoundResult:
+        """统一收口：停掉 OCR 后台线程（最多等 1s 让在途 OCR 结束，避免与下一局门禁同步 OCR 并发）。"""
+        self._stop_ocr_worker()
+        return self.finish(ok, reason, score=self._score if score is None else score)
+
+    def _ocr_busy_kind(self, kind: str) -> bool:
+        with self._ocr_cond:
+            return kind in self._ocr_busy
+
+    def _submit_ocr(self, kind: str, screen: Any, now: float) -> None:
+        with self._ocr_cond:
+            if self._ocr_stop or self._ocr_thread is None or not self._ocr_thread.is_alive():
+                self._ocr_stop = False
+                self._ocr_thread = threading.Thread(
+                    target=self._ocr_worker_loop, name='mach25-ocr', daemon=True)
+                self._ocr_thread.start()
+            if kind in self._ocr_busy:
+                return
+            self._ocr_busy.add(kind)
+            self._ocr_jobs.append((kind, screen.copy(), now, int(screen.shape[1]), int(screen.shape[0])))
+            self._ocr_cond.notify_all()
+
+    def _ocr_worker_loop(self) -> None:
+        while True:
+            with self._ocr_cond:
+                while not self._ocr_jobs and not self._ocr_stop:
+                    self._ocr_cond.wait(0.2)
+                if not self._ocr_jobs and self._ocr_stop:
+                    return
+                kind, snap, ts, w, h = self._ocr_jobs.pop(0)
+            payload: Any = None
+            try:
+                if kind == 'hud':
+                    payload = (
+                        ocr_words_with_pos(self.ctx, snap, self._roi(w, h, _HUD_SCORE_ROI)),
+                        ocr_words_with_pos(self.ctx, snap, self._roi(w, h, _HUD_SPEED_ROI)),
+                        ocr_words_with_pos(self.ctx, snap, self._roi(w, h, _HUD_TIME_ROI)),
+                    )
+                else:
+                    payload = ocr_words_with_pos(self.ctx, snap, self._roi(w, h, _END_PANEL_ROI))
+            except Exception:
+                log.error('25马赫：后台 OCR 失败', exc_info=True)
+            with self._ocr_cond:
+                self._ocr_busy.discard(kind)
+                if payload is not None:
+                    self._ocr_results.append((kind, ts, payload))
+                self._ocr_cond.notify_all()
+
+    def _stop_ocr_worker(self) -> None:
+        with self._ocr_cond:
+            self._ocr_stop = True
+            self._ocr_jobs.clear()
+            self._ocr_busy.clear()
+            self._ocr_results.clear()
+            self._ocr_cond.notify_all()
+            thread = self._ocr_thread
+            self._ocr_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+    def _drain_ocr_results(self, now: float, screen: Any) -> OperationRoundResult | None:
+        with self._ocr_cond:
+            results = self._ocr_results[:]
+            self._ocr_results.clear()
+        for kind, ts, payload in results:
+            if kind == 'hud':
+                score_words, speed_words, time_words = payload
+                self._apply_hud_words(score_words, speed_words, time_words, ts)
+                if self._time_left is not None and self._time_left <= 0:
+                    self._dump_ring(now)
+                    return self._finish(True, 'time_up', score=self._score)
+            elif kind == 'end':
+                end = self._apply_end_words(payload, screen, now)
+                if end is not None:
+                    return end
+        return None
 
     @staticmethod
     def _roi(w: int, h: int, rel: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
@@ -404,8 +525,11 @@ class Mach25Op(BaseArcadeGameOp):
         if not near:
             return 0
         cur_t = max(float(h.y) for h in near)
+        # 0.3.9 M21：候选邻道用「最近整数车道 ± 1」并夹在 [lo, hi]（旧版用浮点 self._lane±1：
+        # 20:30 局 20.33s 实测 -1.01 → 左候选 -2.01 < -2 被直接跳过，只剩被锥堵住的右候选 → safety 返回 0 没躲）
+        base = max(self._lo, min(self._hi, int(round(self._lane))))
         cands: list[tuple[float, int]] = []
-        for cand in (self._lane - 1, self._lane + 1):
+        for cand in (base - 1, base + 1):
             if cand < self._lo or cand > self._hi:
                 continue
             cands.append((Mach25Brain.window_threat(cand, list(raw.hazards)), cand))
@@ -414,7 +538,7 @@ class Mach25Op(BaseArcadeGameOp):
         cands.sort()
         wt, lane = cands[0]
         if wt <= 0.0 or wt < cur_t:
-            return -1 if lane < self._lane else 1
+            return -1 if lane < base else 1
         return 0
 
     # ------------------------------------------------------------ 诊断
@@ -628,7 +752,9 @@ class Mach25Op(BaseArcadeGameOp):
                     self._steer_released_mono = now_mono
                     self._timer_released = (direction, now_mono - self._steer_started_mono, sdir, why)
                 return
-            time.sleep(0.02 if held < hold_s else 0.03)
+            # 0.3.9 M24：松手时刻更贴近阈值（旧版 MAX 档睡 0.03s + 主循环帧粒度 → 实测 0.33~0.35s，
+            # 比 MAX=0.30 多按 1~2 帧 ≈ 多滑 0.1~0.15 车道）
+            time.sleep(0.02 if held < hold_s else 0.008)
 
     def _log_steer_release(self, direction: str, held: float, steer_dir: int, raw: Any,
                            why: str | None = None) -> None:
@@ -653,8 +779,15 @@ class Mach25Op(BaseArcadeGameOp):
                                    time.monotonic() - self._steer_released_mono,
                                    float(palette.MACH25_OCR_DEFER_AFTER_RELEASE_S))
 
-    def _apply_steer(self, steer: int, raw: Any, target_lane: int | float | None = None) -> None:
-        """0.3.9 M7/M19：发起一次闭环保持 —— hold_dir 按下 + 独立定时器（按满 HOLD_S 后闭环到位即松）。"""
+    def _apply_steer(self, steer: int, raw: Any, target_lane: int | float | None = None,
+                     urgent: bool = False) -> None:
+        """0.3.9 M7/M19/M21/M22：发起一次闭环保持 —— hold_dir 按下 + 独立定时器（按满 HOLD_S 后闭环到位即松）。
+
+        M22：闭环目标只取「最近整数车道 + 本步方向」= 相邻车道；brain 的 action.target_lane 可能是
+        ±2 条车道外的收益目标（旧版拿它当到位目标 → 0.30s 内永远到不了，次次按到 MAX 超时并靠惯性滑 2 条道）。
+        方向仍由 action.steer 决定，下一帧 brain 会根据新实测车道决定是否继续换第二条。
+        M21：urgent=True（safety_dodge / 当前车道贴脸锥）时允许覆盖松手冷却，避免冷却期看着车撞锥。
+        """
         if steer == 0:
             return
         if not self._race_ready:
@@ -665,8 +798,8 @@ class Mach25Op(BaseArcadeGameOp):
             if self._steering is not None:
                 return
             mono = time.monotonic()
-            if mono - self._steer_released_mono < float(palette.MACH25_STEER_COOLDOWN_S):
-                return  # 松手后冷却期内（等惯性滑停）不再发
+            if (not urgent) and mono - self._steer_released_mono < float(palette.MACH25_STEER_COOLDOWN_S):
+                return  # 松手后冷却期内（等惯性滑停）不再发；急闪（urgent）例外
             if abs(self._lane) > self._hi + 1e-6:
                 log.warning('25马赫：实测车道越界（%.2f），按边界钳制', self._lane)
                 self._lane = clamp(self._lane, float(self._lo), float(self._hi))
@@ -680,13 +813,9 @@ class Mach25Op(BaseArcadeGameOp):
                              self._hi if steer > 0 else self._lo,
                              float(palette.MACH25_STEER_EDGE_MARGIN))
                 return
-            # 0.3.9 M19：目标车道优先用 action.target_lane（brain 决策的真实目标）；
-            # safety_dodge 传 None → 用「最近整数车道 + 方向」，不再用 self._lane+steer 这种浮点目标
-            if target_lane is not None:
-                target = clamp(float(target_lane), float(self._lo), float(self._hi))
-            else:
-                base = clamp(float(round(self._lane)), float(self._lo), float(self._hi))
-                target = clamp(base + int(steer), float(self._lo), float(self._hi))
+            # 0.3.9 M22：到位判据一律针对相邻整数车道（base + steer）；远目标只给方向，不拿来做到位闭环
+            base = clamp(float(round(self._lane)), float(self._lo), float(self._hi))
+            target = clamp(base + float(int(steer)), float(self._lo), float(self._hi))
             if abs(target - self._lane) < 1e-6:
                 return
             direction = 'left' if steer < 0 else 'right'
@@ -705,15 +834,18 @@ class Mach25Op(BaseArcadeGameOp):
             timer.daemon = True
             self._steer_timer = timer
             timer.start()
-        log.info('25马赫：按下 %s（目标车道 %.2f，实测车道 %.2f，车锚 x=%.3f，目标来源=%s）',
+        log.info('25马赫：按下 %s（目标车道 %.2f，实测车道 %.2f，车锚 x=%.3f，目标来源=%s%s）',
                  direction, target, self._lane, float(raw.car_x),
-                 'action' if target_lane is not None else 'safety_recent')
+                 'action' if target_lane is not None else 'safety_recent',
+                 f'/原目标{float(target_lane):+.1f}' if (target_lane is not None
+                                                       and abs(float(target_lane) - target) > 1e-6) else '')
 
     # ------------------------------------------------------------ HUD
-    def _update_hud(self, screen: Any) -> None:
-        h, w = screen.shape[:2]
-        # 分数（右上）
-        score_words = ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_SCORE_ROI))
+    def _apply_hud_words(self, score_words: list[tuple[str, float, float]],
+                         speed_words: list[tuple[str, float, float]],
+                         time_words: list[tuple[str, float, float]],
+                         ts: float | None = None) -> None:
+        """0.3.9 M24：把一次 HUD OCR 的词表落到分数/速度/剩余时间（同步 `_update_hud` 与后台线程结果共用）。"""
         best_score = self._score
         for text, _, _ in score_words:
             val = parse_score_text(text)
@@ -722,21 +854,30 @@ class Mach25Op(BaseArcadeGameOp):
         self._score = best_score
 
         # 速度（左上 KM/H <速度>）：M2 无敌双条件之一
-        for text, _, _ in ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_SPEED_ROI)):
+        for text, _, _ in speed_words:
             digits = ''.join(ch for ch in text if ch.isdigit())
             if 2 <= len(digits) <= 3:
                 val = int(digits)
                 if 100 <= val <= 700:
                     self._speed_kmh = val
-                    self._speed_kmh_at = time.time()
+                    self._speed_kmh_at = time.time() if ts is None else ts
                     break
 
         # 剩余时间（顶部中央「SS'CC」倒计时）
-        for text, _, _ in ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_TIME_ROI)):
+        for text, _, _ in time_words:
             val = self._parse_race_time(text)
             if val is not None:
                 self._time_left = val
                 break
+
+    def _update_hud(self, screen: Any) -> None:
+        """同步 HUD OCR（门禁/单测用；对局主循环走后台线程 `_submit_ocr('hud', ...)`，不再阻塞）。"""
+        h, w = screen.shape[:2]
+        self._apply_hud_words(
+            ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_SCORE_ROI)),
+            ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_SPEED_ROI)),
+            ocr_words_with_pos(self.ctx, screen, self._roi(w, h, _HUD_TIME_ROI)),
+        )
 
     @staticmethod
     def _parse_race_time(text: str) -> float | None:
