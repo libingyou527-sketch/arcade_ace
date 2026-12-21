@@ -80,6 +80,9 @@ class Mach25Vision:
         # 静止假锥过滤：记录每个屏幕位置第一次出现的时间与出现次数（key 用屏幕归一化坐标，不再用车道德）
         self._static_seen: dict[tuple[float, float], tuple[float, int]] = {}
         self._static_blocked: dict[tuple[float, float], float] = {}
+        # 0.3.9 M16：道具的静止假斑过滤单独一套字典（key=(kind, x, y)，kind 是字符串 → 不与锥的 key 混）
+        self._item_static_seen: dict[tuple, tuple[float, int]] = {}
+        self._item_static_blocked: dict[tuple, float] = {}
         self._band_cache: dict[tuple[int, int, int, int, float], np.ndarray] = {}
         # 车锚（车尾蓝焰质心 x）；跳变 > MACH25_CAR_ANCHOR_MAX_STEP 需要连续 2 帧自洽才切换
         self._car_x: float = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)
@@ -94,6 +97,8 @@ class Mach25Vision:
         """新一局开始：清掉车锚/静止假锥缓存。"""
         self._static_seen.clear()
         self._static_blocked.clear()
+        self._item_static_seen.clear()
+        self._item_static_blocked.clear()
         self._car_x = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)
         self._car_cand = None
         self._car_cand_n = 0
@@ -280,44 +285,65 @@ class Mach25Vision:
             merged.append(hz)
         return merged
 
-    def _drop_static(self, entries: list[tuple[tuple[float, float], Hazard]]) -> list[Hazard]:
-        """丢掉「钉在屏幕上不动」的斑块：路在滚动，真锥会往下走；恒定的都是背景花纹/UI。"""
+    def _drop_static(self, entries: list[tuple[tuple, object]],
+                     seen: dict | None = None, blocked: dict | None = None) -> list:
+        """丢掉「钉在屏幕上不动」的斑块：路在滚动，真锥/真道具会往下走；恒定的都是背景花纹/UI。
+
+        0.3.9 M16：锥与道具各用一套 seen/blocked 字典（默认锥；道具调用时传 _item_static_*）。
+        """
+        seen_map = self._static_seen if seen is None else seen
+        blocked_map = self._static_blocked if blocked is None else blocked
         now = time.monotonic()
-        kept: list[tuple[tuple[float, float], Hazard]] = []
-        for key, hz in entries:
-            first, seen_count = self._static_seen.get(key, (now, 0))
+        kept: list[tuple[tuple, object]] = []
+        for key, obj in entries:
+            first, seen_count = seen_map.get(key, (now, 0))
             seen_count += 1
-            self._static_seen[key] = (first, seen_count)
+            seen_map[key] = (first, seen_count)
             if now - first >= palette.MACH25_STATIC_HAZARD_S and seen_count >= 4:
-                self._static_blocked[key] = now + 3.0
+                blocked_map[key] = now + 3.0
                 continue
-            kept.append((key, hz))
-        for key in list(self._static_seen):
-            if now - self._static_seen[key][0] > 4.0:
-                self._static_seen.pop(key, None)
-        for key in list(self._static_blocked):
-            if self._static_blocked[key] <= now:
-                self._static_blocked.pop(key, None)
-        return [hz for key, hz in kept if key not in self._static_blocked]
+            kept.append((key, obj))
+        for key in list(seen_map):
+            if now - seen_map[key][0] > 4.0:
+                seen_map.pop(key, None)
+        for key in list(blocked_map):
+            if blocked_map[key] <= now:
+                blocked_map.pop(key, None)
+        return [obj for key, obj in kept if key not in blocked_map]
 
     # ------------------------------------------------------------ 道具
     def _detect_items(self, hsv: MatLike, h: int, w: int, y_top: int, y_bottom: int,
                       min_area: int, oy: int = 0, lane: float = 0.0) -> list[TrackItem]:
         band = self._band_cached(h, w, y_top, y_bottom, 1.1)[oy:oy + hsv.shape[0]]
-        items: list[TrackItem] = []
+        entries: list[tuple[tuple, TrackItem]] = []
         off_max = float(getattr(palette, 'MACH25_LANE_OFFSET_MAX', 2.8))
+        near_y = float(palette.MACH25_NEAR_Y_MAX)
+        car_half, car_y = palette.MACH25_CAR_ZONE[1], palette.MACH25_CAR_ZONE[2]
+        item_car_half, item_car_y = palette.MACH25_ITEM_CAR_EXCLUDE
+        item_min_area = int(min_area) * 4   # 17×12~17×24 的引擎盖/路面色阶碎片一律不算真道具（真油桶/时钟远景 ≥ 20×30）
         for kind, hsv_range in (
             ('clock', palette.MACH25_CLOCK_HSV),
             ('boost', palette.MACH25_BOOST_HSV),
             ('slow_sign', palette.MACH25_SLOW_SIGN_HSV),   # M2：只记录，不进换道决策（brain 里价值 0）
         ):
             m = make_mask(hsv, hsv_range)
-            for b in self._blobs_in_band(m, band, min_area, close_ksize=3):
+            for b in self._blobs_in_band(m, band, item_min_area, close_ksize=3):
                 if b.w > w * 0.18 or b.h > h * 0.22:
                     continue  # 过大斑块多为界面/特效
+                x_ratio = b.cx / float(w)
                 y_ratio = min(0.99, (b.bottom + oy) / float(h))
-                off = x_ratio_to_lane_offset(b.cx / float(w), y_ratio, self._car_x)
+                # 0.3.9 M16：与尖锥同一套近场/车体过滤 + 车头遮挡区。12-21 18:50 局绿隧道把路面色阶/引擎盖
+                # 认成 boost×6/clock×2、把车尾灯认成 slow_sign×4（道具=8/12），无锥时把假道具当真目标诱导乱变道。
+                if y_ratio >= near_y:
+                    continue
+                if abs(x_ratio - self._car_x) < car_half and y_ratio >= car_y:
+                    continue
+                if abs(x_ratio - self._car_x) < item_car_half and y_ratio >= item_car_y:
+                    continue
+                off = x_ratio_to_lane_offset(x_ratio, y_ratio, self._car_x)
                 if abs(off) > off_max:
                     continue
-                items.append(TrackItem(kind=kind, lane=lane + off, y=y_ratio))
-        return items
+                key = (kind, round(x_ratio * 50) / 50.0, round(y_ratio * 50) / 50.0)
+                entries.append((key, TrackItem(kind=kind, lane=lane + off, y=y_ratio)))
+        # 钉在屏幕上不动的色块（路面花纹/UI）= 假道具，按种类分命名空间做静止过滤
+        return self._drop_static(entries, self._item_static_seen, self._item_static_blocked)

@@ -241,6 +241,78 @@ class TestSnakeGlowAnchor(unittest.TestCase):
         glow2 = glow_background_mask(hsv, zeros, power2, float(self.CELL), float(self.CELL))
         self.assertGreater(int(np.count_nonzero(glow2[40:56, 8:24])), 0)   # (1,0) 距 POWER 斜对角 1 格 → 算光晕
 
+    def test_large_board_downscale_path_keeps_near_drops_far(self) -> None:
+        """0.3.9 S17b：大棋盘（scale>1 降采样膨胀路径）语义仍与精确膨胀一致。"""
+        h, w = int(ROWS * CELL), int(COLS * CELL)
+        hsv = np.zeros((h, w, 3), dtype=np.uint8)
+        hsv[:, :] = (95, 240, 220)
+        hsv[2 * 32 + 8:2 * 32 + 24, 2 * 32 + 8:2 * 32 + 24] = (25, 220, 240)      # 金豆 (2,2)
+        hsv[3 * 32 + 8:3 * 32 + 24, 2 * 32 + 8:2 * 32 + 24] = (60, 40, 180)      # (3,2) 紧邻光晕
+        hsv[15 * 32 + 8:15 * 32 + 24, 20 * 32 + 8:20 * 32 + 24] = (60, 40, 180)  # (15,20) 远处淡色高光
+        food = in_hsv_range(hsv, palette.SNAKE_FOOD_HSV[0])
+        zeros = np.zeros((h, w), dtype=np.uint8)
+        glow = glow_background_mask(hsv, food, zeros, CELL, CELL)
+        self.assertGreater(int(np.count_nonzero(glow[3 * 32:4 * 32, 2 * 32:3 * 32])), 0)
+        self.assertEqual(int(np.count_nonzero(glow[15 * 32:16 * 32, 20 * 32:21 * 32])), 0)
+
+
+_BOARD_BG = (10, 180, 220)      # RGB → HSV ≈ (95, 243, 220) 落在 SNAKE_BOARD_HSV 内
+_SPIKE_RED = (180, 20, 30)      # H≈179 / 0，S≈226，V=180
+_FOOD_YELLOW = (250, 210, 30)   # H≈24
+_POWER_GREEN = (30, 220, 60)    # H≈65
+
+
+class TestSnakeSpikeAndItems(unittest.TestCase):
+    """0.3.9 S19/S20：刺球显式标 SOLID；食物/道具按连通域质心落格（一颗只算 1 格）。"""
+
+    @staticmethod
+    def _board() -> GridBoard:
+        return GridBoard(0, 0, int(COLS * CELL), int(ROWS * CELL), rows=ROWS, cols=COLS)
+
+    @staticmethod
+    def _frame() -> np.ndarray:
+        frame = np.full((int(ROWS * CELL), int(COLS * CELL), 3), _BOARD_BG, dtype=np.uint8)
+        # 刺球（r=30px）：跨 (5,3)(5,4)(6,3)(6,4) 四格，相邻格距离 >30px 不命中
+        cv2.circle(frame, (int(4 * CELL), int(6 * CELL)), 30, _SPIKE_RED, -1)
+        cv2.circle(frame, (int(5.5 * CELL), int(10.5 * CELL)), 9, _FOOD_YELLOW, -1)      # 金豆 (10,5)
+        cv2.rectangle(frame, (int(8 * CELL + 6), int(14 * CELL + 6)),
+                      (int(9 * CELL - 6), int(15 * CELL - 6)), _POWER_GREEN, -1)         # 加速块 (14,8)
+        return frame
+
+    def test_spike_marked_solid_and_items_land_in_centroid_cell(self) -> None:
+        v = SnakeVision()
+        v._last_board = self._board()
+        v.analyze(self._frame())
+        raw = v.analyze(self._frame())   # 第二帧：两帧食物票满
+        for rc in ((5, 3), (5, 4), (6, 3), (6, 4)):
+            self.assertEqual(raw.labels[rc[0]][rc[1]], 'SOLID')
+        self.assertEqual(sorted(raw.spike_cells), [(5, 3), (5, 4), (6, 3), (6, 4)])
+        self.assertEqual(raw.labels[10][5], 'FOOD')
+        self.assertEqual(raw.labels[14][8], 'POWER')
+
+    def test_lone_red_particle_not_spike(self) -> None:
+        """0.3.9 S19b：死亡爆炸红粒子/红蛇头单格过门槛也不成 2×2 块 → 不算刺球。"""
+        frame = np.full((int(ROWS * CELL), int(COLS * CELL), 3), _BOARD_BG, dtype=np.uint8)
+        cv2.circle(frame, (int(6.5 * CELL), int(6.5 * CELL)), 8, _SPIKE_RED, -1)
+        v = SnakeVision()
+        v._last_board = self._board()
+        raw = v.analyze(frame)
+        self.assertEqual(raw.spike_cells, [])
+
+    def test_straddling_blob_counts_only_centroid_cell(self) -> None:
+        h, w = int(ROWS * CELL), int(COLS * CELL)
+        mask = np.zeros((h, w), dtype=np.uint8)
+        # 横跨 col 5 / col 6 交界：x 从 5*32+26 到 6*32+6，质心 x=191.5 → 只归一格 (10,5)
+        mask[10 * 32 + 10:10 * 32 + 22, 5 * 32 + 26:6 * 32 + 6] = 255
+        cells = SnakeVision._item_blob_cells(mask, self._board(), palette.SNAKE_FOOD_MIN_FRACTION)
+        self.assertEqual(cells, {(10, 5)})
+
+    def test_noise_blob_below_half_cell_ignored(self) -> None:
+        h, w = int(ROWS * CELL), int(COLS * CELL)
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[4 * 32 + 10:4 * 32 + 14, 4 * 32 + 10:4 * 32 + 14] = 255   # 16px² < 0.12×半格面积
+        self.assertEqual(SnakeVision._item_blob_cells(mask, self._board(), palette.SNAKE_FOOD_MIN_FRACTION), set())
+
 
 if __name__ == '__main__':
     unittest.main()

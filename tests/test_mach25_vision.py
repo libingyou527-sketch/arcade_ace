@@ -1,12 +1,17 @@
-"""25马赫视觉工具单测（0.3.9 M7/M11：实测车道换算 + 车锚像素阈值按 1080p 基准缩放）。"""
+"""25马赫视觉工具单测（0.3.9 M7/M11：实测车道换算 + 车锚像素阈值按 1080p 基准缩放；M15/M16：锥色相/粘连宽容、道具过滤）。"""
 
 from __future__ import annotations
 
 import unittest
+from unittest import mock
+
+import numpy as np
 
 from arcade_ace.data import palette
+from arcade_ace.games.mach25_brain import Hazard, TrackItem
 from arcade_ace.vision.mach25_vision import (
     Mach25RawFrame,
+    Mach25Vision,
     car_anchor_px_bounds,
     lane_from_car_x,
     lane_offset_to_x_ratio,
@@ -70,6 +75,89 @@ class TestMach25SteerConstants(unittest.TestCase):
         self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.35)
         self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.45)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)
+
+
+W, H = 1920, 1080
+Y_TOP = int(H * palette.MACH25_SCAN_Y_TOP)
+Y_BOTTOM = int(H * palette.MACH25_SCAN_Y_BOTTOM)
+
+
+def _hsv() -> np.ndarray:
+    return np.zeros((H, W, 3), dtype=np.uint8)
+
+
+class TestMach25ConeTuning(unittest.TestCase):
+    """M15：12-21 18:50 局金色隧道远距双锥 H≈169、粘连 37×15（aspect 0.41）都被旧阈值滤掉 → 全程“没锥”。"""
+
+    def test_golden_tunnel_merged_pair_detected(self) -> None:
+        hsv = _hsv()
+        hsv[500:515, 900:935] = (169, 200, 150)   # 两只锥被 close(5) 粘成一个 35×15 blob，H=169
+        v = Mach25Vision()
+        out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(out), 1)
+        self.assertTrue(-1.0 < out[0].lane < -0.5)
+
+    def test_normal_cone_still_detected(self) -> None:
+        hsv = _hsv()
+        hsv[400:430, 1000:1014] = (158, 200, 160)   # 常规紫锥（旧色相内）
+        v = Mach25Vision()
+        out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(out), 1)
+
+    def test_flat_stripe_still_filtered(self) -> None:
+        hsv = _hsv()
+        hsv[500:515, 900:990] = (169, 200, 150)     # aspect 15/90=0.17 过扁 → 不是锥
+        v = Mach25Vision()
+        self.assertEqual(v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60), [])
+
+
+class TestMach25ItemFilter(unittest.TestCase):
+    """M16：道具与尖锥共用近场/车体过滤；静止假道具走独立命名空间，和锥互不干扰。"""
+
+    def test_items_near_car_and_in_car_zone_dropped(self) -> None:
+        hsv = _hsv()
+        hsv[520:560, 940:970] = (30, 150, 180)    # 远处绿 boost（y≈0.52，路中）→ 保留
+        hsv[900:940, 940:970] = (30, 150, 180)    # 近场（y≈0.87 ≥ NEAR_Y_MAX）→ 丢
+        hsv[820:850, 950:980] = (30, 150, 180)    # 车体遮挡区（y≈0.787 ≥ 0.78 且贴着车锚）→ 丢
+        hsv[690:730, 940:990] = (25, 170, 210)    # 橙色引擎盖（y≈0.676 ≥ 0.62 且贴着车锚）→ 丢
+        hsv[600:616, 1000:1012] = (30, 150, 180)  # 12×16 小碎片（< 4×min_area）→ 丢
+        v = Mach25Vision()
+        items = v._detect_items(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].kind, 'boost')
+        self.assertAlmostEqual(items[0].y, 560.0 / H, places=3)
+
+    def test_green_road_hue_not_boost(self) -> None:
+        # 12-21 18:50 绿隧道路面色阶 H≈42–45：收窄 BOOST_HSV 上界后不再命中
+        hsv = _hsv()
+        hsv[500:545, 800:1110] = (44, 220, 190)
+        v = Mach25Vision()
+        self.assertEqual(v._detect_items(hsv, H, W, Y_TOP, Y_BOTTOM, 60), [])
+
+    def test_item_static_filter_isolated_from_hazards(self) -> None:
+        v = Mach25Vision()
+        key = (0.5, 0.5)
+        hz = Hazard(lane=0.0, y=0.5, kind='cone')
+        item_key = ('boost', 0.5, 0.5)
+        it = TrackItem(kind='boost', lane=0.0, y=0.5)
+        with mock.patch('arcade_ace.vision.mach25_vision.time.monotonic') as clock:
+            # 锥：只出现 1 次（不触发静止拦截）
+            clock.return_value = 100.0
+            self.assertEqual(len(v._drop_static([(key, hz)])), 1)
+            # 道具：同一屏幕位置持续 1.5s 出现 4 次 → 判为静止假道具
+            for t in (101.5, 102.0, 102.5, 103.0):
+                clock.return_value = t
+                kept = v._drop_static([(item_key, it)], v._item_static_seen, v._item_static_blocked)
+                if t < 103.0:
+                    self.assertEqual(len(kept), 1)
+                else:
+                    self.assertEqual(kept, [])
+            # 同一时刻锥的 key 不受道具拦截影响；移动中的道具（key 变了）也不被拦
+            clock.return_value = 103.0
+            self.assertEqual(len(v._drop_static([(key, hz)])), 1)
+            moving_key = ('boost', 0.54, 0.50)
+            kept2 = v._drop_static([(moving_key, it)], v._item_static_seen, v._item_static_blocked)
+            self.assertEqual(len(kept2), 1)
 
 
 if __name__ == '__main__':

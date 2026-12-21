@@ -876,6 +876,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
             body = [[int(r), int(c)] for (r, c) in state.player_body[:RING_BODY_LIMIT]]
             orange: list[list[int]] = []
             raw_head: list[int] | None = None
+            food_cells: list[list[int]] = []
+            power_cells: list[list[int]] = []
+            spike_cells: list[list[int]] = []
             if raw is not None:
                 if raw.head_cell is not None:
                     raw_head = [int(raw.head_cell[0]), int(raw.head_cell[1])]
@@ -887,8 +890,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
                             orange.append([int(rr), int(cc)])
                             if len(orange) >= RING_BODY_LIMIT:
                                 break
+                        elif row[cc] == 'FOOD':
+                            food_cells.append([int(rr), int(cc)])
+                        elif row[cc] == 'POWER':
+                            power_cells.append([int(rr), int(cc)])
                     if len(orange) >= RING_BODY_LIMIT:
                         break
+                # 0.3.9 S19：刺球格与食物/道具格都进环缓冲，方便实机逐帧核对位置
+                spike_cells = [[int(r), int(c)] for (r, c) in (raw.spike_cells or [])]
             age = self.tracker.head_age(now)
             rec = {
                 't': round(now - self._play_started_at, 3),
@@ -901,6 +910,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 'body': body,
                 'raw_head': raw_head,
                 'orange': orange,
+                # 0.3.9 S19/S20：本帧 FOOD/POWER 格（连通域质心归格后）与刺球格（2×2）——逐帧核对位置/偏移用
+                'food': food_cells,
+                'power': power_cells,
+                'spike': spike_cells,
                 'rej_head': list(self._last_rejected_head) if self._last_rejected_head is not None else None,
                 'rej_why': self._last_rejected_reason,
                 'age': round(age, 3),
