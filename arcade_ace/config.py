@@ -236,7 +236,8 @@ class ArcadeAceConfig(ApplicationConfig):
 
     @property
     def mach25_enable_m3(self) -> bool:
-        """0.3.9 M3 挂账开关：默认 False（M1 holdout tol0.30 未达 90% 前不启用换道决策，只做门禁 + 结算）。"""
+        """0.3.9 M3 换道决策开关：默认 False（验证期保持默认关、配置可开；实机验证通过后再单独提交翻默认 True）。
+        M1 离线指标（tools/eval_mach25_m1.py）仅作视觉层诊断参考、不再是门禁；M3 去留由实机验证决定。"""
         return bool(self.get('mach25_enable_m3', False))
 
     @mach25_enable_m3.setter

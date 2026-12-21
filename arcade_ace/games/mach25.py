@@ -12,7 +12,7 @@
   150/180ms 不稳、300ms 已连换 2 条；抖动 ±0.3 道、非单调 → 精度靠 raw.car_x 闭环，时长只做最小按住与上限兜底）。
 - M8：`vision.analyze(screen, lane=self._lane)` 只传实测车道；按住后车锚没动 → 告警「按键未生效」。
 - M9：结算得分只取「本轮得分」（`extract_round_score_from_words`），不再取 max / 最高得分。
-- M3 挂账默认关闭（`mach25_enable_m3=False`）：本版只做门禁 + 结算，M1 holdout 达标前不换道。
+- M3 换道决策默认关闭（`mach25_enable_m3=False`）：配置打开即启用换道（2026-12-21 起 M1 离线指标只作视觉层诊断参考、不再是门禁；M3 去留由实机验证决定）；默认关时只做门禁 + 结算。
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class Mach25Op(BaseArcadeGameOp):
             log.warning('25马赫：配置车道数=%d 超出游戏实际（5），按 5 处理；如需自定义请改回 5', self.lane_count)
             self.lane_count = 5
         self.vision: Mach25Vision = Mach25Vision(self.lane_count)
-        # 0.3.9 M3 挂账默认关闭：只做门禁 + 结算（M4/M5）；M1 holdout 达标后由配置 mach25_enable_m3=True 才开换道
+        # 0.3.9 M3 换道决策：默认关闭，配置 mach25_enable_m3=True 即启用换道（M1 离线指标仅诊断参考、不是门禁；去留由实机验证决定）；默认关时只做门禁 + 结算（M4/M5）
         raw_m3_flag = getattr(config, 'mach25_enable_m3', False)
         self._m3_enabled: bool = bool(raw_m3_flag) if isinstance(raw_m3_flag, (bool, int)) else False
         self.brain: Mach25Brain = Mach25Brain(str(getattr(config, 'mach25_profile', 'high_score')),
@@ -194,7 +194,7 @@ class Mach25Op(BaseArcadeGameOp):
             clocks_collected=self._clocks_collected,
         )
         action = self.brain.decide(state)
-        # 0.3.9 M3 挂账：换道决策默认关闭 → 保命闪避同样不发键（只保速）
+        # 0.3.9 M3：换道决策关闭（配置 mach25_enable_m3=false）→ 保命闪避同样不发键（只保速）
         safety = self._safety_steer(raw, invincible) if self._m3_enabled else 0
         if safety != 0:
             # 保命优先：动态规划有时会为了后续收益留在原车道，但锥已经贴脸时先躲再说
@@ -279,7 +279,7 @@ class Mach25Op(BaseArcadeGameOp):
             self._static_since = 0.0
             log.info('25马赫：确认进入比赛（剩余时间 %s，速度 %s KM/H），车道重置为 %d；M3 换道决策=%s',
                      self._time_left, self._speed_kmh, round(self._lane),
-                     '开' if self._m3_enabled else '关（挂账：M1 holdout 未达 90%，本局只做门禁+结算）')
+                     '开' if self._m3_enabled else '关（配置关闭：本局只做门禁+结算）')
             if bool(getattr(self.config, 'debug_save_frames', False)):
                 save_debug_frame(self.ctx, screen, 'mach25_race')
             return 'ready'
@@ -446,7 +446,7 @@ class Mach25Op(BaseArcadeGameOp):
         if not self._race_ready:
             return  # 门禁没过：绝不发方向键（会变成在选车界面切车）
         if not self._m3_enabled:
-            return  # M3 挂账关闭：不发方向键（brain 已返回 keep，这里再兜一道）
+            return  # M3 关闭：不发方向键（brain 已返回 keep，这里再兜一道）
         mono = time.monotonic()
         if mono - self._steer_released_mono < float(palette.MACH25_STEER_COOLDOWN_S):
             return  # 松手后 0.1s 内不再发

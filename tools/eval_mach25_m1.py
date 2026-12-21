@@ -3,7 +3,7 @@
 
 定位：**M1 验收专用、非运行依赖** —— 插件运行时（`arcade_ace/`）不 import 本脚本，
 打包/上机运行不需要它；保留在仓库只供人工对新素材重跑 M1 留出验收。
-（换道门禁：M1 达标前 M3 保持默认关闭；M1 达标标准见下，已写死。）
+（定位：视觉层离线诊断参照；2026-12-21 起 M1 离线指标**不再是 M3 开关门禁**，M3 去留由实机验证决定；达标标准见下。）
 
 口径（= docs/校准指南.md §5「现行口径」，确定性可复现）
 --------------------------------------------------------
@@ -36,7 +36,7 @@ M1 达标标准（**方案 A，从严，写死**；输出首部每次都会打�
 3. **达标条件**：holdout 绝对车道 **tol0.30 点估计 ≥ `PASS_TOL30_POINT`（0.90）且 Wilson 95% 下界 ≥
    `PASS_TOL30_WILSON_LO`（0.85）**；
 4. 同时报 tol0.35 与 `d` 的中位 / P75 / P90（+整帧簇 bootstrap 95% CI）、每帧命中率中位/P75/P90；
-5. **达标才允许开 M3**（且开前先做 M7 单向到位判定）；**不达标继续挂账、M3 保持默认关闭**。
+5. **仅作视觉层诊断参考**：2026-12-21 起 M1 离线指标**不再作为 M3 开关门禁**；M3 去留由实机验证（换道到位率、撞锥、得分）决定。
 
 退出码（写死）
 --------------
@@ -428,7 +428,7 @@ def _print_standard(min_cone_frames: int) -> None:
           '打印「样本不足 200 锥，不得判定达标」，exit %d）' % (PASS_MIN_HOLDOUT_CONES, EXIT_TOO_FEW_CONES))
     print('  ③ 达标条件：holdout 绝对车道 tol0.30 点估计 ≥%.2f 且 Wilson 95%% 下界 ≥%.2f；'
           '同时报 tol0.35 与 d 中位/P75/P90' % (PASS_TOL30_POINT, PASS_TOL30_WILSON_LO))
-    print('  ④ 达标才允许开 M3（开前先做 M7 单向到位判定）；不达标继续挂账、M3 保持默认关闭')
+    print('  ④ 仅作视觉层诊断参考：M1 离线指标不再是 M3 开关门禁（2026-12-21 解除；M3 去留由实机验证决定）')
     print('[M1 退出码] %d=holdout ≥%d 锥且已判定（看点估计+Wilson 下界）；%d=带锥帧 <%d（不出参考数字）；'
           '%d=可出参考数字但 <%d 锥（不做达标判定）；%d=参数/素材错误' % (
               EXIT_OK, PASS_MIN_HOLDOUT_CONES, EXIT_TOO_FEW_FRAMES, MIN_HOLDOUT_CONE_FRAMES,
@@ -534,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         hf, args.min_holdout_cone_frames, hs['n'], PASS_MIN_HOLDOUT_CONES))
     if gate == EXIT_TOO_FEW_CONES:
         print('[M1 判定] 样本不足 200 锥，不得判定达标（holdout 带锥数 %d < %d；带锥帧 %d ≥ %d，以上参考数字已出）→ '
-              'M3 保持默认关闭（exit %d）' % (
+              '仅作诊断参考、不阻断实机验证（exit %d）' % (
                   hs['n'], PASS_MIN_HOLDOUT_CONES, hf, args.min_holdout_cone_frames, EXIT_TOO_FEW_CONES))
         return EXIT_TOO_FEW_CONES
 
@@ -543,12 +543,12 @@ def main(argv: list[str] | None = None) -> int:
     ok_lo = wlo >= PASS_TOL30_WILSON_LO
     if ok_point and ok_lo:
         print('[M1 判定] exit 0；holdout 带锥帧=%d（≥%d）；带锥数=%d（≥%d）；tol0.30=%.3f（≥%.2f ✓；Wilson 下界=%.3f ≥%.2f ✓）→ 达标；'
-              '可评估打开 M3（开前先做 M7 单向到位判定）；tol0.35=%.3f；d 中位=%.3f/P75=%.3f/P90=%.3f'
+              '可评估打开 M3（开前先做 M7 单向到位判定；离线指标仅参考，实机验证为准）；tol0.35=%.3f；d 中位=%.3f/P75=%.3f/P90=%.3f'
               % (hf, args.min_holdout_cone_frames, hs['n'], PASS_MIN_HOLDOUT_CONES, hs['p30'], PASS_TOL30_POINT,
                  wlo, PASS_TOL30_WILSON_LO, hs['p35'], hs['med'], hs['p75'], hs['p90']))
     else:
         print('[M1 判定] exit 0；holdout 带锥帧=%d（≥%d）；带锥数=%d（≥%d）；tol0.30=%.3f（点估计 %s%.2f）；Wilson 下界=%.3f（%s%.2f）→ 未达标 → '
-              'M3 继续保持默认关闭（挂账）；tol0.35=%.3f；d 中位=%.3f/P75=%.3f/P90=%.3f'
+              '仅作诊断参考、不阻断实机验证；tol0.35=%.3f；d 中位=%.3f/P75=%.3f/P90=%.3f'
               % (hf, args.min_holdout_cone_frames, hs['n'], PASS_MIN_HOLDOUT_CONES, hs['p30'],
                  '≥' if ok_point else '<', PASS_TOL30_POINT, wlo, '≥' if ok_lo else '<', PASS_TOL30_WILSON_LO,
                  hs['p35'], hs['med'], hs['p75'], hs['p90']))

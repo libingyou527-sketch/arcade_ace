@@ -148,7 +148,7 @@ class TestMach25Brain(unittest.TestCase):
         state2 = Mach25State(lane=2.0, hazards=[], lane_count=5)
         self.assertEqual(Mach25Brain('high_score', m3_enabled=True).decide(state2).steer, 0)
 
-    # ---------------------------------------------------------- 0.3.9 M3 挂账：默认关闭
+    # ---------------------------------------------------------- 0.3.9 M3：默认关闭（配置可开；M1 离线指标仅诊断参考、非门禁）
     def test_m3_disabled_by_default_keeps_lane(self) -> None:
         # 默认 Mach25Brain 不启用 M3：本车道贴脸锥 + 邻道有时钟，也只保速不换道
         state = Mach25State(
