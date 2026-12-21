@@ -13,7 +13,7 @@
   换算（锚点 fallback 时保持上次实测值）；`steer_arrived` 仅作松手原因（'到位'/'按时'）标注。
 - M8：`vision.analyze(screen, lane=self._lane)` 只传实测车道；按住后车锚没动 → 告警「按键未生效」。
 - M9：结算得分只取「本轮得分」（`extract_round_score_from_words`），不再取 max / 最高得分。
-- M3 换道决策默认关闭（`mach25_enable_m3=False`）：配置打开即启用换道（2026-12-21 起 M1 离线指标只作视觉层诊断参考、不再是门禁；M3 去留由实机验证决定）；默认关时只做门禁 + 结算。
+- M3 换道决策默认关闭（`mach25_enable_m3=False`）：配置打开即启用换道（离线固定车道评估已废弃：跑道不固定，M3 去留由实机验证决定）；默认关时只做门禁 + 结算。
 
 0.3.9 M13（12-21 17:21 局：M3 开、2694 分 12.0s）：
 - 实机日志：`松开 right（到位，按住 0.38s，实测车道 -0.02→1.29）` → 惯性滑到 2.00 顶死右墙 → 之后 left 4 次
@@ -143,7 +143,7 @@ class Mach25Op(BaseArcadeGameOp):
             log.warning('25马赫：配置车道数=%d 超出游戏实际（5），按 5 处理；如需自定义请改回 5', self.lane_count)
             self.lane_count = 5
         self.vision: Mach25Vision = Mach25Vision(self.lane_count)
-        # 0.3.9 M3 换道决策：默认关闭，配置 mach25_enable_m3=True 即启用换道（M1 离线指标仅诊断参考、不是门禁；去留由实机验证决定）；默认关时只做门禁 + 结算（M4/M5）
+        # 0.3.9 M3 换道决策：默认关闭，配置 mach25_enable_m3=True 即启用换道（离线评估已废弃、跑道不固定，去留由实机验证决定）；默认关时只做门禁 + 结算（M4/M5）
         raw_m3_flag = getattr(config, 'mach25_enable_m3', False)
         self._m3_enabled: bool = bool(raw_m3_flag) if isinstance(raw_m3_flag, (bool, int)) else False
         self.brain: Mach25Brain = Mach25Brain(str(getattr(config, 'mach25_profile', 'high_score')),

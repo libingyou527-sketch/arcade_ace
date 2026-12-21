@@ -153,12 +153,10 @@ class Mach25Brain:
     """多步车道动态规划：提前绕锥墙、按价值吃道具、无敌/减速战术运营。
 
     0.3.9 M3 换道决策：`m3_enabled` 默认 **False**（配置 `mach25_enable_m3` 可开；验证期保持默认关，实机验证通过后
-    再单独提交翻默认 True）。**M1 离线指标（`tools/eval_mach25_m1.py`，方案 A：holdout 带锥帧 ≥30 出参考数字、
-    带锥数 ≥200 才判定、绝对车道 tol0.30 点估计 ≥0.90 且 Wilson 95% 下界 ≥0.85）只作视觉层诊断参考，
-    不再是 M3 开关门禁（2026-12-21 解除）**；M3 去留由实机验证（换道到位率、撞锥、得分）决定。关闭时
-    `decide()` 只返回 keep（reason='m3_disabled_keep'），操作层只做门禁 + 结算（M4/M5）。M10 标定已定稿
-    （`MACH25_STEER_HOLD_S=0.20 / HOLD_MAX_S=0.30`）；打开后换道闭环按 M7 单向到位判定（沿转向方向 ≥ 目标−0.35 道即到位）。
-    2026-12-21 参考数字：0.5s 原抽 tail 73 锥 0.685 / 0.2s 重抽 tail 69 锥 0.565（均 exit 4，仅参考）。
+    再单独提交翻默认 True）。离线固定车道评估已废弃（跑道不固定，离线指标无代表意义）；M3 去留只由实机验证
+    （换道到位率、撞锥、得分）决定。关闭时 `decide()` 只返回 keep（reason='m3_disabled_keep'），操作层只做
+    门禁 + 结算（M4/M5）。M10 标定已定稿（`MACH25_STEER_HOLD_S=0.20 / HOLD_MAX_S=0.30`）；打开后换道闭环按
+    M7 单向到位判定（沿转向方向 ≥ 目标−0.35 道即到位）。
     """
 
     def __init__(self, profile: str = 'high_score', m3_enabled: bool = False) -> None:
@@ -430,7 +428,7 @@ class Mach25Brain:
         cur = int(round(state.lane))
         cur = max(lo, min(hi, cur))
         # 0.3.9 M3 默认关闭：不换道、只保速（保持当前车道）——配置 mach25_enable_m3=True 即启用；
-        # M1 离线指标（holdout ≥200 锥 + tol0.30≥0.90 + Wilson 下界≥0.85）仅作视觉层诊断参考、不是门禁（参考：0.5s tail 73 锥 0.685 / 0.2s tail 69 锥 0.565）
+        # 离线固定车道评估已废弃（跑道不固定），M3 去留只由实机验证决定
         if not self.m3_enabled:
             return Mach25Action(0, 'm3_disabled_keep', cur)
         ignore_hazards = state.invincible and self.profile != 'pacifist'
