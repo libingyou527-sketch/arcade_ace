@@ -14,7 +14,7 @@ from one_dragon.utils.log_utils import log
 
 from .. import const
 from ..core.frame_reader import save_debug_frame
-from ..vision.snake_vision import SnakeRawFrame, SnakeVision
+from ..vision.snake_vision import SnakeRawFrame, SnakeVision, head_reject_reason
 from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, rel_roi
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
@@ -53,6 +53,7 @@ HOT_RESEND_S = 0.09            # 紧急/预警时，同一格内允许隔这么�
 HOT_RESEND_MAX = 3
 HOT_RESEND_GLOBAL_S = 0.30     # 两次 hot 补发之间的全局最小间隔
 VISION_SAFETY_DEDUP_S = 0.12   # 0.3.7 C7：视觉兜底同一 (头,逃命方向) 去重窗口（100~150ms，窗口外可补发）
+BOOST_REON_COOLDOWN_S = 0.15   # 0.3.9 修复：加速 OFF 后至少隔这么久才允许再 ON（12-21 14:13 局 4.5s 内 J 键 ON/OFF 抖了 10+ 次）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
 CELL_SAMPLE_MAX = 5            # 0.3.7 C9：每档格周期样本窗口（最近 5 个取中位；收紧采样后窗口改短、收敛更快）
 RING_SECONDS = 2.0             # 0.3.7 C10：死亡诊断环形缓冲覆盖的最近时长（秒）
@@ -434,27 +435,35 @@ class SnakeDuelOp(BaseArcadeGameOp):
         cell_dt = select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down)
         self._cell_dt_ema = cell_dt
 
-        # 假蛇头过滤：视觉蛇头落在「食物/道具」标签格 = 误识别（自己的头不会在食物格里）；落在
-        # 「SOLID」标签格 = 多半把敌蛇头当成了玩家蛇头（白眼配对允许 SOLID 格，敌蛇同样是白眼+紫身）。
-        # 必须看 raw.labels：build_state 会把蛇头格在 grid 里强写成 CELL_PLAYER，查 grid 什么都查不到。
-        vision_head: tuple[int, int] | None = (head_r, head_c)
+        # 假蛇头过滤：视觉蛇头落在「食物/道具」标签格 = 误识别；落在纯「SOLID」标签格 = 多半把敌蛇头
+        # 当成了玩家蛇头（白眼配对允许 SOLID 格）。必须看 raw.labels：build_state 会把蛇头格在 grid
+        # 里强写成 CELL_PLAYER，查 grid 什么都查不到。
+        # 0.3.9 修复（S12）：① vision_head 只取 raw.head_cell（白眼确认过的原始视觉头）；raw.head_cell=None
+        # 时 build_state 会用「离上帧头最近的橙色端点」猜个头（12-21 14:13 局猜出 (4,5)）——那只能给决策
+        # 兜底，绝不能当视觉观测喂 tracker / _vision_safety（那局兜底就是拿 (4,5) 发了 UP 乱键）；
+        # ② SOLID 格四邻还有 PLAYER 橙身（真头正从自己身上滑进过渡帧）→ 不拒，与 vision allow_solid 同口径。
+        vision_head: tuple[int, int] | None = None
+        raw_head = getattr(raw, 'head_cell', None) if raw is not None else None
+        if raw_head is not None and 0 <= int(raw_head[0]) < state.rows and 0 <= int(raw_head[1]) < state.cols:
+            vision_head = (int(raw_head[0]), int(raw_head[1]))
         rejected_head: tuple[int, int] | None = None
         if vision_head is not None:
             vr, vc = vision_head
-            lab: str | None = None
             labels = getattr(raw, 'labels', None) if raw is not None else None
+            reason: str | None = None
             if labels and 0 <= vr < len(labels) and 0 <= vc < len(labels[vr]):
-                lab = labels[vr][vc]
+                reason = head_reject_reason(labels, vr, vc, bool(state.invincible))
             elif 0 <= vr < state.rows and 0 <= vc < state.cols:
                 vcell = state.grid[vr][vc]
-                if vcell in (CELL_FOOD, CELL_POWER):
-                    lab = 'FOOD'
-                elif vcell == CELL_SOLID:
-                    lab = 'SOLID'
-            if lab in ('FOOD', 'POWER') or (lab == 'SOLID' and not state.invincible):
+                if vcell == CELL_FOOD:
+                    reason = 'food'
+                elif vcell == CELL_POWER:
+                    reason = 'power'
+                elif vcell == CELL_SOLID and not state.invincible:
+                    reason = 'solid'
+            if reason is not None:
                 # 0.3.9 S8：被拒头不直接丢弃 —— 交给门控走同一 pending 机制（连续 2 帧互相连续 → 硬同步）
                 rejected_head = vision_head
-                reason = 'food' if lab == 'FOOD' else ('power' if lab == 'POWER' else 'solid')
                 if reason == 'food':
                     self._head_reject_food += 1
                 elif reason == 'power':
@@ -722,6 +731,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
         try:
             if boost and not self._boost_down:
+                # 0.3.9 修复：刚松开加速 ≤BOOST_REON_COOLDOWN_S 内不再立刻按住（抑制直行/障碍边界上的 ON/OFF 抖动）
+                if time.monotonic() - self._boost_switched_at < BOOST_REON_COOLDOWN_S:
+                    return
                 self.driver.key_down(attack_key)
                 self._boost_down = True
                 self._boost_switches += 1

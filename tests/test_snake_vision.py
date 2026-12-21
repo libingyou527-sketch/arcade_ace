@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.vision.grid_board import GridBoard
-from arcade_ace.vision.snake_vision import SnakeVision
+from arcade_ace.vision.snake_vision import SnakeVision, head_reject_reason
 
 ROWS, COLS = 25, 29
 CELL = 32.0
@@ -78,6 +78,39 @@ class TestSnakeVisionEnemyEyes(unittest.TestCase):
         v._record_enemy_eye_head(13, 18, 2)
         v._record_enemy_eye_head(13, 9, 0)
         self.assertEqual(v._enemy_eye_heads, [(13, 18, 2), (13, 9, 0)])
+
+
+class TestHeadRejectReason(unittest.TestCase):
+    """0.3.9 修复 S12：假蛇头过滤（真头滑入过渡帧被标 SOLID 但接着橙身 → 不再误拒）。"""
+
+    @staticmethod
+    def _labels(center: str, neighbor: str = 'EMPTY') -> list[list[str]]:
+        labels = _empty_labels()
+        labels[5][6] = center
+        labels[4][6] = neighbor
+        return labels
+
+    def test_food_and_power_rejected(self) -> None:
+        self.assertEqual(head_reject_reason(self._labels('FOOD'), 5, 6, False), 'food')
+        self.assertEqual(head_reject_reason(self._labels('POWER'), 5, 6, False), 'power')
+
+    def test_isolated_solid_rejected(self) -> None:
+        labels = _empty_labels()
+        labels[5][6] = 'SOLID'
+        self.assertEqual(head_reject_reason(labels, 5, 6, False), 'solid')
+
+    def test_solid_adjacent_to_player_body_not_rejected(self) -> None:
+        # 12-21 14:13 局现场：蛇头 (5,6) 被标 SOLID，但四邻 (4,6) 是 PLAYER 橙身 → 真头过渡帧
+        self.assertIsNone(head_reject_reason(self._labels('SOLID', neighbor='PLAYER'), 5, 6, False))
+
+    def test_invincible_solid_not_rejected(self) -> None:
+        self.assertIsNone(head_reject_reason(self._labels('SOLID'), 5, 6, True))
+
+    def test_player_empty_or_invalid(self) -> None:
+        self.assertIsNone(head_reject_reason(self._labels('PLAYER'), 5, 6, False))
+        self.assertIsNone(head_reject_reason(self._labels('EMPTY'), 5, 6, False))
+        self.assertIsNone(head_reject_reason(None, 5, 6, False))
+        self.assertIsNone(head_reject_reason(self._labels('SOLID'), 99, 99, False))
 
 
 if __name__ == '__main__':

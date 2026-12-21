@@ -854,6 +854,27 @@ def _player_neighbor_count(labels: list[list[str]], r: int, c: int) -> int:
     return cnt
 
 
+def head_reject_reason(labels: list[list[str]] | None, row: int, col: int,
+                       invincible: bool) -> str | None:
+    """0.3.9 修复（S12）：蛇头格是否应被「假蛇头过滤」拒掉，返回 'food'/'power'/'solid' 或 None。
+
+    旧逻辑：蛇头格标 SOLID 且非无敌 → 一律拒（当成敌蛇头）。真机 12-21 14:13 局蛇头刚滑进
+    过渡帧/彩色边缘格时该格临时被标 SOLID，真头被拒 → 门控失步 → 视觉兜底拿错位蛇头乱发键。
+    新口径与 vision 的 allow_solid 一致：SOLID 格四邻还有 PLAYER 橙身（蛇头接着自己的身体）→
+    视为真头过渡帧，不拒；只有孤立的纯 SOLID 格（敌蛇白眼+紫身）才拒。
+    """
+    if not labels or not (0 <= row < len(labels)) or not (0 <= col < len(labels[row])):
+        return None
+    lab = labels[row][col]
+    if lab == 'FOOD':
+        return 'food'
+    if lab == 'POWER':
+        return 'power'
+    if lab == 'SOLID' and not invincible and _player_neighbor_count(labels, row, col) == 0:
+        return 'solid'
+    return None
+
+
 def _body_neighbor_count(labels: list[list[str]], r: int, c: int, include_solid: bool = True) -> int:
     """蛇头邻接的蛇身格数：普通头只数 PLAYER，无敌/彩色头额外计入 SOLID 彩色蛇身格。"""
     rows = len(labels)
