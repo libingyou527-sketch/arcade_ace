@@ -597,8 +597,8 @@ def main() -> int:
     ap.add_argument('--inject', choices=('auto',) + _INJECT_METHODS, default='auto',
                     help='独立后端的发键方式（默认 auto=sendinput_scan）；inject 模式会忽略此项、逐个试')
     ap.add_argument('--inject-ms', type=int, default=1200, help='inject 模式每种方式按住时长（毫秒，默认 1200）')
-    ap.add_argument('--hold-ms', default='300,600,1000,1500,2000',
-                    help='steer 模式要测的按住时长（毫秒，逗号分隔；第一轮 50–300 已测全 0，默认改长档）')
+    ap.add_argument('--hold-ms', default='50,100,150,200,300',
+                    help='steer 模式要测的按住时长（毫秒，逗号分隔；注入修通后回到 M10 原口径 50–300）')
     ap.add_argument('--trials', type=int, default=3, help='每档重复次数（默认 3）')
     ap.add_argument('--settle', type=float, default=0.8, help='松手后采样/等待秒数（默认 0.8）')
     ap.add_argument('--probe-ms', type=int, default=2000, help='probe 模式按住时长（毫秒，默认 2000）')
