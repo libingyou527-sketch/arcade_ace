@@ -205,8 +205,8 @@ MACH25_LANE_OFFSET_MAX = 2.8   # 离车超过这么多车道宽度的锥/道具�
 # 0.3.9 M7：实测车道换算（车锚 car_x → 车道号）：lane = (car_x − 0.5) / pitch(MACH25_CAR_ROW_Y)
 MACH25_LANE_CENTER_X = 0.5
 MACH25_CAR_ROW_Y = 0.92
-MACH25_STEER_HOLD_S = 0.18       # M7 临时值：单次换道最短按住时长（待 tools/calibrate_mach25_steer.py 人工标定后回填）
-MACH25_STEER_HOLD_MAX_S = 0.45   # M7：单次换道最长按住时长（超时强制松手）
+MACH25_STEER_HOLD_S = 0.20       # M7 最短按住时长（M10 标定 2026-12-21：200ms→0.63 道「换 1 条」；150ms 不稳定、300ms 已连换 2 条；仍建议 180–280 补测确认）
+MACH25_STEER_HOLD_MAX_S = 0.30   # M7：单次换道最长按住时长（超时强制松手；标定 300ms 实测 1.83–2.17 道，上限 0.45→0.30）
 MACH25_STEER_ARRIVE_TOL = 0.35   # M7：实测车道与目标车道差 ≤ 此值 → 到位松手（单位：车道）
 # 道路透视模型（扫描带遮罩用；相机不横向跟车，所以只用来限定「大致的路面走廊」，不做车道换算）
 MACH25_ROAD: dict[str, float] = {
