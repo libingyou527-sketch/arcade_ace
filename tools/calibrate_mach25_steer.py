@@ -21,6 +21,11 @@
 --------------------------------------------
     D:\\tools\\ZZZ-OD\\.venv\\Scripts\\python.exe tools\\calibrate_mach25_steer.py
 
+**不需要先启动 ZZZ-OD 界面、也不需要开插件**（脚本自己 `ZContext().init()` 取控制器；但 ZZZ-OD 配置需已初始化过，
+即平时能正常用）。**只要绝区零游戏已打开、人在 25 马赫比赛里**即可；不要和 ZZZ-OD 的自动任务同时跑（会抢键盘）。
+脚本在每次发键前会调用 `ctrl.active_window()` 把游戏窗口切到前台（在终端按回车后前台是终端，不切会打空），
+所以**回车之后不要再去点终端窗口**；要看进度就隔着窗口看，别点。
+
 可选参数：`--hold-ms 50,100,150,200,300 --trials 3 --settle 0.8 --left-key a --right-key d`。
 跑完把打印出来的表格整段贴回给助手，由助手定最终 `MACH25_STEER_HOLD_S` 并写进 docs/校准指南.md。
 """
@@ -123,6 +128,14 @@ def main() -> int:
             print(f'[标定] 截图失败：{exc}')
             return None
 
+    def activate_game() -> None:
+        """把游戏窗口切到前台：pynput 前台键盘只发给当前前台窗口（在终端按回车后前台是终端）。"""
+        try:
+            ctrl.active_window()
+            time.sleep(0.15)
+        except Exception as exc:  # noqa: BLE001
+            print(f'[标定] 激活游戏窗口失败（请手动点一下游戏窗口再继续）：{exc}')
+
     vision = Mach25Vision(5)
     rows: list[dict] = []
     held_key: str | None = None
@@ -130,10 +143,12 @@ def main() -> int:
     last_dir = 'right'
     try:
         input('[标定] 请人工进入 25 马赫比赛、跑到一段直道（尽量没锥），然后按回车开始…')
+        activate_game()
         for hold_ms in hold_list:
             for trial in range(1, args.trials + 1):
                 result = None
                 for attempt in range(1, args.max_retry + 1):
+                    activate_game()   # 每次采样前都确保前台是游戏窗口（期间你 Alt-Tab 过也不会打空）
                     base = _median_car_x(vision, grab)
                     if base is None:
                         print(f'[标定] {hold_ms}ms #{trial} 起始车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}')
