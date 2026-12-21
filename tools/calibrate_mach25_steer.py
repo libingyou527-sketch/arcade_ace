@@ -41,6 +41,9 @@
   - `--mode probe`：按住 `--probe-ms`（默认 2000）一个方向，**按住期间**每 ~0.1s 打印一行 car_x（看车到底动不动、动多快）；
   - `--mode manual`：脚本**不发任何键**，只采样 `--manual-s`（默认 12）秒；由人切回游戏手动「按住 d 约 2s → 按住 a 约 2s」，
     用来区分「车锚测量看不到换道」还是「脚本发键没被游戏接收」。
+  - `--mode inject`：诊断第二轮实测「manual 有响应、脚本发键无效」→ 独立后端依次用 4 种 ctypes 注入方式
+    （sendinput_scan → sendinput_vk → keybd_event → postmessage）各按住 `--inject-ms`（默认 1200）并逐帧采样 car_x，
+    看哪种方式能让车动；`--inject <方式>` 可指定 steer/probe 用哪种方式发键（默认 auto=sendinput_scan）。
 """
 
 from __future__ import annotations
@@ -70,6 +73,42 @@ def _ensure_zzz_src(zzz_src: str) -> None:
 # ============================================================ 独立后端（ctypes + PIL，不依赖 zzz_od）
 _GAME_TITLE_HINTS = ('绝区零', 'Zenless')
 _GAME_PROC_HINT = 'zenlesszonezero'
+
+# ---- SendInput 结构（x64 下 INPUT=40 字节；KEYBDINPUT 的 dwExtraInfo 必须用指针宽度）
+from ctypes import wintypes  # noqa: E402
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [('dx', wintypes.LONG), ('dy', wintypes.LONG), ('mouseData', wintypes.DWORD),
+                ('dwFlags', wintypes.DWORD), ('time', wintypes.DWORD), ('dwExtraInfo', ctypes.c_void_p)]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [('wVk', wintypes.WORD), ('wScan', wintypes.WORD), ('dwFlags', wintypes.DWORD),
+                ('time', wintypes.DWORD), ('dwExtraInfo', ctypes.c_void_p)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [('uMsg', wintypes.DWORD), ('wParamL', wintypes.WORD), ('wParamH', wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [('mi', _MOUSEINPUT), ('ki', _KEYBDINPUT), ('hi', _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [('type', wintypes.DWORD), ('u', _INPUTUNION)]
+
+
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_SCANCODE = 0x0008
+_INPUT_KEYBOARD = 1
+# 注入方式（inject-test 按此顺序逐个试）：
+#   sendinput_scan = SendInput 只发扫描码（KEYEVENTF_SCANCODE，DirectInput/游戏常用）
+#   sendinput_vk   = SendInput 同时发 VK+扫描码
+#   keybd_event    = 旧 API（第一轮用的就是这个，实测未被游戏接收）
+#   postmessage    = PostMessage WM_KEYDOWN/WM_KEYUP 到游戏窗口（不依赖系统键态，最后兜底）
+_INJECT_METHODS = ('sendinput_scan', 'sendinput_vk', 'keybd_event', 'postmessage')
 
 
 def _find_game_hwnd() -> int | None:
@@ -156,7 +195,7 @@ def _activate_hwnd(hwnd: int) -> bool:
 
 
 class StandaloneBackend:
-    """独立后端：PIL.ImageGrab 截全屏（主屏） + ctypes keybd_event 发键。"""
+    """独立后端：PIL.ImageGrab 截全屏（主屏） + ctypes 发键（默认 SendInput 扫描码；--inject 可换）。"""
 
     name = '独立后端(ctypes+PIL.ImageGrab)'
 
@@ -167,6 +206,21 @@ class StandaloneBackend:
         self._grab = ImageGrab.grab
         self.user32 = ctypes.windll.user32
         self._hwnd: int | None = None
+        self.inject: str = 'sendinput_scan'     # 默认：扫描码 SendInput（第一轮 keybd_event 实测无效）
+        self._send_input = self.user32.SendInput
+        self._send_input.argtypes = (wintypes.UINT, ctypes.c_void_p, ctypes.c_int)
+        self._send_input.restype = wintypes.UINT
+
+    def set_inject(self, method: str) -> None:
+        if method not in _INJECT_METHODS:
+            raise ValueError(f'未知注入方式: {method!r}')
+        self.inject = method
+
+    def foreground_matches(self) -> bool | None:
+        """当前前台窗口是否就是游戏窗口（找不到窗口时返回 None）。"""
+        if self._hwnd is None:
+            return None
+        return int(self.user32.GetForegroundWindow() or 0) == int(self._hwnd)
 
     # -- 窗口
     def find_window(self) -> bool:
@@ -198,19 +252,38 @@ class StandaloneBackend:
             return ord(k.upper())
         return 0
 
-    def press(self, key: str) -> None:
+    def _send(self, key: str, down: bool) -> None:
         vk = self._vk(key)
         if vk <= 0:
-            raise ValueError(f'不支持的键名: {key!r}')
-        scan = self.user32.MapVirtualKeyW(vk, 0)
-        self.user32.keybd_event(vk, scan, 0, 0)          # key down
+            if down:
+                raise ValueError(f'不支持的键名: {key!r}')
+            return
+        scan = int(self.user32.MapVirtualKeyW(vk, 0))
+        if self.inject == 'postmessage':
+            if self._hwnd is None:
+                self.find_window()
+            lparam = 1 | (scan << 16)
+            if not down:
+                lparam |= (1 << 30) | (1 << 31)
+            self.user32.PostMessageW(wintypes.HWND(int(self._hwnd or 0)), 0x0100 if down else 0x0101,
+                                     wintypes.WPARAM(vk), wintypes.LPARAM(lparam))
+            return
+        if self.inject == 'keybd_event':
+            self.user32.keybd_event(vk, scan, 0 if down else _KEYEVENTF_KEYUP, 0)
+            return
+        flags = 0 if down else _KEYEVENTF_KEYUP
+        if self.inject == 'sendinput_scan':
+            ki = _KEYBDINPUT(0, scan, flags | _KEYEVENTF_SCANCODE, 0, None)
+        else:  # sendinput_vk
+            ki = _KEYBDINPUT(vk, scan, flags, 0, None)
+        inp = _INPUT(type=_INPUT_KEYBOARD, u=_INPUTUNION(ki=ki))
+        self._send_input(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+    def press(self, key: str) -> None:
+        self._send(key, True)
 
     def release(self, key: str) -> None:
-        vk = self._vk(key)
-        if vk <= 0:
-            return
-        scan = self.user32.MapVirtualKeyW(vk, 0)
-        self.user32.keybd_event(vk, scan, 2, 0)          # key up (KEYEVENTF_KEYUP)
+        self._send(key, False)
 
     # 生命周期（与 zzz_od 后端对齐；独立后端无模式切换）
     def enable_foreground(self) -> bool:
@@ -393,6 +466,68 @@ def _run_probe(args, backend, vision, grab, activate_game, pitch: float) -> int:
     return 0
 
 
+def _run_inject_test(args, backend, vision, grab, activate_game, pitch: float) -> int:
+    """诊断：4 种发键方式各按住一次 `--inject-ms`，看哪种能让车动（按住期间逐帧采样 car_x）。"""
+    if not hasattr(backend, 'set_inject'):
+        print('[注入测试] 当前后端不是独立后端，不支持切换注入方式（请用 --backend standalone）', flush=True)
+        return 2
+    hold_s = float(args.inject_ms) / 1000.0
+    total_s = len(_INJECT_METHODS) * (hold_s + 2.0)
+    input(f'[注入测试] 请人工进入 25 马赫比赛、跑到一段直道，然后按回车：脚本会用 {len(_INJECT_METHODS)} 种发键方式'
+          f'各按住 {args.inject_ms}ms（共约 {total_s:.0f}s）…')
+    results: list[tuple[str, bool | None]] = []
+    for method in _INJECT_METHODS:
+        activate_game()
+        backend.set_inject(method)
+        fg_ok = backend.foreground_matches() if hasattr(backend, 'foreground_matches') else None
+        base = _median_car_x(vision, grab)
+        if base is None:
+            print(f'[注入测试] {method}: 起始车锚无效（fallback/抖动/紫屏）→ 跳过', flush=True)
+            results.append((method, None))
+            continue
+        start_x = base[0]
+        lane_est = (start_x - 0.5) / pitch          # 0.5 = palette.MACH25_LANE_CENTER_X
+        if lane_est > 0.35:
+            direction, key = 'left', args.left_key      # 偏右 → 往左回正
+        else:
+            direction, key = 'right', args.right_key
+        trace: list[tuple[float, float, bool]] = []
+        t0 = time.monotonic()
+        backend.press(key)
+        try:
+            while time.monotonic() - t0 < hold_s:
+                r = _read_car_x(vision, grab)
+                if r is not None:
+                    trace.append((time.monotonic() - t0, r[0], r[1]))
+        finally:
+            t1 = time.monotonic()
+            backend.release(key)
+        post = _sample_after(vision, grab, max(float(args.settle), 0.8))
+        ok_hold = [x for _, x, ok in trace if ok]
+        ok_post = [x for _, x, ok in post if ok]
+        span = (max(ok_hold) - min(ok_hold)) / pitch if ok_hold else 0.0
+        end_x = _tail_median(post)
+        if end_x is None and ok_post:
+            end_x = ok_post[-1]
+        delta = ((end_x if end_x is not None else start_x) - start_x) / pitch
+        moved = (span >= 0.5) or (abs(delta) >= 0.5)
+        tr_s = ','.join(f'{x:.3f}' for x in ok_hold)
+        print(f'[注入测试] {method}: 前台=游戏?{fg_ok} 键={key}({direction}) 实际按住={round((t1 - t0) * 1000)}ms '
+              f'起始={start_x:.3f} 按住期间峰峰={span:.2f}道 松手后Δ={delta:+.2f}道 → '
+              f'{"有效(车动了)" if moved else "无响应"}', flush=True)
+        print(f'[注入测试-轨迹] {method}: 按住期间 car_x: {tr_s}', flush=True)
+        results.append((method, moved))
+    print('=== 注入测试汇总（哪种发键方式能让车动） ===')
+    for method, moved in results:
+        print(f'{method}: ' + ('有响应' if moved else ('无响应' if moved is not None else '跳过(车锚无效)')))
+    good = [m for m, mv in results if mv]
+    if good:
+        print('有效方式: ' + ', '.join(good) + f' → 之后跑 steer/probe 时加 --inject {good[0]}')
+    else:
+        print('无 → 4 种 ctypes 注入都未被游戏接收：下一步改用管理员权限跑 / 或走 ZZZ-OD 插件自己的发键路径')
+    return 0
+
+
 def _run_manual(args, vision, grab, activate_game, pitch: float) -> int:
     """诊断：脚本不发任何键，只采样；由人手动按住 d/a，验证「车锚能不能看到换道」。"""
     dur = float(args.manual_s)
@@ -425,8 +560,12 @@ def _run_manual(args, vision, grab, activate_game, pitch: float) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='25马赫换道按住时长标定（只读 car_x，不改任何阈值）')
-    ap.add_argument('--mode', choices=('steer', 'probe', 'manual'), default='steer',
-                    help='steer=按住时长扫描（默认）；probe=长按一个方向并逐帧采样；manual=不发键、只采样（人工按）')
+    ap.add_argument('--mode', choices=('steer', 'probe', 'manual', 'inject'), default='steer',
+                    help='steer=按住时长扫描（默认）；probe=长按一个方向并逐帧采样；manual=不发键、只采样（人工按）；'
+                         'inject=4 种发键方式各试一次（找哪种能让车动）')
+    ap.add_argument('--inject', choices=('auto',) + _INJECT_METHODS, default='auto',
+                    help='独立后端的发键方式（默认 auto=sendinput_scan）；inject 模式会忽略此项、逐个试')
+    ap.add_argument('--inject-ms', type=int, default=1200, help='inject 模式每种方式按住时长（毫秒，默认 1200）')
     ap.add_argument('--hold-ms', default='300,600,1000,1500,2000',
                     help='steer 模式要测的按住时长（毫秒，逗号分隔；第一轮 50–300 已测全 0，默认改长档）')
     ap.add_argument('--trials', type=int, default=3, help='每档重复次数（默认 3）')
@@ -464,6 +603,9 @@ def main() -> int:
 
     backend = _make_backend(args.zzz_src, args.backend)
     print(f'[标定] 输入/截图后端 = {backend.name}', flush=True)
+    if args.inject != 'auto' and hasattr(backend, 'set_inject'):
+        backend.set_inject(args.inject)
+        print(f'[标定] 发键方式 = {args.inject}', flush=True)
     if not backend.find_window():
         print('[标定] 没找到绝区零窗口：请先打开游戏（窗口化/无边框，别最小化）再重跑', flush=True)
         return 2
@@ -489,10 +631,12 @@ def main() -> int:
             print(f'[标定] 激活游戏窗口失败（请手动点一下游戏窗口再继续）：{exc}', flush=True)
 
     vision = Mach25Vision(5)
-    if args.mode in ('manual', 'probe'):
+    if args.mode in ('manual', 'probe', 'inject'):
         try:
             if args.mode == 'manual':
                 return _run_manual(args, vision, grab, activate_game, pitch)
+            if args.mode == 'inject':
+                return _run_inject_test(args, backend, vision, grab, activate_game, pitch)
             return _run_probe(args, backend, vision, grab, activate_game, pitch)
         finally:
             try:
