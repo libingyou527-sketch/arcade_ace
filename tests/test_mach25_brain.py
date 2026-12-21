@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, steer_arrived,
-                                            steer_edge_blocked, steer_release_reason)
+from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, ocr_defer_for_steer,
+                                            steer_arrived, steer_edge_blocked, steer_release_reason)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -230,6 +230,23 @@ class TestSteerEdgeBlocked(unittest.TestCase):
 
     def test_zero_steer_not_blocked(self) -> None:
         self.assertFalse(steer_edge_blocked(2.0, 0, -2, 2, 0.05))
+
+
+class TestOcrDeferForSteer(unittest.TestCase):
+    """0.3.9 M14：打方向窗口（按住中 / 刚松手 defer_s 内）推迟 HUD/结算 OCR。"""
+
+    def test_deferred_while_steering(self) -> None:
+        self.assertTrue(ocr_defer_for_steer(True, 5.0, 0.12))    # 按住中：哪怕距上次松手很久也推迟
+        self.assertTrue(ocr_defer_for_steer(True, 0.0, 0.12))
+
+    def test_deferred_right_after_release(self) -> None:
+        self.assertTrue(ocr_defer_for_steer(False, 0.0, 0.12))
+        self.assertTrue(ocr_defer_for_steer(False, 0.11, 0.12))
+
+    def test_allowed_after_window(self) -> None:
+        self.assertFalse(ocr_defer_for_steer(False, 0.12, 0.12))
+        self.assertFalse(ocr_defer_for_steer(False, 0.50, 0.12))
+        self.assertFalse(ocr_defer_for_steer(False, 1e9, 0.12))   # 从没按过（since_release 初始 -1e9 的语义）
 
 
 if __name__ == '__main__':

@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+
+# 0.3.9 D1 代码戳：模块导入时的源文件 mtime（写进开局日志；日志里时间≠最新提交 = ZZZ-OD 没重启，跑的是内存旧码）
+try:
+    SOURCE_STAMP = time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(__file__)))
+except Exception:
+    SOURCE_STAMP = '?'
 
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_node import operation_node
@@ -130,6 +137,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._ring: list[dict[str, Any]] = []
         self._ring_dumped: bool = False
         self._last_cmd: dict[str, Any] | None = None   # 最近一次发出的方向键（写进环形缓冲）
+        # 0.3.9 S18 诊断：最近一次 brain.decide 选中的目标格（写进状态行 + 环形缓冲，死因复盘看它在追什么）
+        self._last_action_target: tuple[int, int] | None = None
         # 加速切换与格周期样本（常速 / 加速两档分开估计，各自取中位数）
         self._boost_switches: int = 0
         self._boost_switched_at: float = -1e9
@@ -246,6 +255,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._ring = []
         self._ring_dumped = False
         self._last_cmd = None
+        self._last_action_target = None
         self._boost_switches = 0
         self._boost_switched_at = -1e9
         self._cell_samples_slow = []
@@ -265,9 +275,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_rejected_at = -1e9
         self._stall_frames = 0
         self._save_debug_once(screen, 'snake_board', force=False)
-        log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 蛇头=%s 朝向=%s 眼睛=%s',
+        log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 蛇头=%s 朝向=%s 眼睛=%s；代码戳=%s',
                  state.cols, state.rows, len(state.player_body), _fmt_cell(state.player_body[0]),
-                 DIR_NAMES[state.direction], raw.eyes_detected)
+                 DIR_NAMES[state.direction], raw.eyes_detected, SOURCE_STAMP)
         self._control(state, now, raw)
         return self.tick_wait()
 
@@ -376,7 +386,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
             sync_pct = (100.0 * self._sync_ok_frames / self._sync_frames) if self._sync_frames > 0 else 0.0
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
                      ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 冻结=%d 不确定=%d'
-                     ' 拒头=%d(食%d/力%d/固%d) 门控拒=%d 冻结拒=%d 兜底=%d 重同步=%d(拒头%d) 头龄=%.2fs 寻回=%d %s',
+                     ' 拒头=%d(食%d/力%d/固%d) 门控拒=%d 冻结拒=%d 兜底=%d 重同步=%d(拒头%d) 头龄=%.2fs 寻回=%d'
+                     ' 目标=%s %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
@@ -389,6 +400,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      self.tracker.rejects, self.tracker.stale_rejects,
                      self._vision_safety_turns, self.tracker.resyncs, self.tracker.rejected_resyncs,
                      self.tracker.head_age(now), self._stall_frames,
+                     _fmt_cell(self._last_action_target) if self._last_action_target is not None else '无',
                      self._ocr_panel.stat())
 
         if self.timed_out():
@@ -534,6 +546,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             action = self.brain.decide(state)
         dec_ms = (time.monotonic() - t_dec) * 1000.0
         self._decide_ms_ema = dec_ms if self._decide_ms_ema <= 0 else (self._decide_ms_ema * 0.85 + dec_ms * 0.15)
+        self._last_action_target = getattr(action, 'target', None)
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
 
         # 硬护栏：下一格是墙/障碍/敌蛇/自己身体 → 必须换道（brain 已排除不可入格；这里再兜底一次）
@@ -906,6 +919,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 },
                 'boost': bool(self._boost_down),
                 'cmd': self._last_cmd,
+                'target': list(self._last_action_target) if self._last_action_target is not None else None,
             }
             self._ring.append(rec)
             cutoff = now - self._play_started_at - RING_SECONDS

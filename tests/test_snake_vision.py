@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import unittest
 
+import cv2
+import numpy as np
+
 from arcade_ace.data import palette
 from arcade_ace.games.snake_brain import SnakeState
+from arcade_ace.vision.color_utils import in_hsv_range
 from arcade_ace.vision.grid_board import GridBoard
-from arcade_ace.vision.snake_vision import SnakeVision, head_reject_reason
+from arcade_ace.vision.snake_vision import SnakeVision, glow_background_mask, head_reject_reason
 
 ROWS, COLS = 25, 29
 CELL = 32.0
@@ -191,6 +195,51 @@ class TestSnakeGlowRange(unittest.TestCase):
         self.assertFalse(self._hit(140, 200, 180))   # 紫色敌蛇/障碍
         self.assertFalse(self._hit(10, 220, 250))    # 橙色玩家蛇身
         self.assertFalse(self._hit(95, 130, 200))    # 青蓝棋盘底色
+
+
+class TestSnakeGlowAnchor(unittest.TestCase):
+    """0.3.9 S17：光晕只认食物/道具锚点附近（≤1.5 格）的低饱和高亮，远处淡色/高光不再算背景。"""
+
+    CELL = 32
+
+    def _scene(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cell = self.CELL
+        hsv = np.zeros((cell * 3, cell * 3, 3), dtype=np.uint8)
+        hsv[:, :] = (90, 200, 200)                       # 青蓝棋盘底
+        hsv[8:24, 8:24] = (25, 220, 240)                 # (0,0) 金豆本体：饱和黄
+        hsv[40:56, 8:24] = (60, 40, 180)                 # (1,0) 紧邻金豆正下方：光晕
+        hsv[72:88, 72:88] = (60, 40, 180)                # (2,2) 远离金豆的淡色高光（例如障碍高光/闪白）
+        food = in_hsv_range(hsv, palette.SNAKE_FOOD_HSV[0])
+        power = in_hsv_range(hsv, palette.SNAKE_POWER_HSV[0])
+        return hsv, food, power
+
+    def test_halo_next_to_food_kept(self) -> None:
+        hsv, food, power = self._scene()
+        glow = glow_background_mask(hsv, food, power, float(self.CELL), float(self.CELL))
+        self.assertGreater(int(np.count_nonzero(glow[40:56, 8:24])), 0)
+
+    def test_far_pale_highlight_not_glow(self) -> None:
+        hsv, food, power = self._scene()
+        raw = cv2.inRange(hsv, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
+        self.assertGreater(int(np.count_nonzero(raw[72:88, 72:88])), 0)   # 旧口径（S15）会把它当背景
+        glow = glow_background_mask(hsv, food, power, float(self.CELL), float(self.CELL))
+        self.assertEqual(int(np.count_nonzero(glow[72:88, 72:88])), 0)    # S17：远离锚点不算光晕
+
+    def test_no_food_power_anchor_means_no_glow(self) -> None:
+        hsv, _, _ = self._scene()
+        zeros = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        glow = glow_background_mask(hsv, zeros, zeros, float(self.CELL), float(self.CELL))
+        self.assertEqual(int(np.count_nonzero(glow)), 0)
+
+    def test_power_block_also_anchors_glow(self) -> None:
+        hsv, _, power = self._scene()
+        zeros = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        glow = glow_background_mask(hsv, zeros, power, float(self.CELL), float(self.CELL))
+        self.assertEqual(int(np.count_nonzero(glow)), 0)   # 该合成图里没有 POWER 像素
+        hsv[8:24, 40:56] = (65, 200, 220)                  # (0,1) 绿色加速块
+        power2 = in_hsv_range(hsv, palette.SNAKE_POWER_HSV[0])
+        glow2 = glow_background_mask(hsv, zeros, power2, float(self.CELL), float(self.CELL))
+        self.assertGreater(int(np.count_nonzero(glow2[40:56, 8:24])), 0)   # (1,0) 距 POWER 斜对角 1 格 → 算光晕
 
 
 if __name__ == '__main__':

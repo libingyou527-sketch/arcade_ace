@@ -70,6 +70,26 @@ class _HeadObs:
     by_eyes: bool = True
 
 
+def glow_background_mask(hsv_crop: MatLike, food_mask: MatLike, power_mask: MatLike,
+                         cell_w: float, cell_h: float) -> MatLike:
+    """0.3.9 S17：金豆/道具光晕掩码 —— 只保留紧邻食物/道具（≤ SNAKE_GLOW_CONTEXT_CELLS 格）的低饱和高亮像素。
+
+    S15 把全棋盘任意低饱和高亮都当「背景」，能消掉金豆正下方的假 SOLID；但离金豆很远的
+    白色高光 / 淡色障碍 / 闪白特效也会被算成背景 → 可能出现假 EMPTY（把 SOLID 抹掉）。
+    S17 把光晕限定在食物/道具（FOOD ∪ POWER）锚点附近：保留 S15 的效果，其它格子仍按原口径算占用。
+    """
+    glow = cv2.inRange(hsv_crop, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
+    if cv2.countNonZero(glow) == 0:
+        return glow
+    anchor = cv2.bitwise_or(food_mask, power_mask)
+    if cv2.countNonZero(anchor) == 0:
+        return np.zeros_like(glow)
+    radius = max(1, int(round(float(palette.SNAKE_GLOW_CONTEXT_CELLS) * max(float(cell_w), float(cell_h)))))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    near = cv2.dilate(anchor, kernel)
+    return cv2.bitwise_and(glow, near)
+
+
 class SnakeVision:
     """蛇对蛇画面解析器（每个实例保存上一次棋盘以便特效遮挡时短暂复用）。"""
 
@@ -255,7 +275,9 @@ class SnakeVision:
         # 0.3.9 S15：金豆/道具的高亮光晕、描边高光（低饱和高亮）不算「被占据」——旧版每颗金豆正下方
         # 多出一个假 SOLID 墙（12-21 17:20 局实测格 (2,23) 非棋盘 0.261 中 0.236 是光晕），蛇在空地里
         # 往金豆走会不断触发 紧急转向/墙前预警 → 看起来就是「空地里疯狂转向」
-        glow_mask = cv2.inRange(hsv_crop, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
+        # 0.3.9 S17：光晕只在食物/道具锚点附近才算背景（远处白色高光/淡色障碍不再被抹成 EMPTY）
+        glow_mask = glow_background_mask(hsv_crop, food_mask, power_mask,
+                                         float(board.cell_w), float(board.cell_h))
         eye_lo = palette.SNAKE_EYE_RGB_LO
         eye_mask = cv2.inRange(rgb_crop, eye_lo, (255, 255, 255))
 

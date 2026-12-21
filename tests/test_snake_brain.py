@@ -356,5 +356,101 @@ class TestPickSafetyHead(unittest.TestCase):
         self.assertEqual(pick_safety_head(None, None, None, stalled=True), (None, ''))
 
 
+class TestLateTurnTrapGuard(unittest.TestCase):
+    """0.3.9 S18：晚一格转向陷阱保护（复刻 12-21 17:44 局 40.45s 的 3×3 自陷死环）。"""
+
+    ROWS, COLS = 25, 29
+    # 17:44 局 40.453s ring 的 tracker body（头在前）：头 (7,25) 朝下，金豆在中心洞 (7,24)。
+    # 旧版 decide 选 LEFT（3）→ 按键晚一格在 (8,25) 才生效 → 进 (8,24) 口袋（洪泛 2 格）→ 钻中心洞自撞。
+    COIL_BODY = [(7, 25), (6, 25), (6, 24), (6, 23), (7, 23), (9, 22), (8, 23), (9, 24), (9, 23),
+                 (10, 24), (11, 24)]
+
+    def _coil_state(self) -> SnakeState:
+        state = make_state(self.ROWS, self.COLS, self.COIL_BODY, Dir.DOWN,
+                           extra={(7, 24): int(Cell.FOOD)})
+        self.assertEqual(state.length, 11)
+        return state
+
+    def test_pocket_bean_not_chased_by_late_turn(self) -> None:
+        brain = SnakeBrain('high_score')
+        action = brain.decide(self._coil_state())
+        self.assertNotEqual(action.turn_to, int(Dir.LEFT))   # 旧版在这里选 LEFT 钻进死口袋
+        self.assertIsNone(action.turn_to)                    # 直行 DOWN（惯性 +0.45）
+        self.assertEqual(action.target, (7, 24))             # 目标本身仍被正确识别
+
+    def test_rollout_survives_and_eats_from_outside(self) -> None:
+        # 从 40.45 状态按 S18 策略贪心走 12 步：先直行逃出口袋，再绕外圈从 (7,23) 进中心洞吃到金豆，全程不自撞
+        brain = SnakeBrain('high_score')
+        body = list(self.COIL_BODY)
+        direction = int(Dir.DOWN)
+        food: tuple[int, int] | None = (7, 24)
+        ate_at: int | None = None
+        vec = {int(Dir.UP): (-1, 0), int(Dir.RIGHT): (0, 1), int(Dir.DOWN): (1, 0), int(Dir.LEFT): (0, -1)}
+        for step in range(12):
+            extra: dict[tuple[int, int], int] = {}
+            if food is not None:
+                extra[food] = int(Cell.FOOD)
+            state = make_state(self.ROWS, self.COLS, body, direction, extra=extra)
+            action = brain.decide(state)
+            nd = direction if action.turn_to is None else int(action.turn_to)
+            if nd == (direction + 2) % 4:
+                self.fail(f'step {step}: 反向非法 {direction}->{nd}')
+            dr, dc = vec[nd]
+            nh = (body[0][0] + dr, body[0][1] + dc)
+            cell = state.grid[nh[0]][nh[1]]
+            if cell == int(Cell.SOLID):
+                self.fail(f'step {step}: 撞 SOLID {nh}')
+            if cell == int(Cell.PLAYER) and nh != body[-1]:
+                self.fail(f'step {step}: 撞自身 {nh}')
+            if nh == food:
+                ate_at = step
+                body = [nh] + body            # 吃到：长 1 节
+                food = None
+            else:
+                body = [nh] + body[:-1]
+            direction = nd
+            if ate_at is not None:
+                break
+        self.assertIsNotNone(ate_at, '12 步内应绕外圈吃到中心洞金豆')
+        self.assertEqual(body[0], (7, 24))
+
+    def test_urgent_turn_when_straight_blocked_still_allowed(self) -> None:
+        # 直行下一格就是 SOLID（本格必须转）：S18 不启用，必须给出非直行转向
+        state = make_state(10, 10, [(5, 8), (5, 7), (5, 6)], Dir.RIGHT,
+                           extra={(5, 9): int(Cell.SOLID)})
+        action = SnakeBrain('balanced').decide(state)
+        self.assertIn(action.turn_to, (int(Dir.UP), int(Dir.DOWN)))
+
+    def test_turn_before_wall_retained(self) -> None:
+        # 直行 1 格还空、第 2 格是 SOLID：仍应提前转向（lookahead -60），S18 不能把正常预警转向罚掉
+        state = make_state(10, 10, [(5, 7), (5, 6), (5, 5)], Dir.RIGHT,
+                           extra={(5, 9): int(Cell.SOLID)})
+        action = SnakeBrain('balanced').decide(state)
+        self.assertIn(action.turn_to, (int(Dir.UP), int(Dir.DOWN)))
+
+    def test_helper_zero_for_safe_late_turn_and_positive_for_pocket(self) -> None:
+        # 白盒：直行格后转向进入开阔区 → 0；转向进入被身体围死的口袋 → >0
+        brain = SnakeBrain('high_score')
+        state = self._coil_state()
+        rows, cols = state.rows, state.cols
+        flat = brain._flat_grid(state.grid, rows, cols)
+        nbrs = brain._neighbors(rows, cols)
+        head = state.player_body[0]
+        tail = state.player_body[-1]
+        tail_idx = tail[0] * cols + tail[1]
+        straight_idx = (head[0] + 1) * cols + head[1]
+        s_freed = None if flat[straight_idx] in (int(Cell.FOOD), int(Cell.POWER)) else tail_idx
+        straight_space = brain._flood_flat(flat, rows, cols, nbrs, head[0] + 1, head[1], s_freed)
+        pen_left = brain._late_turn_trap_penalty(flat, rows, cols, nbrs, head, int(Dir.DOWN), int(Dir.LEFT),
+                                                 state.length, tail_idx, tail, straight_space)
+        pen_right = brain._late_turn_trap_penalty(flat, rows, cols, nbrs, head, int(Dir.DOWN), int(Dir.RIGHT),
+                                                  state.length, tail_idx, tail, straight_space)
+        self.assertGreaterEqual(pen_left, 140.0)
+        self.assertEqual(pen_right, 0.0)
+        # 直行本身不安全（straight_space < length）时返回 0：必须允许本格转向
+        self.assertEqual(brain._late_turn_trap_penalty(flat, rows, cols, nbrs, head, int(Dir.DOWN),
+                                                       int(Dir.LEFT), state.length, tail_idx, tail, 3), 0.0)
+
+
 if __name__ == '__main__':
     unittest.main()

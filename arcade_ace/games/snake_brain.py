@@ -59,6 +59,14 @@ BOOST_MIN_HOLD_S = 0.45        # 开启后至少保持这么久（≈8 帧@17fps
 TARGET_STALL_CALLS = 24
 TARGET_AVOID_CALLS = 50
 
+# 0.3.9 S18「晚一格转向」陷阱罚分：本格发出的转向可能晚 1 格才生效（真机 12-21 17:44 局 40.45s：
+# 在 (7,25) 朝下时发 LEFT 想拐向 (7,24) 金豆，按键晚了一格 → 实际在 (8,25) 才左转进 (8,24)，
+# 该格洪泛只剩 2 格（< 身长 11）→ 唯一合法走法钻中心洞 → 四邻皆自身 → 约 1s 后自撞 59000 分收场）。
+# 直行这一格本身安全（不撞/不憋死）时，若「直行 1 格后再转向」会拐进 space < length 的口袋，
+# 就给该转向扣上与直接进死口袋同量级的罚分，逼它先直行、下一格再重新决策。
+LATE_TURN_TRAP_BASE_PENALTY = 140.0
+LATE_TURN_TRAP_PER_CELL = 10.0
+
 
 @dataclass
 class SnakeState:
@@ -394,6 +402,45 @@ class SnakeBrain:
                 q.append(nb)
         return cnt
 
+    def _late_turn_trap_penalty(self, flat: list[int], rows: int, cols: int,
+                                nbrs: tuple[tuple[int, ...], ...],
+                                head: tuple[int, int], cur_dir: int, turn_dir: int,
+                                length: int, tail_idx: int, tail: tuple[int, int],
+                                straight_space: int) -> float:
+        """0.3.9 S18：候选转向 turn_dir 若「晚 1 格才生效」会不会拐进死口袋 → 返回罚分（0=无风险）。
+
+        只在直行格（head + cur_dir）本身合法且洪泛空间 ≥ 身长时启用（直行不安全说明本格必须转，不能罚）。
+        模拟：先直行 1 格（该格变成脖子，从决策平面里算 PLAYER）→ 再从那一格朝 turn_dir 进入 p2 →
+        以 p2 为起点洪泛（尾格按是否吃到 p2 决定是否腾出）；若 space(p2) < length 视为晚转陷阱，
+        罚分与「直接进死口袋」同式：140 + (length - space2) * 10。
+        """
+        dr, dc = DIR_VEC[cur_dir]
+        s_r, s_c = head[0] + dr, head[1] + dc
+        if straight_space < length:
+            return 0.0
+        tr, tc = DIR_VEC[turn_dir]
+        r2, c2 = s_r + tr, s_c + tc
+        if not _in_bounds(rows, cols, r2, c2):
+            return 0.0
+        p1_idx = s_r * cols + s_c
+        p2_idx = r2 * cols + c2
+        cell2 = flat[p2_idx]
+        if cell2 == int(Cell.SOLID):
+            return 0.0
+        if cell2 == int(Cell.PLAYER) and not ((r2, c2) == tail and length > 2):
+            return 0.0   # 晚转时 p2 不可入：下一格会重新决策直行，不是口袋陷阱
+        eat2 = cell2 in (int(Cell.FOOD), int(Cell.POWER))
+        old = flat[p1_idx]
+        flat[p1_idx] = int(Cell.PLAYER)   # 直行 1 格后，原直行格成为脖子/身体
+        try:
+            space2 = self._flood_flat(flat, rows, cols, nbrs, r2, c2,
+                                      None if eat2 else tail_idx)
+        finally:
+            flat[p1_idx] = old
+        if space2 >= length:
+            return 0.0
+        return LATE_TURN_TRAP_BASE_PENALTY + (length - space2) * LATE_TURN_TRAP_PER_CELL
+
     @staticmethod
     def _bfs_dist_map_flat(flat: list[int], rows: int, cols: int,
                            nbrs: tuple[tuple[int, ...], ...],
@@ -455,6 +502,17 @@ class SnakeBrain:
 
         enemy_danger = self._enemy_danger_cells(state) if not state.invincible else set()
 
+        # 0.3.9 S18：预计算「直行 1 格」是否合法且洪泛空间 ≥ 身长；只有直行安全时才对「晚一格转向」罚分
+        cur_dr, cur_dc = DIR_VEC[cur_dir]
+        straight_space = -1
+        s_r, s_c = head[0] + cur_dr, head[1] + cur_dc
+        if _in_bounds(rows, cols, s_r, s_c):
+            s_cell = flat[s_r * cols + s_c]
+            s_tail_ok = (s_cell == int(Cell.PLAYER) and (s_r, s_c) == tail and length > 2)
+            if s_cell != int(Cell.SOLID) and (s_cell != int(Cell.PLAYER) or s_tail_ok):
+                s_freed = None if s_cell in (int(Cell.FOOD), int(Cell.POWER)) else tail_idx
+                straight_space = self._flood_flat(flat, rows, cols, nbrs, s_r, s_c, s_freed)
+
         best_dir: int | None = None
         best_score: float = -1e18
         best_space: int = 0
@@ -514,6 +572,12 @@ class SnakeBrain:
             #      贴到最后一格才急转，按键晚到 1 格就撞右墙。这里直接一票否决式扣分。
             if d == cur_dir and lookahead_blocked(state, d, 2):
                 score -= 60.0
+
+            # 2.9) 0.3.9 S18：晚一格转向陷阱 —— 直行安全时，若「直行 1 格后再转」会拐进 space < 身长的口袋，
+            #      扣重分（等价于直接进死口袋），逼它先直行、下一格再重新决策（真机 17:44 局自陷 3×3 死环）
+            if d != cur_dir and straight_space > 0:
+                score -= self._late_turn_trap_penalty(
+                    flat, rows, cols, nbrs, head, cur_dir, d, length, tail_idx, tail, straight_space)
 
             # 2.8) 精确吃球：下一格本身就是食物/道具时给强奖励，避免贴着球擦肩而过
             if eat:

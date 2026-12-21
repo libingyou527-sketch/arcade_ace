@@ -23,13 +23,27 @@
   `_poll_steer` 的按满/超时分支保留作兜底，两路都用 `_steer_token` 代次号防重复松手。
 - 贴边保护：`steer_edge_blocked(lane, steer, lo, hi, margin)`（mach25_brain）—— 再往外打预计越过车道外沿
   就不发键（17:21 局 2.00 顶墙后 left 无响应、17:06 局贴左墙后 right 6 次无响应，都是先冲过外沿才失控）。
+
+0.3.9 M14（12-21 17:45 局：实跑 8c63a55 没有 M13，3989 分 15.2s）：
+- 实机日志：`松开 right（到位，按住 0.41s，实测车道 -0.48→0.23）` → 惯性滑到 1.56（+2.04 道）撞障碍 →
+  之后 left/right 都「告警 按键未生效」→ GAME OVER。根因同 M13：0.20s 按住被主循环 HUD/结算 OCR 拖成 0.41s。
+- 除了 M13 的 Timer 定时松手，再加一道：**打方向窗口（按住中 + 刚松手 0.12s）内跳过 HUD/结算 OCR**
+  （`ocr_defer_for_steer`）：主循环只顾取帧+视觉+松手判定，不再有同步阻塞源；OCR 限频计时不前移，
+  窗口过后下一帧照常补跑。日志带「代码戳=模块源文件 mtime」用于识别是否跑的是旧进程代码。
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+
+# 0.3.9 D1 代码戳：模块导入时的源文件 mtime（写进开局日志；日志里的时间若≠最新提交 = ZZZ-OD 没重启，跑的是内存旧码）
+try:
+    SOURCE_STAMP = time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(__file__)))
+except Exception:
+    SOURCE_STAMP = '?'
 
 import cv2
 import numpy as np
@@ -44,7 +58,7 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, steer_arrived,
+from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, ocr_defer_for_steer, steer_arrived,
                            steer_edge_blocked, steer_release_reason)
 from .score_parse import extract_round_score_from_words
 
@@ -167,8 +181,12 @@ class Mach25Op(BaseArcadeGameOp):
             if gate == 'wait':
                 return self.tick_wait()
 
+        # 0.3.9 M14：打方向窗口（按住中 / 刚松手 0.12s 内）推迟所有 OCR —— OCR 是同步阻塞调用
+        # （12-21 17:45 局 0.20s 的 right 被拖成 0.41s → 滑到 1.56 道撞障碍）。推迟不丢数据：
+        # `_last_hud_at` 不前移，松手窗口过后下一帧照常 OCR。
+        defer_ocr = self._ocr_deferred()
         # 限频 HUD OCR（放在决策之前：无敌判决要用到上一拍读到的速度）
-        if now - self._last_hud_at >= _HUD_INTERVAL_S:
+        if (not defer_ocr) and now - self._last_hud_at >= _HUD_INTERVAL_S:
             self._last_hud_at = now
             self._update_hud(screen)
             if self._time_left is not None and self._time_left <= 0:
@@ -223,7 +241,8 @@ class Mach25Op(BaseArcadeGameOp):
         self._diagnose(screen, raw, action, now, invincible)
 
         # M5：结算面板 —— 中心 ROI 每 0.8s OCR，连续 2 次命中 END_WORDS 才判结束
-        if now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S:
+        # 0.3.9 M14：同样避开打方向窗口 —— 本帧刚按下方向键时 defer_ocr（帧首算的）还是 False，这里要重算一次
+        if (not defer_ocr) and (not self._ocr_deferred()) and now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S:
             self._last_end_ocr_at = now
             end = self._check_end_panel(screen)
             if end is not None:
@@ -296,9 +315,9 @@ class Mach25Op(BaseArcadeGameOp):
             self._race_ready = True
             self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
             self._static_since = 0.0
-            log.info('25马赫：确认进入比赛（剩余时间 %s，速度 %s KM/H），车道重置为 %d；M3 换道决策=%s',
+            log.info('25马赫：确认进入比赛（剩余时间 %s，速度 %s KM/H），车道重置为 %d；M3 换道决策=%s；代码戳=%s',
                      self._time_left, self._speed_kmh, round(self._lane),
-                     '开' if self._m3_enabled else '关（配置关闭：本局只做门禁+结算）')
+                     '开' if self._m3_enabled else '关（配置关闭：本局只做门禁+结算）', SOURCE_STAMP)
             if bool(getattr(self.config, 'debug_save_frames', False)):
                 save_debug_frame(self.ctx, screen, 'mach25_race')
             return 'ready'
@@ -507,6 +526,12 @@ class Mach25Op(BaseArcadeGameOp):
         if not self._steer_warned and abs(moved) < 0.05:
             log.warning('25马赫：告警 按键未生效（按住 %s %.2fs 后实测车道仍 %.2f，车锚 x %.3f→%.3f 未动）',
                         direction, held, self._lane, self._steer_start_car_x, float(raw.car_x))
+
+    def _ocr_deferred(self) -> bool:
+        """0.3.9 M14：按住方向键中 / 刚松手 `MACH25_OCR_DEFER_AFTER_RELEASE_S` 内 → 本帧推迟 HUD/结算 OCR。"""
+        return ocr_defer_for_steer(self._steering is not None,
+                                   time.monotonic() - self._steer_released_mono,
+                                   float(palette.MACH25_OCR_DEFER_AFTER_RELEASE_S))
 
     def _apply_steer(self, steer: int, raw: Any) -> None:
         """0.3.9 M7/M13：发起一次闭环保持 —— hold_dir 按下 + 独立定时器到 HOLD_S 松手；不按指令改 self._lane。"""

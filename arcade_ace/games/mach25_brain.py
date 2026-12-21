@@ -82,6 +82,18 @@ def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float)
     return False
 
 
+def ocr_defer_for_steer(steering: bool, since_release: float, defer_s: float) -> bool:
+    """0.3.9 M14：打方向窗口是否应推迟 HUD/结算 OCR（纯函数，便于单测）。
+
+    按住方向键期间（steering=True）或刚松手 since_release < defer_s 内返回 True：
+    这两段里主循环每帧只做取帧+视觉+松手判定，跑 OCR 会同步阻塞 0.15~0.25s，把 0.20s 的按住拖长
+    （12-21 17:45 局：0.20s 拖成 0.41s → 从 -0.48 道滑到 1.56 道撞障碍）。
+    """
+    if steering:
+        return True
+    return float(since_release) < float(defer_s)
+
+
 @dataclass
 class Hazard:
     """尖锥/路障。lane 为浮点车道坐标（0=中央，负左正右），y 为归一化屏幕 y（越大越靠近车）。"""
