@@ -182,6 +182,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._frame_dt_ema: float = 0.0
         self._grab_ms_ema: float = 0.0
         self._analyze_ms_ema: float = 0.0
+        # 0.3.9 S30：视觉各阶段耗时 EMA（prep/masks/blobs/cells/eyes/head，毫秒）
+        self._stage_ms_ema: dict[str, float] = {}
         self._decide_ms_ema: float = 0.0
         self._cell_dt_ema: float = 0.0
         self._last_head_cell: tuple[int, int] | None = None
@@ -430,13 +432,17 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._last_status_log_at = now
             dt_ms = self._frame_dt_ema * 1000.0
             sync_pct = (100.0 * self._sync_ok_frames / self._sync_frames) if self._sync_frames > 0 else 0.0
-            log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
+            stage = self._stage_ms_ema
+            log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms[分段 %.1f/%.1f/%.1f/%.1f/%.1f/%.1f ×%.2f] / 决策 %.1fms）'
                      ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 冻结=%d 不确定=%d'
                      ' 拒头=%d(食%d/力%d/固%d) 门控拒=%d 冻结拒=%d 兜底=%d 重同步=%d(拒头%d) 头龄=%.2fs 寻回=%d'
                      ' 目标=%s %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
-                     self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
+                     self._grab_ms_ema, self._analyze_ms_ema,
+                     stage.get('prep', 0.0), stage.get('masks', 0.0), stage.get('blobs', 0.0),
+                     stage.get('cells', 0.0), stage.get('eyes', 0.0), stage.get('head', 0.0),
+                     getattr(self.vision, 'last_work_scale', 1.0), self._decide_ms_ema,
                      (self._cell_dt_ema * 1000.0) if self._cell_dt_ema > 0 else 0.0,
                      self._cell_dt_slow * 1000.0, self._cell_dt_fast * 1000.0,
                      '门控拒绝' if not self.tracker.synced else '门控一致',
@@ -463,6 +469,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
         raw = self.vision.analyze(screen, ref_state, move_only=move_only)
         ms = (time.monotonic() - t0) * 1000.0
         self._analyze_ms_ema = ms if self._analyze_ms_ema <= 0 else (self._analyze_ms_ema * 0.85 + ms * 0.15)
+        stage = getattr(self.vision, 'last_stage_ms', None) or {}
+        for key in ('prep', 'masks', 'blobs', 'cells', 'eyes', 'head'):
+            val = float(stage.get(key, 0.0))
+            prev = self._stage_ms_ema.get(key)
+            self._stage_ms_ema[key] = val if prev is None else (prev * 0.85 + val * 0.15)
         return raw
 
     def _control(self, state: SnakeState, now: float, raw: SnakeRawFrame | None = None) -> None:

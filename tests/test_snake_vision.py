@@ -346,5 +346,94 @@ class TestSnakeS23BlindHeadGuess(unittest.TestCase):
         self.assertEqual(v._guess_blind_head({(17, 21), (18, 20)}, prev), (18, 20))
 
 
+class TestSnakeS30TemporalAndPerf(unittest.TestCase):
+    """0.3.9 S30：向下偏移光晕、刺球静态记忆、SOLID 时域确认、分段计时。"""
+
+    @staticmethod
+    def _board() -> GridBoard:
+        return GridBoard(0, 0, int(COLS * CELL), int(ROWS * CELL), rows=ROWS, cols=COLS)
+
+    @staticmethod
+    def _base() -> np.ndarray:
+        return np.full((int(ROWS * CELL), int(COLS * CELL), 3), _BOARD_BG, dtype=np.uint8)
+
+    def test_glow_offset_ellipse_keeps_below_drops_above(self) -> None:
+        """光晕向下偏移：金豆正上方 1 格淡色块不再被抹背景，正下方 1 格仍算光晕。"""
+        hsv = np.zeros((int(ROWS * CELL), int(COLS * CELL), 3), dtype=np.uint8)
+        hsv[:, :] = (95, 240, 220)
+        hsv[10 * 32 + 8:10 * 32 + 24, 10 * 32 + 8:10 * 32 + 24] = (25, 220, 240)   # 金豆 (10,10)
+        hsv[9 * 32 + 8:9 * 32 + 24, 10 * 32 + 8:10 * 32 + 24] = (60, 40, 180)      # 正上方淡色块
+        hsv[11 * 32 + 8:11 * 32 + 24, 10 * 32 + 8:10 * 32 + 24] = (60, 40, 180)    # 正下方淡色块
+        food = in_hsv_range(hsv, palette.SNAKE_FOOD_HSV[0])
+        zeros = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        glow = glow_background_mask(hsv, food, zeros, CELL, CELL)
+        self.assertEqual(int(np.count_nonzero(glow[9 * 32:10 * 32, 10 * 32:11 * 32])), 0)
+        self.assertGreater(int(np.count_nonzero(glow[11 * 32:12 * 32, 10 * 32:11 * 32])), 0)
+
+    def test_spike_memory_two_frames_and_survives_cover_reset_clears(self) -> None:
+        frame = self._base()
+        cv2.circle(frame, (int(4 * CELL), int(6 * CELL)), 30, _SPIKE_RED, -1)
+        v = SnakeVision()
+        v._last_board = self._board()
+        raw1 = v.analyze(self._board_frame(frame))
+        self.assertEqual(raw1.spike_cells, [])          # 单帧不确认
+        raw2 = v.analyze(self._board_frame(frame))
+        self.assertEqual(sorted(raw2.spike_cells), [(5, 3), (5, 4), (6, 3), (6, 4)])
+        covered = self._base()                          # 刺球被完全遮住：静态记忆仍保持 SOLID
+        raw3 = v.analyze(covered)
+        self.assertEqual(sorted(raw3.spike_cells), [(5, 3), (5, 4), (6, 3), (6, 4)])
+        for rc in ((5, 3), (5, 4), (6, 3), (6, 4)):
+            self.assertEqual(raw3.labels[rc[0]][rc[1]], 'SOLID')
+        v.reset_play_state()
+        raw4 = v.analyze(covered)
+        self.assertEqual(raw4.spike_cells, [])
+
+    def test_solid_hysteresis_near_anchor_and_far_cell(self) -> None:
+        frame = self._base()
+        cv2.circle(frame, (int(5.5 * CELL), int(10.5 * CELL)), 9, _FOOD_YELLOW, -1)   # 金豆 (10,5)
+        gray = (110, 110, 110)
+        # 靠近金豆的新占格：需连续 2 帧确认（防光晕残留单帧造墙）
+        frame[10 * 32 + 6:11 * 32 - 6, 6 * 32 + 6:7 * 32 - 6] = gray
+        # 远离金豆的占格：首帧立即 SOLID
+        frame[2 * 32 + 6:3 * 32 - 6, 2 * 32 + 6:3 * 32 - 6] = gray
+        v = SnakeVision()
+        v._last_board = self._board()
+        r1 = v.analyze(frame)
+        self.assertEqual(r1.labels[2][2], 'SOLID')
+        self.assertEqual(r1.labels[10][6], 'EMPTY')
+        r2 = v.analyze(frame)
+        self.assertEqual(r2.labels[10][6], 'SOLID')
+        # 消失：连续 2 帧空才释放 SOLID
+        clean = self._base()
+        cv2.circle(clean, (int(5.5 * CELL), int(10.5 * CELL)), 9, _FOOD_YELLOW, -1)
+        r3 = v.analyze(clean)
+        self.assertEqual(r3.labels[10][6], 'SOLID')
+        r4 = v.analyze(clean)
+        self.assertEqual(r4.labels[10][6], 'EMPTY')
+        self.assertEqual(r4.labels[2][2], 'EMPTY')
+
+    def test_solid_occupied_glow_ambiguity_never_creates_wall(self) -> None:
+        v = SnakeVision()
+        # raw 占格但扣光晕后为空：不新造墙；已确认障碍则保持
+        self.assertFalse(v._solid_occupied(3, 3, 0.05, 0.60, near_anchor=True))
+        v._solid_cells.add((3, 3))
+        self.assertTrue(v._solid_occupied(3, 3, 0.05, 0.60, near_anchor=True))
+
+    @staticmethod
+    def _board_frame(frame: np.ndarray) -> np.ndarray:
+        return frame
+
+    def test_stage_timing_dict_and_work_scale(self) -> None:
+        frame = self._base()
+        cv2.circle(frame, (int(5.5 * CELL), int(10.5 * CELL)), 9, _FOOD_YELLOW, -1)
+        v = SnakeVision()
+        v._last_board = self._board()
+        v.analyze(frame)
+        for key in ('prep', 'masks', 'blobs', 'cells', 'eyes', 'head'):
+            self.assertIn(key, v.last_stage_ms)
+            self.assertGreaterEqual(v.last_stage_ms[key], 0.0)
+        self.assertAlmostEqual(v.last_work_scale, float(palette.SNAKE_WORK_SCALE))
+
+
 if __name__ == '__main__':
     unittest.main()

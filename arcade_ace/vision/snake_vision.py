@@ -72,13 +72,45 @@ class _HeadObs:
     by_eyes: bool = True
 
 
+def _glow_near_mask(anchor: MatLike, cell_w: float, cell_h: float) -> MatLike:
+    """光晕邻域掩码（0.3.9 S30 向下偏移椭圆）：锚点左右 ±CONTEXT 格、上 UP 格、下 DOWN 格。"""
+    rx = max(1, int(round(float(palette.SNAKE_GLOW_CONTEXT_CELLS) * float(cell_w))))
+    half_y = 0.5 * (float(palette.SNAKE_GLOW_UP_CELLS) + float(palette.SNAKE_GLOW_DOWN_CELLS))
+    ry = max(1, int(round(half_y * float(cell_h))))
+    shift = int(round(0.5 * (float(palette.SNAKE_GLOW_DOWN_CELLS) - float(palette.SNAKE_GLOW_UP_CELLS))
+                      * float(cell_h)))
+    h, w = anchor.shape[:2]
+    # 0.3.9 S17b：大核膨胀（~101×101）在 962×844 棋盘上要 ~75ms，把整帧视觉拖到 ~90–110ms、帧率掉到 6.2fps，
+    # 与格周期（快 141ms）混叠 → 门控失步、转向晚到。先在 ~240px 缩略图上膨胀再最近邻放大回原尺寸：
+    # 性能 <1ms，语义仍是「锚点周围 ~radius 像素」；小图（合成单测/极小棋盘 scale=1）走原路径保持逐像素精确。
+    scale = int(round(max(h, w) / 240.0))
+    if scale <= 1:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rx + 1, 2 * ry + 1))
+        near = cv2.dilate(anchor, kernel)
+    else:
+        sw, sh = max(1, w // scale), max(1, h // scale)
+        small = cv2.resize(anchor, (sw, sh), interpolation=cv2.INTER_AREA)
+        small = np.where(small > 0, np.uint8(255), np.uint8(0))
+        rx_s = max(1, int(math.ceil(rx / float(scale))))
+        ry_s = max(1, int(math.ceil(ry / float(scale))))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rx_s + 1, 2 * ry_s + 1))
+        near = cv2.dilate(small, kernel)
+        near = cv2.resize(near, (w, h), interpolation=cv2.INTER_NEAREST)
+    if 0 < shift < h:
+        shifted = np.zeros_like(near)
+        shifted[shift:] = near[:-shift]
+        near = shifted
+    return near
+
+
 def glow_background_mask(hsv_crop: MatLike, food_mask: MatLike, power_mask: MatLike,
                          cell_w: float, cell_h: float) -> MatLike:
-    """0.3.9 S17：金豆/道具光晕掩码 —— 只保留紧邻食物/道具（≤ SNAKE_GLOW_CONTEXT_CELLS 格）的低饱和高亮像素。
+    """0.3.9 S17/S30：金豆/道具光晕掩码 —— 只保留紧邻食物/道具（向下偏移椭圆邻域）的低饱和高亮像素。
 
     S15 把全棋盘任意低饱和高亮都当「背景」，能消掉金豆正下方的假 SOLID；但离金豆很远的
     白色高光 / 淡色障碍 / 闪白特效也会被算成背景 → 可能出现假 EMPTY（把 SOLID 抹掉）。
-    S17 把光晕限定在食物/道具（FOOD ∪ POWER）锚点附近：保留 S15 的效果，其它格子仍按原口径算占用。
+    S17 把光晕限定在食物/道具（FOOD ∪ POWER）锚点附近；S30 改为向下偏移椭圆（金豆光晕主要在正下方），
+    避免把锚点上方 1.5 格的淡色真障碍也抹成 EMPTY。
     """
     glow = cv2.inRange(hsv_crop, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
     if cv2.countNonZero(glow) == 0:
@@ -86,24 +118,20 @@ def glow_background_mask(hsv_crop: MatLike, food_mask: MatLike, power_mask: MatL
     anchor = cv2.bitwise_or(food_mask, power_mask)
     if cv2.countNonZero(anchor) == 0:
         return np.zeros_like(glow)
-    radius = max(1, int(round(float(palette.SNAKE_GLOW_CONTEXT_CELLS) * max(float(cell_w), float(cell_h)))))
-    h, w = anchor.shape[:2]
-    # 0.3.9 S17b：大核膨胀（~101×101）在 962×844 棋盘上要 ~75ms，把整帧视觉拖到 ~90–110ms、帧率掉到 6.2fps，
-    # 与格周期（快 141ms）混叠 → 门控失步、转向晚到。先在 ~240px 缩略图上膨胀再最近邻放大回原尺寸：
-    # 性能 <1ms，语义仍是「锚点周围 ~radius 像素」；小图（合成单测/极小棋盘 scale=1）走原路径保持逐像素精确。
-    scale = int(round(max(h, w) / 240.0))
-    if scale <= 1:
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-        near = cv2.dilate(anchor, kernel)
-    else:
-        sw, sh = max(1, w // scale), max(1, h // scale)
-        small = cv2.resize(anchor, (sw, sh), interpolation=cv2.INTER_AREA)
-        small = np.where(small > 0, np.uint8(255), np.uint8(0))
-        r_small = max(1, int(math.ceil(radius / float(scale))))
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_small + 1, 2 * r_small + 1))
-        near = cv2.dilate(small, kernel)
-        near = cv2.resize(near, (w, h), interpolation=cv2.INTER_NEAREST)
+    near = _glow_near_mask(anchor, cell_w, cell_h)
     return cv2.bitwise_and(glow, near)
+
+
+def _anchor_neighborhood(cells: set[tuple[int, int]], board: GridBoard) -> set[tuple[int, int]]:
+    """食物/道具锚点及其 8 邻域（S30：靠近锚点的新 SOLID 需 2 帧确认）。"""
+    out: set[tuple[int, int]] = set()
+    for r, c in cells:
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                rr, cc = r + dr, c + dc
+                if board.in_bounds(rr, cc):
+                    out.add((rr, cc))
+    return out
 
 
 class SnakeVision:
@@ -116,7 +144,19 @@ class SnakeVision:
         self._frame_counter: int = 0
         # 缓存当前棋盘对应的局部采样框（相对裁剪区），每帧只做积分图 O(1) 查表
         self._cell_boxes: list[tuple[int, int, int, int]] = []
-        self._cell_boxes_key: tuple[int, int, int, int, int, int] | None = None
+        self._cell_boxes_key: tuple[int, ...] | None = None
+        self._eye_boxes: list[tuple[int, int, int, int]] = []
+        self._eye_boxes_key: tuple[int, ...] | None = None
+        # 0.3.9 S30：光晕 near 缓存（食物/道具锚点不动就复用）；刺球静态记忆；SOLID 时域确认
+        self._glow_near_key: tuple | None = None
+        self._glow_near: MatLike | None = None
+        self._spike_pending: dict[frozenset, int] = {}
+        self._spike_memory: set[tuple[int, int]] = set()
+        self._solid_cells: set[tuple[int, int]] = set()
+        self._solid_seen: dict[tuple[int, int], int] = {}
+        self._solid_miss: dict[tuple[int, int], int] = {}
+        self.last_stage_ms: dict[str, float] = {}
+        self.last_work_scale: float = 1.0
         # 无敌（彩色蛇身）态带迟滞：彩虹配色逐帧在橙/紫/蓝/金绿之间循环，逐帧判定会抖动
         self._inv_on: bool = False
         self._inv_enter: int = 0
@@ -230,20 +270,142 @@ class SnakeVision:
         """橙色玩家蛇掩码：HSV 橙区间（实测已能区分红/黄/粉敌蛇与金豆，省去整幅 RGB 转换）。"""
         return in_hsv_range(hsv, palette.SNAKE_PLAYER_HSV)
 
-    def _boxes_for(self, board: GridBoard, bx1: int, by1: int, crop_w: int, crop_h: int) -> list[tuple[int, int, int, int]]:
-        key = (board.x1, board.y1, board.x2, board.y2, crop_w, crop_h)
+    def _work_boxes_for(self, board: GridBoard, bx1: int, by1: int,
+                        crop_w: int, crop_h: int, work_w: int, work_h: int) -> list[tuple[int, int, int, int]]:
+        """S30：工作图（0.5× 或原图）坐标下的格子采样框（内缩 SNAKE_CELL_MARGIN）。"""
+        key = (board.x1, board.y1, board.x2, board.y2, bx1, by1, crop_w, crop_h, work_w, work_h)
         if self._cell_boxes_key == key and self._cell_boxes:
             return self._cell_boxes
+        sx = work_w / float(max(1, crop_w))
+        sy = work_h / float(max(1, crop_h))
         boxes: list[tuple[int, int, int, int]] = []
         for r in range(board.rows):
             for c in range(board.cols):
                 x1, y1, x2, y2 = board.cell_rect(r, c, margin=palette.SNAKE_CELL_MARGIN)
-                x1, x2 = max(0, min(crop_w, x1 - bx1)), max(0, min(crop_w, x2 - bx1))
-                y1, y2 = max(0, min(crop_h, y1 - by1)), max(0, min(crop_h, y2 - by1))
+                x1 = max(0, min(work_w, int(round((x1 - bx1) * sx))))
+                x2 = max(0, min(work_w, int(round((x2 - bx1) * sx))))
+                y1 = max(0, min(work_h, int(round((y1 - by1) * sy))))
+                y2 = max(0, min(work_h, int(round((y2 - by1) * sy))))
                 boxes.append((x1, y1, x2, y2))
         self._cell_boxes = boxes
         self._cell_boxes_key = key
         return boxes
+
+    def _eye_boxes_for(self, board: GridBoard, bx1: int, by1: int,
+                       crop_w: int, crop_h: int) -> list[tuple[int, int, int, int]]:
+        """S30：眼白连通域 ROI 候选格（全分辨率；向外扩 12% 格边，保证跨格的双眼不被裁掉）。"""
+        key = (board.x1, board.y1, board.x2, board.y2, bx1, by1, crop_w, crop_h)
+        if self._eye_boxes_key == key and self._eye_boxes:
+            return self._eye_boxes
+        boxes: list[tuple[int, int, int, int]] = []
+        for r in range(board.rows):
+            for c in range(board.cols):
+                x1, y1, x2, y2 = board.cell_rect(r, c, margin=-0.12)
+                x1, x2 = max(0, min(crop_w, x1 - bx1)), max(0, min(crop_w, x2 - bx1))
+                y1, y2 = max(0, min(crop_h, y1 - by1)), max(0, min(crop_h, y2 - by1))
+                boxes.append((x1, y1, x2, y2))
+        self._eye_boxes = boxes
+        self._eye_boxes_key = key
+        return boxes
+
+    def _glow_background_cached(self, hsv: MatLike, food_mask: MatLike, power_mask: MatLike,
+                                cell_w: float, cell_h: float) -> MatLike:
+        """S30：光晕掩码 + near 邻域缓存（锚点分布不变时复用膨胀结果；只对 glow 像素做一次 and）。"""
+        glow = cv2.inRange(hsv, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
+        if cv2.countNonZero(glow) == 0:
+            return glow
+        anchor = cv2.bitwise_or(food_mask, power_mask)
+        if cv2.countNonZero(anchor) == 0:
+            return np.zeros_like(glow)
+        tiny = cv2.resize(anchor, (32, 32), interpolation=cv2.INTER_AREA)
+        key = (hsv.shape[0], hsv.shape[1], int(round(cell_w * 100)), int(round(cell_h * 100)),
+               tiny.tobytes())
+        if key != self._glow_near_key or self._glow_near is None or self._glow_near.shape != glow.shape:
+            self._glow_near_key = key
+            self._glow_near = _glow_near_mask(anchor, cell_w, cell_h)
+        return cv2.bitwise_and(glow, self._glow_near)
+
+    def _update_spike_memory(self, spike_fracs: dict[tuple[int, int], float],
+                             board: GridBoard) -> set[tuple[int, int]]:
+        """S19b/S30：刺球 2×2 整块判定 + 连续 2 帧确认后写入本局静态障碍记忆。"""
+        blocks: set[frozenset] = set()
+        for (r, c) in spike_fracs:
+            block = ((r, c), (r, c + 1), (r + 1, c), (r + 1, c + 1))
+            if not all(board.in_bounds(*p) and p in spike_fracs for p in block):
+                continue
+            mean = sum(spike_fracs[p] for p in block) / 4.0
+            if mean >= palette.SNAKE_SPIKE_BLOCK_MEAN_MIN:
+                blocks.add(frozenset(block))
+        pending: dict[frozenset, int] = {}
+        for block in blocks:
+            cnt = self._spike_pending.get(block, 0) + 1
+            if cnt >= palette.SNAKE_SPIKE_CONFIRM_FRAMES:
+                self._spike_memory.update(block)
+            else:
+                pending[block] = cnt
+        self._spike_pending = pending
+        return {p for p in self._spike_memory if board.in_bounds(p[0], p[1])}
+
+    def _clear_solid(self, r: int, c: int) -> None:
+        key = (r, c)
+        self._solid_cells.discard(key)
+        self._solid_seen.pop(key, None)
+        self._solid_miss.pop(key, None)
+
+    def _solid_occupied(self, r: int, c: int, occ_clean: float, occ_raw: float,
+                        near_anchor: bool) -> bool:
+        """S30：占格 SOLID 时域确认。
+
+        - 扣掉光晕后仍占格：靠近食物/道具的新 SOLID 需连续 2 帧确认（防残留光晕单帧造墙），其余立即 SOLID；
+        - 只有不扣光晕才占格（光晕把淡色障碍吃掉了）：已确认的 SOLID 保持，绝不凭光晕新造墙；
+        - 真正空了：连续 2 帧才释放 SOLID 记忆（防单帧遮挡/高光闪断）。
+        """
+        key = (r, c)
+        if occ_clean >= palette.OCCUPIED_FRACTION:
+            self._solid_miss.pop(key, None)
+            cnt = self._solid_seen.get(key, 0) + 1
+            self._solid_seen[key] = cnt
+            if cnt >= palette.SNAKE_SOLID_CONFIRM_FRAMES or not near_anchor or key in self._solid_cells:
+                self._solid_cells.add(key)
+                return True
+            return False
+        self._solid_seen.pop(key, None)
+        if occ_raw >= palette.OCCUPIED_FRACTION:
+            self._solid_miss.pop(key, None)
+            return key in self._solid_cells
+        if key in self._solid_cells:
+            miss = self._solid_miss.get(key, 0) + 1
+            self._solid_miss[key] = miss
+            if miss >= palette.SNAKE_SOLID_CONFIRM_FRAMES:
+                self._solid_cells.discard(key)
+                self._solid_miss.pop(key, None)
+                return False
+            return True
+        self._solid_miss.pop(key, None)
+        return False
+
+    def _eye_blobs_for_labels(self, rgb_crop: MatLike, board: GridBoard, labels: list[list[str]],
+                              bx1: int, by1: int, crop_w: int, crop_h: int) -> list[tuple[float, float, int]]:
+        """S30：眼白只在 PLAYER/SOLID 候选格做连通域（ROI 限制），避免全棋盘大图 CC 开销。"""
+        white = cv2.inRange(rgb_crop, palette.SNAKE_EYE_RGB_LO, (255, 255, 255))
+        if cv2.countNonZero(white) == 0:
+            return []
+        boxes = self._eye_boxes_for(board, bx1, by1, crop_w, crop_h)
+        roi = np.zeros_like(white)
+        rows = min(board.rows, len(labels))
+        for r in range(rows):
+            row = labels[r]
+            cols = min(board.cols, len(row))
+            base = r * board.cols
+            for c in range(cols):
+                if row[c] not in ('PLAYER', 'SOLID'):
+                    continue
+                x1, y1, x2, y2 = boxes[base + c]
+                if x2 > x1 and y2 > y1:
+                    roi[y1:y2, x1:x2] = white[y1:y2, x1:x2]
+        if cv2.countNonZero(roi) == 0:
+            return []
+        return self._eye_blobs_from_mask(roi, board)
 
     # ------------------------------------------------------------ 食物确认
     def _food_vote(self, r: int, c: int) -> bool:
@@ -258,8 +420,23 @@ class SnakeVision:
                 move_only: bool = False) -> SnakeRawFrame:
         """0.3.8 S1/S2：`move_only=True`（门控失步/stale 后的兜底帧）时只接受「移动候选」——
         直接排除与 prev 蛇头同格的候选，外推一致（前 1~2 格 / 90° 转向 1 格）优先；连续
-        HEAD_RESYNC_AFTER 帧都没有正常候选时，才单独开一次「重同步候选」兜底（不与正常候选混排）。"""
+        HEAD_RESYNC_AFTER 帧都没有正常候选时，才单独开一次「重同步候选」兜底（不与正常候选混排）。
+
+        0.3.9 S30 性能：棋盘裁剪区 ≥ SNAKE_WORK_MIN_* 时，彩色掩码/积分/光晕/食物道具连通域在
+        SNAKE_WORK_SCALE(0.5×) 工作图上做（面积 1/4）；白眼与蛇头检测仍在全分辨率。各阶段耗时写
+        `self.last_stage_ms`（prep/masks/blobs/cells/eyes/head），由操作层状态行输出。
+        """
         self._frame_counter += 1
+        t_start = time.perf_counter()
+        stage: dict[str, float] = {'prep': 0.0, 'masks': 0.0, 'blobs': 0.0,
+                                   'cells': 0.0, 'eyes': 0.0, 'head': 0.0}
+        self.last_stage_ms = stage
+
+        def _mark(key: str, t_prev: float) -> float:
+            t_now = time.perf_counter()
+            stage[key] += (t_now - t_prev) * 1000.0
+            return t_now
+
         if rgb is None or getattr(rgb, 'ndim', 0) != 3 or rgb.shape[2] < 3:
             return SnakeRawFrame(None, [], self._frame_counter)
         frame_h, frame_w = rgb.shape[:2]
@@ -281,39 +458,58 @@ class SnakeVision:
         if bx2 <= bx1 or by2 <= by1:
             return SnakeRawFrame(None, [], self._frame_counter)
         rgb_crop = rgb[by1:by2, bx1:bx2]
-        hsv_crop = to_hsv(rgb_crop)
-        crop_h, crop_w = hsv_crop.shape[:2]
-        board_mask = in_hsv_range(hsv_crop, palette.SNAKE_BOARD_HSV)
-        player_mask = in_hsv_range(hsv_crop, palette.SNAKE_PLAYER_HSV)
-        food_mask = in_hsv_range(hsv_crop, palette.SNAKE_FOOD_HSV[0])
-        power_mask = in_hsv_range(hsv_crop, palette.SNAKE_POWER_HSV[0])
-        enemy_mask = in_hsv_range(hsv_crop, palette.SNAKE_ENEMY_HSV[0])
-        # 0.3.9 S19：刺球（红球）单独取掩码 → 逐格占比 ≥ SNAKE_SPIKE_MIN_FRACTION 即标 SOLID 并记入 spike_cells
-        spike_mask = make_mask(hsv_crop, palette.SNAKE_SPIKE_HSV)
-        # 0.3.9 S15：金豆/道具的高亮光晕、描边高光（低饱和高亮）不算「被占据」——旧版每颗金豆正下方
-        # 多出一个假 SOLID 墙（12-21 17:20 局实测格 (2,23) 非棋盘 0.261 中 0.236 是光晕），蛇在空地里
-        # 往金豆走会不断触发 紧急转向/墙前预警 → 看起来就是「空地里疯狂转向」
-        # 0.3.9 S17：光晕只在食物/道具锚点附近才算背景（远处白色高光/淡色障碍不再被抹成 EMPTY）
-        glow_mask = glow_background_mask(hsv_crop, food_mask, power_mask,
-                                         float(board.cell_w), float(board.cell_h))
-        eye_lo = palette.SNAKE_EYE_RGB_LO
-        eye_mask = cv2.inRange(rgb_crop, eye_lo, (255, 255, 255))
+        crop_h, crop_w = rgb_crop.shape[:2]
+        if crop_h <= 0 or crop_w <= 0:
+            return SnakeRawFrame(None, [], self._frame_counter)
 
-        # 「背景」= 棋盘底色 ∪ 高亮光晕；占用占比只用剩下真正有颜色的像素算
+        work_scale = 1.0
+        if (float(palette.SNAKE_WORK_SCALE) < 0.999
+                and crop_w >= int(palette.SNAKE_WORK_MIN_W)
+                and crop_h >= int(palette.SNAKE_WORK_MIN_H)):
+            work_scale = float(palette.SNAKE_WORK_SCALE)
+        self.last_work_scale = work_scale
+        if work_scale < 0.999:
+            work_w = max(1, int(round(crop_w * work_scale)))
+            work_h = max(1, int(round(crop_h * work_scale)))
+            work = cv2.resize(rgb_crop, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        else:
+            work = rgb_crop
+            work_w, work_h = crop_w, crop_h
+        hsv_work = to_hsv(work)
+        t = _mark('prep', t_start)
+
+        board_mask = in_hsv_range(hsv_work, palette.SNAKE_BOARD_HSV)
+        player_mask = in_hsv_range(hsv_work, palette.SNAKE_PLAYER_HSV)
+        food_mask = in_hsv_range(hsv_work, palette.SNAKE_FOOD_HSV[0])
+        power_mask = in_hsv_range(hsv_work, palette.SNAKE_POWER_HSV[0])
+        enemy_mask = in_hsv_range(hsv_work, palette.SNAKE_ENEMY_HSV[0])
+        # 0.3.9 S19：刺球（红球）单独取掩码 → 逐格占比 ≥ SNAKE_SPIKE_MIN_FRACTION 即标 SOLID 并记入 spike_cells
+        spike_mask = make_mask(hsv_work, palette.SNAKE_SPIKE_HSV)
+        cw_work = board.cell_w * (work_w / float(crop_w))
+        ch_work = board.cell_h * (work_h / float(crop_h))
+        # 0.3.9 S15/S17/S30：金豆/道具的高亮光晕在锚点向下偏移椭圆内才算背景（S17 缓存 near 掩码）
+        glow_mask = self._glow_background_cached(hsv_work, food_mask, power_mask, cw_work, ch_work)
+        t = _mark('masks', t)
+
+        # 「背景」= 棋盘底色 ∪ 高亮光晕；占用占比只用剩下真正有颜色的像素算；另留一份不含光晕的积分图做时域判别
+        ii_board_raw = cv2.integral(board_mask)
         ii_board = cv2.integral(cv2.bitwise_or(board_mask, glow_mask))
         ii_player = cv2.integral(player_mask)
         ii_enemy = cv2.integral(enemy_mask)
         ii_spike = cv2.integral(spike_mask)
         # 0.3.9 S20：食物/道具改用「连通域质心落格」（每颗只占质心所在 1 格），修压线/移动时位置漂移
-        food_cells = self._item_blob_cells(food_mask, board, palette.SNAKE_FOOD_MIN_FRACTION)
-        power_cells = self._item_blob_cells(power_mask, board, palette.SNAKE_POWER_MIN_FRACTION)
+        food_cells = self._item_blob_cells(food_mask, board, palette.SNAKE_FOOD_MIN_FRACTION,
+                                           cell_w=cw_work, cell_h=ch_work)
+        power_cells = self._item_blob_cells(power_mask, board, palette.SNAKE_POWER_MIN_FRACTION,
+                                            cell_w=cw_work, cell_h=ch_work)
+        t = _mark('blobs', t)
+
         # 彩虹无敌态下玩家蛇身会落进敌蛇紫/洋红色域：这一帧不做敌蛇加固，免得把自己标成墙
         invincible_ref = bool(prev_state is not None and prev_state.invincible)
         food_votes: dict[tuple[int, int], int] = {}
-
-        boxes = self._boxes_for(board, bx1, by1, crop_w, crop_h)
-        # 0.3.9 S19b：刺球按「2×2 整块」判定（四格都过单格门槛 + 四格均值 ≥ 块门槛），
-        # 死亡爆炸红粒子/红敌蛇头只在单格或零散格子上过线 → 不成块就不算刺球。
+        boxes = self._work_boxes_for(board, bx1, by1, crop_w, crop_h, work_w, work_h)
+        # 0.3.9 S19b：刺球按「2×2 整块」判定（四格都过单格门槛 + 四格均值 ≥ 块门槛）；
+        # S30：连续 2 帧确认后写入本局静态障碍记忆，被蛇身/特效遮挡单帧也保持 SOLID
         spike_fracs: dict[tuple[int, int], float] = {}
         for r in range(board.rows):
             base = r * board.cols
@@ -324,15 +520,10 @@ class SnakeVision:
                 frac = _rect_frac(ii_spike, x1, y1, x2, y2)
                 if frac >= palette.SNAKE_SPIKE_MIN_FRACTION:
                     spike_fracs[(r, c)] = frac
-        spike_set: set[tuple[int, int]] = set()
-        for (r, c) in spike_fracs:
-            block = ((r, c), (r, c + 1), (r + 1, c), (r + 1, c + 1))
-            if all(p in spike_fracs for p in block) and (
-                    sum(spike_fracs[p] for p in block) / 4.0 >= palette.SNAKE_SPIKE_BLOCK_MEAN_MIN):
-                spike_set.update(block)
+        spike_mem = self._update_spike_memory(spike_fracs, board)
+        near_anchor = _anchor_neighborhood(food_cells | power_cells, board)
         labels: list[list[str]] = []
         player_count = 0
-        spike_cells: list[tuple[int, int]] = []
         for r in range(board.rows):
             row_labels: list[str] = []
             base = r * board.cols
@@ -341,35 +532,46 @@ class SnakeVision:
                 if x2 <= x1 or y2 <= y1:
                     row_labels.append('EMPTY')
                     continue
-                if (r, c) in spike_set:
+                if (r, c) in spike_mem:
                     # 刺球 2×2 格：撞到立刻失败，显式标 SOLID（硬护栏禁入）
+                    self._clear_solid(r, c)
                     row_labels.append('SOLID')
-                    spike_cells.append((r, c))
                 elif _rect_frac(ii_player, x1, y1, x2, y2) >= palette.SNAKE_PLAYER_MIN_FRACTION:
+                    self._clear_solid(r, c)
                     row_labels.append('PLAYER')
                     player_count += 1
                 elif (not invincible_ref
                       and _rect_frac(ii_enemy, x1, y1, x2, y2) >= palette.SNAKE_ENEMY_MIN_FRACTION):
                     # 敌蛇身体：按紫色单独判一次，比「非棋盘底色占比」更稳（细蛇身容易漏判成空格）
+                    self._clear_solid(r, c)
                     row_labels.append('SOLID')
                 elif (r, c) in food_cells:
+                    self._clear_solid(r, c)
                     food_votes[(r, c)] = 1
                     row_labels.append('FOOD' if self._food_vote(r, c) else 'EMPTY')
                 elif (r, c) in power_cells:
+                    self._clear_solid(r, c)
                     food_votes[(r, c)] = 1
                     row_labels.append('POWER' if self._food_vote(r, c) else 'EMPTY')
-                elif 1.0 - _rect_frac(ii_board, x1, y1, x2, y2) >= palette.OCCUPIED_FRACTION:
-                    row_labels.append('SOLID')
                 else:
-                    row_labels.append('EMPTY')
+                    occ_clean = 1.0 - _rect_frac(ii_board, x1, y1, x2, y2)
+                    occ_raw = 1.0 - _rect_frac(ii_board_raw, x1, y1, x2, y2)
+                    if self._solid_occupied(r, c, occ_clean, occ_raw, (r, c) in near_anchor):
+                        row_labels.append('SOLID')
+                    else:
+                        row_labels.append('EMPTY')
             labels.append(row_labels)
+        spike_cells: list[tuple[int, int]] = sorted(spike_mem)
+        t = _mark('cells', t)
+
         # 这一帧没再出现的格子票数清零：真食物不动会持续被看到，假食物（彩虹/高光/浮字）只闪一帧
         for key in list(self._food_seen):
             if key not in food_votes:
                 self._food_seen.pop(key, None)
 
-        # 定位蛇头：双眼/单眼共用同一份白色掩码连通域，避免重复计算
-        eyes = self._eye_blobs_from_mask(eye_mask, board)
+        # 定位蛇头：双眼/单眼共用同一份白色掩码连通域（只扫 PLAYER/SOLID 候选格 ROI，保留全分辨率眼睛）
+        eyes = self._eye_blobs_for_labels(rgb_crop, board, labels, bx1, by1, crop_w, crop_h)
+        t = _mark('eyes', t)
         # 0.3.9 S11：SOLID 格上的眼对只有在「可能是彩虹/无敌态」或「与橙色蛇身相邻」时才算玩家头候选；
         # 其余纯 SOLID 格（敌蛇白眼+紫身）归敌蛇列表 —— 真机 12-21 09:09 局就是敌蛇头 (13,18)/(13,9)
         # 被当成玩家头（len=1）每帧闪现，门控拒头 45 次后整段哑火。
@@ -379,17 +581,17 @@ class SnakeVision:
                            or (prev_state is not None and prev_state.length >= 3
                                and player_count <= 1 and solid_count >= 2))
         self._enemy_eye_heads = []
-        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes, move_only=move_only,
+        obs = self._detect_head_by_eyes(rgb_crop, board, labels, prev_state, eyes=eyes, move_only=move_only,
                                         allow_solid=allow_solid)
         if obs is None:
-            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state, eyes=eyes,
+            obs = self._detect_head_by_single_eye(rgb_crop, board, labels, prev_state, eyes=eyes,
                                                   move_only=move_only, allow_solid=allow_solid)
         resync = False
         if obs is None and prev_state is not None:
             # 0.3.8 S2：连续 HEAD_RESYNC_AFTER 帧无任何正常候选 → 允许一次重同步候选（单独计分）
             self._head_miss_streak += 1
             if self._head_miss_streak >= HEAD_RESYNC_AFTER:
-                obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes,
+                obs = self._detect_head_by_eyes(rgb_crop, board, labels, prev_state, eyes=eyes,
                                                 move_only=False, resync=True, allow_solid=allow_solid)
                 if obs is not None:
                     resync = True
@@ -398,7 +600,11 @@ class SnakeVision:
         elif obs is not None:
             self._head_miss_streak = 0
         if obs is None and prev_state is None:
-            obs = self._fallback_initial_head(hsv_crop, player_mask, board, labels, bx1, by1)
+            # 开局兜底极少走：只有这里才临时算全分辨率 HSV/玩家掩码
+            hsv_full_crop = to_hsv(rgb_crop)
+            player_full = self._player_mask(rgb_crop, hsv_full_crop)
+            obs = self._fallback_initial_head(hsv_full_crop, player_full, board, labels, bx1, by1)
+        _mark('head', t)
 
         return SnakeRawFrame(
             board=board,
@@ -415,17 +621,20 @@ class SnakeVision:
         )
 
     @staticmethod
-    def _item_blob_cells(mask: MatLike, board: GridBoard, min_fraction: float) -> set[tuple[int, int]]:
+    def _item_blob_cells(mask: MatLike, board: GridBoard, min_fraction: float,
+                         cell_w: float | None = None,
+                         cell_h: float | None = None) -> set[tuple[int, int]]:
         """0.3.9 S20：食物/道具按连通域质心落格（一颗道具只算它质心所在的 1 格）。
 
         旧口径逐格判占比：菱形的黄白双色块/绿色方块压在两格交界时，两格都可能过阈值（同一颗算成 2 格）
         或两格都不过阈值（闪一帧消失）——看起来就是位置漂移/偏半格。连通域面积门槛 = 该阈值 × 半格面积：
         吃掉半格以上才算一颗，碎片和噪点不算。仍走 _food_vote 两帧确认。
+        S30：`cell_w/cell_h` 可传工作图（0.5×）格尺寸，掩码/面积门槛同比例缩放。
         """
         if mask is None or getattr(mask, 'size', 0) == 0:
             return set()
-        cell_w = float(board.cell_w)
-        cell_h = float(board.cell_h)
+        cell_w = float(cell_w if cell_w is not None else board.cell_w)
+        cell_h = float(cell_h if cell_h is not None else board.cell_h)
         if cell_w <= 0 or cell_h <= 0:
             return set()
         min_area = max(4.0, float(min_fraction) * cell_w * cell_h * 0.5)
@@ -676,6 +885,15 @@ class SnakeVision:
         """新一局开始时清掉跨局缓存（棋盘框、无敌迟滞），避免把上一局的状态带进来。"""
         self._cell_boxes_key = None
         self._cell_boxes = []
+        self._eye_boxes_key = None
+        self._eye_boxes = []
+        self._glow_near_key = None
+        self._glow_near = None
+        self._spike_pending.clear()
+        self._spike_memory.clear()
+        self._solid_cells.clear()
+        self._solid_seen.clear()
+        self._solid_miss.clear()
         self._inv_on = False
         self._inv_enter = 0
         self._inv_exit = 0
