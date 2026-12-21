@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.mach25_brain import Hazard, Mach25Brain, Mach25State, TrackItem, _Event
+from arcade_ace.games.mach25_brain import Hazard, Mach25Brain, Mach25State, TrackItem, _Event, steer_arrived
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -162,6 +162,29 @@ class TestMach25Brain(unittest.TestCase):
         action = brain.decide(state)
         self.assertEqual(action.steer, 0)
         self.assertEqual(action.reason, 'm3_disabled_keep')
+
+
+class TestMach25SteerArrived(unittest.TestCase):
+    """0.3.9 M7 单向到位判定：沿转向方向 ≥ 目标 − tol 即到位（过冲也松手）。"""
+
+    def test_right_not_yet(self) -> None:
+        self.assertFalse(steer_arrived(0.60, 1.0, +1, 0.35))   # 目标−tol=0.65，还差 0.05
+        self.assertFalse(steer_arrived(0.0, 1.0, +1, 0.35))    # 起点未动
+
+    def test_right_reached_and_overshoot(self) -> None:
+        self.assertTrue(steer_arrived(0.65, 1.0, +1, 0.35))    # 恰好到目标−tol
+        self.assertTrue(steer_arrived(0.96, 1.0, +1, 0.35))    # M10 实测 200ms 常见落点
+        self.assertTrue(steer_arrived(1.45, 1.0, +1, 0.35))    # 过冲 >tol：旧的 |差|≤0.35 会误判未到位
+
+    def test_left_reached_and_overshoot(self) -> None:
+        self.assertFalse(steer_arrived(-0.50, -1.0, -1, 0.35))  # 目标+tol=-0.65，还差 0.15
+        self.assertTrue(steer_arrived(-0.65, -1.0, -1, 0.35))   # 恰好到目标+tol
+        self.assertTrue(steer_arrived(-1.50, -1.0, -1, 0.35))   # 过冲也到位
+        self.assertFalse(steer_arrived(0.10, -1.0, -1, 0.35))   # 反向未动
+
+    def test_zero_direction_falls_back_to_abs(self) -> None:
+        self.assertTrue(steer_arrived(0.80, 1.0, 0, 0.35))
+        self.assertFalse(steer_arrived(0.50, 1.0, 0, 0.35))
 
 
 if __name__ == '__main__':

@@ -32,6 +32,24 @@ ROW_SMALL_GAP = 0.05         # 两行锥 y 间距 < 这个值 → 来不及横�
 ROW_DOUBLE_GAP = 0.16        # 两行锥 y 间距 ≥ 这个值 → 允许一次横移 2 格
 
 
+def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -> bool:
+    """0.3.9 M7 单向到位判定：沿转向方向已到「目标 − tol」即算到位（过冲也算到位，不等回摆）。
+
+    direction: +1 = 右转（车道号增大），-1 = 左转（车道号减小），0 = 无方向（退回 |差| ≤ tol）。
+    右转：lane ≥ target − tol；左转：lane ≤ target + tol。
+    旧判定 |lane − target| ≤ tol 在 0.2s 按住滑到 1.3+ 道（过冲 > tol）时会判「未到位」，
+    一直按到 HOLD_MAX_S 上限越冲越远；单向判定在越过「目标 − tol」的瞬间就松手。
+    """
+    lane = float(lane)
+    target_lane = float(target_lane)
+    tol = float(tol)
+    if direction > 0:
+        return lane >= target_lane - tol
+    if direction < 0:
+        return lane <= target_lane + tol
+    return abs(lane - target_lane) <= tol
+
+
 @dataclass
 class Hazard:
     """尖锥/路障。lane 为浮点车道坐标（0=中央，负左正右），y 为归一化屏幕 y（越大越靠近车）。"""

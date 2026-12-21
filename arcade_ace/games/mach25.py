@@ -6,8 +6,9 @@
 - 结算：中心面板 ROI 每 0.8s OCR，连续 2 次命中 END_WORDS 才结束；`time_left ≤ 0` 也走结束；240s 兜底保留。
 
 0.3.9 M7/M8/M9/M11：
-- M7 闭环转向：`hold_dir` 按下（key_down）→ 按住期间每帧读实测 `raw.car_x` 换算车道 → 到位（±0.35 道）或超时
-  `MACH25_STEER_HOLD_MAX_S=0.30s` 松手（MAX 是防过冲兜底，闭环到位优先）；松手后 0.1s 内不再发；`self._lane` 只由实测 car_x 换算（不再按指令写死），
+- M7 闭环转向：`hold_dir` 按下（key_down）→ 按住期间每帧读实测 `raw.car_x` 换算车道 → M7 单向到位（沿转向方向
+  ≥ 目标−0.35 道即到位、过冲也松手；仅本帧 `anchor_ok=True` 时采信）或超时 `MACH25_STEER_HOLD_MAX_S=0.30s` 松手
+  （MAX 是防过冲兜底，闭环到位优先）；松手后 0.1s 内不再发；`self._lane` 只由实测 car_x 换算（不再按指令写死），
   锚点 fallback 时保持上次实测值；`MACH25_STEER_HOLD_S=0.20` 由 M10 标定回填（2026-12-21：200ms→0.63/0.87/0.93/0.96 道 4/4「换 1 条」；
   150/180ms 不稳、300ms 已连换 2 条；抖动 ±0.3 道、非单调 → 精度靠 raw.car_x 闭环，时长只做最小按住与上限兜底）。
 - M8：`vision.analyze(screen, lane=self._lane)` 只传实测车道；按住后车锚没动 → 告警「按键未生效」。
@@ -33,7 +34,7 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import Mach25Action, Mach25Brain, Mach25State
+from .mach25_brain import Mach25Action, Mach25Brain, Mach25State, steer_arrived
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -85,6 +86,7 @@ class Mach25Op(BaseArcadeGameOp):
         self._steer_released_mono: float = -1e9
         self._steer_start_lane: float = 0.0
         self._steer_target_lane: float = 0.0
+        self._steer_dir: int = 0                   # 当前转向符号：+1 右 / -1 左（M7 单向到位判定用）
         self._steer_start_car_x: float = 0.0
         self._steer_warned: bool = False
         self._anchor_fallback_frames: int = 0
@@ -404,7 +406,12 @@ class Mach25Op(BaseArcadeGameOp):
         self._lane = measured
 
     def _poll_steer(self, raw: Any) -> None:
-        """0.3.9 M7：按住方向键期间每帧读实测车道 —— 到位（±MACH25_STEER_ARRIVE_TOL 道）或超时 → 松手。"""
+        """0.3.9 M7：按住方向键期间每帧读实测车道 —— M7 单向到位或超时 → 松手。
+
+        到位 = 沿转向方向已到「目标 − MACH25_STEER_ARRIVE_TOL（0.35）道」（`steer_arrived`；过冲也松手，
+        不再因为 |差| > tol 一直按到上限越冲越远）；**仅本帧 `anchor_ok=True` 时采信**（无焰帧沿用旧车道，
+        不提前松手，只等 `MACH25_STEER_HOLD_MAX_S` 超时兜底）。
+        """
         if self._steering is None:
             return
         hold_s = float(palette.MACH25_STEER_HOLD_S)
@@ -415,7 +422,10 @@ class Mach25Op(BaseArcadeGameOp):
             self._steer_warned = True
             log.warning('25马赫：告警 按键未生效（按住 %s 已 %.2fs，车锚 x %.3f→%.3f 未动，实测车道仍 %.2f）',
                         self._steering, held, self._steer_start_car_x, float(raw.car_x), self._lane)
-        if held >= hold_s and abs(self._lane - self._steer_target_lane) <= float(palette.MACH25_STEER_ARRIVE_TOL):
+        anchor_ok = bool(getattr(raw, 'anchor_ok', False))
+        if (held >= hold_s and anchor_ok
+                and steer_arrived(self._lane, self._steer_target_lane, self._steer_dir,
+                                  float(palette.MACH25_STEER_ARRIVE_TOL))):
             self._release_steer('到位', raw)
         elif held >= max_s:
             self._release_steer('超时', raw)
@@ -429,6 +439,7 @@ class Mach25Op(BaseArcadeGameOp):
         except Exception:
             log.error('25马赫：松开方向键失败', exc_info=True)
         self._steering = None
+        self._steer_dir = 0
         self._steer_released_mono = time.monotonic()
         held = self._steer_released_mono - self._steer_started_mono
         moved = self._lane - self._steer_start_lane
@@ -463,6 +474,7 @@ class Mach25Op(BaseArcadeGameOp):
         self._steer_started_mono = mono
         self._steer_start_lane = self._lane
         self._steer_target_lane = target
+        self._steer_dir = 1 if steer > 0 else -1
         self._steer_start_car_x = float(raw.car_x)
         self._steer_warned = False
         log.info('25马赫：按下 %s（目标车道 %.2f，实测车道 %.2f，车锚 x=%.3f）',
