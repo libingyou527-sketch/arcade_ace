@@ -17,14 +17,21 @@
 - Δ车道 = `(结束 car_x − 起始 car_x) / lane_pitch(MACH25_CAR_ROW_Y)`，`lane_pitch(y)=K·(y−Y_H)` 来自 palette；
 - 判定：|Δ| < 0.5 → 未换道；0.5 ≤ |Δ| < 1.5 → 换 1 条；|Δ| ≥ 1.5 → 连换 2 条（或更多）。
 
-运行（在 ZZZ-OD 的虚拟环境里，仓库根目录下）
---------------------------------------------
-    D:\\tools\\ZZZ-OD\\.venv\\Scripts\\python.exe tools\\calibrate_mach25_steer.py
+运行（仓库根目录下，任意一个装了 numpy+cv2 的 Python 3.11+ 都行）
+------------------------------------------------------------------
+    python tools\\calibrate_mach25_steer.py
 
-**不需要先启动 ZZZ-OD 界面、也不需要开插件**（脚本自己 `ZContext().init()` 取控制器；但 ZZZ-OD 配置需已初始化过，
-即平时能正常用）。**只要绝区零游戏已打开、人在 25 马赫比赛里**即可；不要和 ZZZ-OD 的自动任务同时跑（会抢键盘）。
-脚本在每次发键前会调用 `ctrl.active_window()` 把游戏窗口切到前台（在终端按回车后前台是终端，不切会打空），
-所以**回车之后不要再去点终端窗口**；要看进度就隔着窗口看，别点。
+**不需要启动 ZZZ-OD 界面、不需要开插件、也不需要 ZZZ-OD 自己的 Python**
+（本机 ZZZ-OD 是 `OneDragon-RuntimeLauncher.exe` 打包版，`.venv` 是空的、里面没有 python.exe）。
+脚本有两种输入后端，自动选择：
+  - `zzz_od` 后端：环境里能 `import zzz_od` 时走 `ZContext().init().controller`（截图/发键/切前台）；
+  - **独立后端（默认，推荐）**：只用 ctypes（user32：EnumWindows 找绝区零窗口 + SetForegroundWindow 切前台 +
+    keybd_event 发 a/d 按下/松开）+ PIL.ImageGrab 截屏；只需要一个带 numpy + cv2 + Pillow 的 Python。
+    本机可用 doubao 自带运行时：
+    `& "C:\\Users\\lby16\\AppData\\Local\\Doubao\\User Data\\sandbox_runtime\\bases\\443d029cf52a32ab98529bf54f395ce1\\python\\python.exe" tools\\calibrate_mach25_steer.py`
+只要**绝区零已打开（建议无边框窗口/窗口化；独占全屏下 GDI 截图可能是黑屏）、人已在 25 马赫比赛直道**即可；
+不要和 ZZZ-OD 的自动任务同时跑（会抢键盘）。脚本每次发键前都会把游戏窗口切到前台（在终端按回车后前台是终端，
+不切会打空），所以**回车之后不要再去点终端窗口**。
 
 可选参数：`--hold-ms 50,100,150,200,300 --trials 3 --settle 0.8 --left-key a --right-key d`。
 跑完把打印出来的表格整段贴回给助手，由助手定最终 `MACH25_STEER_HOLD_S` 并写进 docs/校准指南.md。
@@ -33,6 +40,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import statistics
 import sys
@@ -51,6 +59,215 @@ def _ensure_zzz_src(zzz_src: str) -> None:
     src = os.environ.get('ZZZ_OD_SRC') or zzz_src or DEFAULT_ZZZ_SRC
     if src and src not in sys.path:
         sys.path.insert(0, src)
+
+
+# ============================================================ 独立后端（ctypes + PIL，不依赖 zzz_od）
+_GAME_TITLE_HINTS = ('绝区零', 'Zenless')
+_GAME_PROC_HINT = 'zenlesszonezero'
+
+
+def _find_game_hwnd() -> int | None:
+    """EnumWindows 找绝区零窗口：先按标题，再按进程映像名（ZenlessZoneZero*.exe）。"""
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    title_hits: list[int] = []
+    proc_hits: list[int] = []
+
+    def _proc_name(hwnd: int) -> str:
+        try:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+            h = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ''
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            ok = kernel32.QueryFullProcessImageNameW(wintypes.HANDLE(h), 0, buf, ctypes.byref(size))
+            kernel32.CloseHandle(wintypes.HANDLE(h))
+            return buf.value if ok else ''
+        except Exception:  # noqa: BLE001
+            return ''
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                if any(h in buf.value for h in _GAME_TITLE_HINTS):
+                    title_hits.append(int(hwnd))
+                    return False
+            path = _proc_name(hwnd)
+            if path and _GAME_PROC_HINT in os.path.basename(path).lower():
+                proc_hits.append(int(hwnd))
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    if title_hits:
+        return title_hits[0]
+    if proc_hits:
+        return proc_hits[0]
+    return None
+
+
+def _activate_hwnd(hwnd: int) -> bool:
+    """把窗口切到前台（SetForegroundWindow 常被系统拒绝 → AttachThreadInput 兜底）。"""
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    try:
+        user32.ShowWindow(wintypes.HWND(hwnd), 9)   # SW_RESTORE
+    except Exception:  # noqa: BLE001
+        pass
+    if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+        return True
+    user32.SetForegroundWindow(wintypes.HWND(hwnd))
+    time.sleep(0.05)
+    if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+        return True
+    try:
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        if fg_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+        user32.BringWindowToTop(wintypes.HWND(hwnd))
+        user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        user32.SetFocus(wintypes.HWND(hwnd))
+        if fg_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(0.08)
+    return int(user32.GetForegroundWindow() or 0) == int(hwnd)
+
+
+class StandaloneBackend:
+    """独立后端：PIL.ImageGrab 截全屏（主屏） + ctypes keybd_event 发键。"""
+
+    name = '独立后端(ctypes+PIL.ImageGrab)'
+
+    def __init__(self) -> None:
+        import numpy as np
+        from PIL import ImageGrab
+        self._np = np
+        self._grab = ImageGrab.grab
+        self.user32 = ctypes.windll.user32
+        self._hwnd: int | None = None
+
+    # -- 窗口
+    def find_window(self) -> bool:
+        self._hwnd = _find_game_hwnd()
+        return self._hwnd is not None
+
+    def active_window(self) -> bool:
+        if self._hwnd is None:
+            self.find_window()
+        if self._hwnd is None:
+            return False
+        ok = _activate_hwnd(self._hwnd)
+        time.sleep(0.12)
+        return ok
+
+    # -- 截图
+    def grab_rgb(self):
+        img = self._grab().convert('RGB')
+        return self._np.ascontiguousarray(self._np.asarray(img))
+
+    # -- 键盘
+    @staticmethod
+    def _vk(key: str) -> int:
+        k = str(key or '').strip().lower()
+        table = {'space': 0x20, 'enter': 0x0D, 'esc': 0x1B, 'j': 0x4A}
+        if k in table:
+            return table[k]
+        if len(k) == 1:
+            return ord(k.upper())
+        return 0
+
+    def press(self, key: str) -> None:
+        vk = self._vk(key)
+        if vk <= 0:
+            raise ValueError(f'不支持的键名: {key!r}')
+        scan = self.user32.MapVirtualKeyW(vk, 0)
+        self.user32.keybd_event(vk, scan, 0, 0)          # key down
+
+    def release(self, key: str) -> None:
+        vk = self._vk(key)
+        if vk <= 0:
+            return
+        scan = self.user32.MapVirtualKeyW(vk, 0)
+        self.user32.keybd_event(vk, scan, 2, 0)          # key up (KEYEVENTF_KEYUP)
+
+    # 生命周期（与 zzz_od 后端对齐；独立后端无模式切换）
+    def enable_foreground(self) -> bool:
+        return False
+
+    def restore_mode(self, switched: bool) -> None:
+        return None
+
+
+class ZzzOdBackend:
+    """zzz_od 后端：能 import zzz_od 时走主程序控制器（与插件实际发键路径完全一致）。"""
+
+    name = 'zzz_od 后端(ZContext.controller)'
+
+    def __init__(self) -> None:
+        from zzz_od.context.zzz_context import ZContext
+        self.ctx = ZContext()
+        self.ctx.init()
+        self.ctrl = self.ctx.controller
+        if self.ctrl is None:
+            raise RuntimeError('ZContext.init() 没拿到 controller')
+        if not getattr(self.ctrl, 'is_game_window_ready', False):
+            raise RuntimeError('游戏窗口未就绪（请先打开绝区零）')
+
+    def find_window(self) -> bool:
+        return bool(getattr(self.ctrl, 'is_game_window_ready', False))
+
+    def active_window(self) -> bool:
+        self.ctrl.active_window()
+        time.sleep(0.15)
+        return True
+
+    def grab_rgb(self):
+        return self.ctrl.get_screenshot()
+
+    def press(self, key: str) -> None:
+        self.ctrl.btn_press(key)
+
+    def release(self, key: str) -> None:
+        self.ctrl.btn_release(key)
+
+    def enable_foreground(self) -> bool:
+        if getattr(self.ctrl, 'background_mode', False):
+            self.ctrl.enable_foreground_mode()
+            return True
+        return False
+
+    def restore_mode(self, switched: bool) -> None:
+        if switched:
+            try:
+                self.ctrl.enable_background_mode()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _make_backend(zzz_src: str, prefer: str) -> object:
+    """选后端：默认先试 zzz_od（若 import 不了 → 独立后端）；`--backend standalone` 可强制独立。"""
+    if prefer != 'standalone':
+        try:
+            return ZzzOdBackend()
+        except Exception as exc:  # noqa: BLE001
+            print(f'[标定] zzz_od 后端不可用（{type(exc).__name__}: {exc}）→ 改用独立后端')
+    return StandaloneBackend()
 
 
 def _median_car_x(vision, grab, tries: int = 8, spread_max: float = 0.01):
@@ -93,57 +310,70 @@ def main() -> int:
     ap.add_argument('--right-key', default='d')
     ap.add_argument('--zzz-src', default=DEFAULT_ZZZ_SRC)
     ap.add_argument('--max-retry', type=int, default=3, help='单次采样作废后的最大重测次数')
+    ap.add_argument('--backend', choices=('auto', 'standalone', 'zzz_od'), default='auto',
+                    help='auto=能 import zzz_od 就用它，否则独立后端（默认）')
     args = ap.parse_args()
 
     _ensure_zzz_src(args.zzz_src)
-    from arcade_ace.data import palette
-    from arcade_ace.vision.mach25_vision import Mach25Vision, lane_pitch
+    try:
+        from arcade_ace.data import palette
+        from arcade_ace.vision.mach25_vision import Mach25Vision, lane_pitch
+    except Exception as exc:  # noqa: BLE001
+        print(f'[标定] 当前 Python 缺依赖：{type(exc).__name__}: {exc}', flush=True)
+        print('[标定] 需要装有 numpy + opencv(cv2) + Pillow 的 Python 3.11+；'
+              '本机可用：& "C:\\Users\\lby16\\AppData\\Local\\Doubao\\User Data\\sandbox_runtime\\bases\\'
+              '443d029cf52a32ab98529bf54f395ce1\\python\\python.exe" tools\\calibrate_mach25_steer.py', flush=True)
+        return 2
 
     hold_list = [int(x) for x in str(args.hold_ms).split(',') if x.strip()]
     pitch = lane_pitch(float(palette.MACH25_CAR_ROW_Y))
     print(f'[标定] 车道宽 pitch(y={palette.MACH25_CAR_ROW_Y}) = {pitch:.4f}（画面宽比例）; '
-          f'档位={hold_list}ms × {args.trials} 次; 松手等待 {args.settle}s')
+          f'档位={hold_list}ms × {args.trials} 次; 松手等待 {args.settle}s', flush=True)
 
-    from zzz_od.context.zzz_context import ZContext
-    ctx = ZContext()
-    ctx.init()
-    ctrl = ctx.controller
-    if ctrl is None:
-        print('[标定] 取不到控制器（ZContext.init() 失败）——请确认 ZZZ-OD 能正常截图')
-        return 2
-    if not getattr(ctrl, 'is_game_window_ready', False):
-        print('[标定] 游戏窗口未就绪：请先打开绝区零并进入电玩店 25 马赫')
+    backend = _make_backend(args.zzz_src, args.backend)
+    print(f'[标定] 输入/截图后端 = {backend.name}', flush=True)
+    if not backend.find_window():
+        print('[标定] 没找到绝区零窗口：请先打开游戏（窗口化/无边框，别最小化）再重跑', flush=True)
         return 2
 
-    switched_fg = False
-    if getattr(ctrl, 'background_mode', False):
-        ctrl.enable_foreground_mode()
-        switched_fg = True
-        print('[标定] 已临时切到前台键盘模式（结束后会恢复）')
+    switched_fg = bool(backend.enable_foreground())
+    if switched_fg:
+        print('[标定] 已临时切到前台键盘模式（结束后会恢复）', flush=True)
 
     def grab():
         try:
-            return ctrl.get_screenshot()
+            return backend.grab_rgb()
         except Exception as exc:  # noqa: BLE001
-            print(f'[标定] 截图失败：{exc}')
+            print(f'[标定] 截图失败：{exc}', flush=True)
             return None
 
     def activate_game() -> None:
-        """把游戏窗口切到前台：pynput 前台键盘只发给当前前台窗口（在终端按回车后前台是终端）。"""
+        """把游戏窗口切到前台：键盘事件只发给当前前台窗口（在终端按回车后前台是终端）。"""
         try:
-            ctrl.active_window()
-            time.sleep(0.15)
+            ok = backend.active_window()
+            if not ok:
+                print('[标定] 激活游戏窗口失败（请手动点一下游戏任务栏图标再继续）', flush=True)
         except Exception as exc:  # noqa: BLE001
-            print(f'[标定] 激活游戏窗口失败（请手动点一下游戏窗口再继续）：{exc}')
+            print(f'[标定] 激活游戏窗口失败（请手动点一下游戏窗口再继续）：{exc}', flush=True)
 
     vision = Mach25Vision(5)
     rows: list[dict] = []
     held_key: str | None = None
-    lane_est = 0.0
     last_dir = 'right'
     try:
         input('[标定] 请人工进入 25 马赫比赛、跑到一段直道（尽量没锥），然后按回车开始…')
         activate_game()
+        probe = grab()
+        if probe is not None:
+            try:
+                import numpy as _np
+                mean_v = float(_np.asarray(probe).mean())
+                print(f'[标定] 首帧 {probe.shape[1]}x{probe.shape[0]} 平均亮度={mean_v:.1f}', flush=True)
+                if mean_v < 1.5:
+                    print('[标定] ⚠ 截图几乎全黑：游戏可能是「独占全屏」，GDI 截不到；'
+                          '请改成无边框窗口/窗口化后重跑', flush=True)
+            except Exception:  # noqa: BLE001
+                pass
         for hold_ms in hold_list:
             for trial in range(1, args.trials + 1):
                 result = None
@@ -151,7 +381,7 @@ def main() -> int:
                     activate_game()   # 每次采样前都确保前台是游戏窗口（期间你 Alt-Tab 过也不会打空）
                     base = _median_car_x(vision, grab)
                     if base is None:
-                        print(f'[标定] {hold_ms}ms #{trial} 起始车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}')
+                        print(f'[标定] {hold_ms}ms #{trial} 起始车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}', flush=True)
                         continue
                     start_x = base[0]
                     lane_est = (start_x - float(palette.MACH25_LANE_CENTER_X)) / pitch
@@ -166,16 +396,16 @@ def main() -> int:
                     hold_s = hold_ms / 1000.0
                     held_key = key
                     t0 = time.monotonic()
-                    ctrl.btn_press(key)
+                    backend.press(key)
                     while time.monotonic() - t0 < hold_s:
                         time.sleep(0.002)
                     t1 = time.monotonic()
-                    ctrl.btn_release(key)
+                    backend.release(key)
                     held_key = None
                     time.sleep(max(0.0, float(args.settle)))
                     end = _median_car_x(vision, grab)
                     if end is None:
-                        print(f'[标定] {hold_ms}ms #{trial} 结束车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}')
+                        print(f'[标定] {hold_ms}ms #{trial} 结束车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}', flush=True)
                         continue
                     end_x = end[0]
                     delta = (end_x - start_x) / pitch
@@ -198,23 +428,24 @@ def main() -> int:
                     }
                 rows.append(result)
                 print(f"[标定] {hold_ms}ms #{trial} 方向={result['dir']} 实际按住={result['actual_ms']}ms "
-                      f"car_x {result['start_x']:.3f}→{result['end_x']:.3f} Δ={result['delta']:+.2f}道 → {result['verdict']}")
+                      f"car_x {result['start_x']:.3f}→{result['end_x']:.3f} Δ={result['delta']:+.2f}道 → {result['verdict']}", flush=True)
+    except KeyboardInterrupt:
+        print('\n[标定] 已手动中断（Ctrl+C），打印已测到的数据。', flush=True)
     finally:
         for k in (args.left_key, args.right_key):
             try:
-                ctrl.btn_release(k)
+                backend.release(k)
             except Exception:  # noqa: BLE001
                 pass
         if held_key is not None:
             try:
-                ctrl.btn_release(held_key)
+                backend.release(held_key)
             except Exception:  # noqa: BLE001
                 pass
-        if switched_fg:
-            try:
-                ctrl.enable_background_mode()
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            backend.restore_mode(switched_fg)
+        except Exception:  # noqa: BLE001
+            pass
 
     print()
     print('=== 25 马赫换道标定结果（请整段复制贴回给助手） ===')
