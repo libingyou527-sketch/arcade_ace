@@ -236,9 +236,10 @@ def _far_side_dropped(v: Mach25Vision, rgb, lane_arg: float) -> list[dict]:
         aspect = float(b.h) / float(b.w)
         if aspect < aspect_lo or aspect > aspect_hi:
             continue
-        off = float(mv.x_ratio_to_lane_offset(x_ratio, y_ratio, v._car_x))
-        if abs(off) > off_max:
-            abs_l = lane_arg + off
+        # 0.3.9 M26：与运行时同口径的绝对车道（固定屏幕中心 + 目标 y 处透视宽度）；旧 `lane_arg + (x-car_x)/pitch(y)` 偏差 0.5 道
+        abs_l = float(lane_from_car_x(x_ratio, y_ratio))
+        off = float(abs_l - lane_arg)
+        if abs(abs_l) <= off_max:
             out.append(dict(rel=off, d_off=abs(off - round(off)), abs=abs_l, d_abs=abs(abs_l - round(abs_l))))
     return out
 

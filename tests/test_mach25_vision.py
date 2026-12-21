@@ -111,6 +111,21 @@ class TestMach25ConeTuning(unittest.TestCase):
         out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
         self.assertEqual(len(out), 1)
 
+    def test_m26_cone_lane_uses_absolute_center_not_car_anchor(self) -> None:
+        # 0.3.9 M26：21:14 局车在 -2.00 时同车道真锥被旧相对公式判成 -1.45（差 0.55 道）→ 闪避反向。
+        # 目标画在绝对车道 -2 的中心（y≈0.49 → pitch≈0.0293，x≈0.4413），无论车锚在哪、传入 lane 是多少，
+        # 检出的绝对车道都应是 -2 附近。
+        hsv = _hsv()
+        y_px = 530
+        p = lane_pitch(y_px / H)
+        cx = int(round((0.5 - 2.0 * p) * W))
+        hsv[500:y_px, cx - 7:cx + 7] = (158, 210, 160)
+        v = Mach25Vision()
+        v._car_x = 0.311   # 车在 -2 道的车锚
+        out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60, lane=-2.0)
+        self.assertEqual(len(out), 1)
+        self.assertAlmostEqual(out[0].lane, -2.0, delta=0.12)
+
     def test_flat_stripe_still_filtered(self) -> None:
         hsv = _hsv()
         hsv[500:515, 900:990] = (169, 200, 150)     # aspect 15/90=0.17 过扁 → 不是锥

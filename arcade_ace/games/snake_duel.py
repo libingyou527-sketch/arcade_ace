@@ -58,6 +58,7 @@ RESULT_SCORE_ROI: tuple[int, int, int, int] = (620, 505, 1340, 640)
 RESULT_PANEL_ROI: tuple[float, float, float, float] = (0.18, 0.28, 0.82, 0.88)
 
 LOST_CHECK_DELAY_S = 0.35      # 丢失画面持续这么久后才开始 OCR 排查结算
+BLIND_HOLD_MAX_S = 0.35        # 0.3.9 S29：raw.head_cell=None 时保守沿用上帧状态的上限；超时转 build_state/丢失排查
 LOST_OCR_INTERVAL_S = 0.55     # 丢失期间 OCR 结算的间隔（ROI 优先）
 FULL_OCR_INTERVAL_S = 2.2      # 整屏兜底 OCR 的最小间隔（ROI 没命中时才跑，很贵）
 LOST_FAIL_SECONDS = 15.0       # 持续无法识别玩家蛇的最长容忍时间
@@ -144,6 +145,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._stale_frames: int = 0
         self._inv_uncertain_frames: int = 0
         self._blind_frames: int = 0          # 0.3.9 S26：盲帧（raw.head_cell=None）保守沿用帧数（诊断）
+        self._blind_since: float = 0.0       # 0.3.9 S29：连续盲帧起始时刻（保守沿用最多 BLIND_HOLD_MAX_S）
         self._vision_safety_key: tuple[int, int, int] | None = None  # 视觉兜底最近 (头,逃命方向) 键
         self._vision_safety_at: float = -1e9
         self._vision_safety_turns: int = 0                       # 视觉兜底发键次数（诊断）
@@ -266,6 +268,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._stale_frames = 0
         self._inv_uncertain_frames = 0
         self._blind_frames = 0
+        self._blind_since = 0.0
         self._vision_safety_key = None
         self._vision_safety_at = -1e9
         self._vision_safety_turns = 0
@@ -323,14 +326,25 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 0.3.9 S26：盲帧（眼睛本帧没检出 raw.head_cell=None）且非彩虹态 → 保守沿用上帧状态，
         # 不再让 build_state 从橙色格里「猜头」拼蛇身（20:31 局 27.19s 猜中旧身体格 (17,21)，
         # 拼出断链蛇身，兜底拿假头乱发键）。`_control` 见到 raw.head_cell=None 直接保持方向等下一帧眼睛确认。
-        blind_hold = (raw.ok and getattr(raw, 'head_cell', None) is None and ref_state is not None
-                      and not bool(getattr(ref_state, 'invincible', False))
-                      and not bool(getattr(raw, 'eyes_detected', False)))
+        blind_raw = (raw.ok and getattr(raw, 'head_cell', None) is None and ref_state is not None
+                     and ref_state.length >= 2 and not bool(getattr(ref_state, 'invincible', False))
+                     and not bool(getattr(raw, 'eyes_detected', False)))
+        if blind_raw:
+            if self._blind_since <= 0.0:
+                self._blind_since = now
+        else:
+            self._blind_since = 0.0
+        # 0.3.9 S29：盲帧保守沿用最多 BLIND_HOLD_MAX_S（0.35s）；超时后照常走 build_state / _on_state_lost
+        # —— 21:13 局死亡后 S26 一直把结算页当盲帧沿用旧状态 4s，没触发丢失落盘，死亡帧和死前 ring 全丢了。
+        blind_hold = blind_raw and (now - self._blind_since) <= BLIND_HOLD_MAX_S
         if blind_hold:
             state = ref_state
             self._blind_frames += 1
         else:
             state = self.vision.build_state(raw, ref_state, now=now) if raw.ok else None
+            if (raw.ok and getattr(raw, 'head_cell', None) is None
+                    and (state is None or state.length < 2)):
+                return self._on_state_lost(screen, now, raw, None)
         hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
         if state is None or hud_gone:
             return self._on_state_lost(screen, now, raw, '计分板消失' if hud_gone and state is not None else None)

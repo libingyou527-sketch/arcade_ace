@@ -283,11 +283,17 @@ class Mach25Vision:
             aspect = float(b.h) / float(b.w)
             if aspect < aspect_lo or aspect > aspect_hi:
                 continue
-            off = x_ratio_to_lane_offset(x_ratio, y_ratio, self._car_x)
-            if abs(off) > off_max:
-                continue   # 离车超过 ±2.8 条车道：墙上的紫色装饰/噪声
+            # 0.3.9 M26：绝对车道号必须用「固定屏幕中心 + 该 y 处透视车道宽」换算：
+            # lane_obj = (x - CENTER) / pitch(y)。旧式 `传入车道 + (x - car_x)/pitch(y)` 把车在车行高度
+            # 的车锚 x 混进了目标的 y 透视里，车不在 0 道时系统偏差可达 0.5~0.6 道：
+            # 21:14 局车在 -2.00 时真锥在 -2.07 被判成 -1.45（以为在右邻道），车在 -1.24 时真锥在
+            # -1.23（正前方）被判成 -0.68 → 保命闪避反向/来回抽，最后「按了没反应」撞死。
+            # 离车范围过滤也改用绝对车道（旧相对公式在车靠边时会把同车道远锥算成 >2.8 道直接丢掉）。
+            abs_lane = lane_from_car_x(x_ratio, y_ratio)
+            if abs(abs_lane) > off_max:
+                continue   # 超出 ±2.8 条车道：墙上的紫色装饰/噪声
             key = (round(x_ratio * 50) / 50.0, round(y_ratio * 50) / 50.0)
-            entries.append((key, Hazard(lane=lane + off, y=y_ratio, kind='cone')))
+            entries.append((key, Hazard(lane=abs_lane, y=y_ratio, kind='cone')))
         hazards = self._drop_static(entries)
         # 同车道近距离合并（保留更近的一个）
         hazards.sort(key=lambda z: -z.y)
@@ -353,10 +359,11 @@ class Mach25Vision:
                     continue
                 if abs(x_ratio - self._car_x) < item_car_half and y_ratio >= item_car_y:
                     continue
-                off = x_ratio_to_lane_offset(x_ratio, y_ratio, self._car_x)
-                if abs(off) > off_max:
+                # 0.3.9 M26：道具同样用绝对车道换算（与锥同口径，不再叠加传入车道；离车范围也按绝对车道）
+                abs_lane = lane_from_car_x(x_ratio, y_ratio)
+                if abs(abs_lane) > off_max:
                     continue
                 key = (kind, round(x_ratio * 50) / 50.0, round(y_ratio * 50) / 50.0)
-                entries.append((key, TrackItem(kind=kind, lane=lane + off, y=y_ratio)))
+                entries.append((key, TrackItem(kind=kind, lane=abs_lane, y=y_ratio)))
         # 钉在屏幕上不动的色块（路面花纹/UI）= 假道具，按种类分命名空间做静止过滤
         return self._drop_static(entries, self._item_static_seen, self._item_static_blocked)

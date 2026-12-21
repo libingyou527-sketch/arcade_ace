@@ -50,6 +50,13 @@
   在 `_update_lane_from_anchor` 后按 `delta = 新车道 − 旧车道` 整体平移，修复车锚恢复瞬间 safety 反向；
 - M24（操作）：HUD/结算 OCR 改后台守护线程（`_submit_ocr/_drain_ocr_results/_finish` 收口），主循环不再被同步 OCR
   冻住 0.18~0.37s；`_timer_release` 轮询收紧到 0.008s，MAX=0.30 兜底更贴近阈值。
+
+0.3.9 M26–M27（12-21 21:14 局：M3 开，3662 分约 16s「直接不躲」）：
+- M26（视觉）：锥/道具绝对车道改 `lane_obj=(x-0.5)/pitch(y)`（不再叠加传入车道与车锚 car_x）；旧相对公式把
+  车行高度车锚混进目标 y 的透视，车在 -2 时同车道锥被判到 -1.45、正前方锥被判到右侧 0.68 道 → 闪避反向；
+  离车范围过滤同步改为 `abs(abs_lane) <= 2.8`；`play_loop` 移除 M23 的 analyze 后车道差平移；
+- M27（操作）：`MACH25_STEER_REPRESS_GAP_S=0.08` —— 任意两次按键（含 urgent 急闪覆盖冷却）之间至少留 80ms
+  空档，修复松手后 2ms 同方向重按被游戏丢键（连续「按住 left 0.31s 车锚未动」）。
 """
 
 from __future__ import annotations
@@ -243,9 +250,8 @@ class Mach25Op(BaseArcadeGameOp):
             self._last_hud_at = now
             self._submit_ocr('hud', screen, now)
 
-        # 0.3.9 M23：记录 analyze 时传入的旧车道号，车锚更新后把锥/道具车道号平移到新的实测车道基准
-        lane_used = self._lane
-        raw = self.vision.analyze(screen, lane=lane_used)
+        # 0.3.9 M26：视觉层已改为绝对车道（固定屏幕中心换算），不再在 analyze 后按车道差平移锥/道具
+        raw = self.vision.analyze(screen, lane=self._lane)
         self._frames_total += 1
         if not self._res_checked:
             self._res_checked = True
@@ -256,15 +262,6 @@ class Mach25Op(BaseArcadeGameOp):
                             screen.shape[1], screen.shape[0])
         # 0.3.9 M7/M8：self._lane 只由本帧实测 car_x 换算；锚点 fallback → 保持上次实测值
         self._update_lane_from_anchor(raw)
-        # 0.3.9 M23：锥/道具的 lane 是在 analyze 内用旧 lane + 相对偏移算的；若本帧车锚让 _lane 变了
-        # （尤其车锚丢失多帧后刚恢复，一次跳 0.5~0.7 道），不修正会把锥判到反方向（20:30 局 21.22s
-        # 车锚从 -1.15 恢复到 -0.48，真锥在车右 0.19 道却被算成左 0.48 道 → safety 往右打）。
-        delta_lane = self._lane - lane_used
-        if abs(delta_lane) > 1e-6:
-            for hz in raw.hazards:
-                hz.lane = float(hz.lane) + delta_lane
-            for it in raw.items:
-                it.lane = float(it.lane) + delta_lane
         self._observe_pickups(raw, now)
 
         # M2：无敌 = 紫屏（中心主色紫）+ 速度 OCR≈598 双条件；速度没读到（None）/ 读数已过期一律不判无敌
@@ -798,8 +795,11 @@ class Mach25Op(BaseArcadeGameOp):
             if self._steering is not None:
                 return
             mono = time.monotonic()
-            if (not urgent) and mono - self._steer_released_mono < float(palette.MACH25_STEER_COOLDOWN_S):
-                return  # 松手后冷却期内（等惯性滑停）不再发；急闪（urgent）例外
+            since_release = mono - self._steer_released_mono
+            if since_release < float(palette.MACH25_STEER_REPRESS_GAP_S):
+                return  # 0.3.9 M27：松手后留 80ms 空档再按（急闪也一样）—— 同方向 2ms 重按会被游戏丢键
+            if (not urgent) and since_release < float(palette.MACH25_STEER_COOLDOWN_S):
+                return  # 松手后冷却期内（等惯性滑停）不再发；急闪（urgent）在空档过后例外
             if abs(self._lane) > self._hi + 1e-6:
                 log.warning('25马赫：实测车道越界（%.2f），按边界钳制', self._lane)
                 self._lane = clamp(self._lane, float(self._lo), float(self._hi))
