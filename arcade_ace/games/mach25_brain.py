@@ -85,10 +85,11 @@ class _Event:
 class Mach25Brain:
     """多步车道动态规划：提前绕锥墙、按价值吃道具、无敌/减速战术运营。
 
-    0.3.9 M3 挂账：`m3_enabled` 默认 **False** —— M1 车道标定 holdout tol0.30 未达 90% 之前，
+    0.3.9 M3 挂账：`m3_enabled` 默认 **False** —— M1 达标标准写死：holdout 带锥帧 ≥30 且
+    绝对车道 tol0.30 点估计 ≥0.90 且 Wilson 95% 下界 ≥0.85（`tools/eval_mach25_m1.py`，离线口径）；未达标前
     换道决策（M3）一律不启用，`decide()` 只返回 keep（reason='m3_disabled_keep'），
     操作层只做门禁 + 结算（M4/M5）。M10 标定已定稿（`MACH25_STEER_HOLD_S=0.20 / HOLD_MAX_S=0.30`），
-    仍需重验 M1 holdout 达标（≥90%）后，再由配置 `mach25_enable_m3=True` 打开（开前先做 M7 单向到位判定）。
+    仍待 M1 达标后，再由配置 `mach25_enable_m3=True` 打开（开前先做 M7 单向到位判定）。
     """
 
     def __init__(self, profile: str = 'high_score', m3_enabled: bool = False) -> None:
@@ -318,7 +319,8 @@ class Mach25Brain:
         lo, hi = self.lane_bounds(state.lane_count)
         cur = int(round(state.lane))
         cur = max(lo, min(hi, cur))
-        # 0.3.9 M3 挂账默认关闭：不换道、只保速（保持当前车道）——M1 标定达标前不得拿未达 90% 的 holdout（现行口径 tol0.30=0.719）做换道决策
+        # 0.3.9 M3 挂账默认关闭：不换道、只保速（保持当前车道）——M1 达标标准写死：holdout 带锥帧≥30 且 tol0.30 点估计≥0.90 且 Wilson 95% 下界≥0.85；
+        # 当前按扩样口径 tail 重切 holdout tol0.30=0.685（Wilson 下界 0.571）未达标，不得拿未达标 holdout 做换道决策
         if not self.m3_enabled:
             return Mach25Action(0, 'm3_disabled_keep', cur)
         ignore_hazards = state.invincible and self.profile != 'pacifist'

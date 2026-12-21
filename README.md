@@ -25,7 +25,7 @@
 - **键位**：`key_up/down/left/right`（默认 `w/s/a/d`）、`key_attack`（默认 `j`，蛇加速 / 噬魂犬挖掘）、`key_jump`（默认 `k`，噬魂犬跳跃，可改 `space`）。
 - **蛇对蛇**：`snake_profile`（`balanced / high_score / boost_marathon / short_life / crash_wall / crash_enemy`）、单局上限、行列数（0=自动）。
 - **噬魂犬3**：`hounds_profile`（`depth / pomegranate / safe`）、单局上限、能量告急阈值、深层激光规避。
-- **25马赫**：`mach25_profile`（`high_score / pacifist / first_crash / invincible_hunt / survive`）、单局上限、车道数、选车切换次数、`mach25_enable_m3`（换道决策开关，**默认关**：M1 留出集 tol0.30 未达 90% 前只做门禁 + 结算，不换道）。
+- **25马赫**：`mach25_profile`（`high_score / pacifist / first_crash / invincible_hunt / survive`）、单局上限、车道数、选车切换次数、`mach25_enable_m3`（换道决策开关，**默认关**：M1 达标前只做门禁 + 结算，不换道；达标标准 = holdout 带锥帧 ≥30 且 tol0.30 点估计 ≥0.90 且 Wilson 95% 下界 ≥0.85，见 `docs/校准指南.md` §5）。
 - **怪奇旅伴**：`brigade_profile`（`balanced / cabbage / treasure / king / purple / oldkid`）、目标探梦者、自动购买、每波最大刷新次数、单局上限。
 
 ## 运行记录
@@ -65,7 +65,7 @@ python -B -m unittest discover -s tests -t .
 │   ├── core/                   # 输入驱动、帧读取、节流
 │   └── data/                   # 游戏元数据、阈值、商店优先级、成就图鉴
 ├── docs/                       # 设计方案、高端策略、成就路线、校准指南
-├── tools/                      # 非运行依赖（arcade_ace 运行时不 import，打包/上机不需要）：calibrate_mach25_steer.py（手动标定专用：25马赫换道长按时长，只读车锚、不改阈值）；eval_mach25_m1.py（M1 验收专用：单实例+假时钟0.5s/帧+实测车锚闭环+绝对车道确定性重跑，holdout 带锥帧 <30 退出码 3、不得用于 M1 达标判定）
+├── tools/                      # 非运行依赖（arcade_ace 运行时不 import，打包/上机不需要）：calibrate_mach25_steer.py（手动标定专用：25马赫换道长按时长，只读车锚、不改阈值）；eval_mach25_m1.py（M1 验收专用：单实例+假时钟 `--dt`（=抽帧间隔）+实测车锚闭环+绝对车道，只评视觉层不依赖 M3；默认 tail=最后≥30帧带锥作 holdout；达标标准=带锥帧≥30 且 tol0.30 点估计≥0.90 且 Wilson 下界≥0.85，不足 exit 3；假时钟 patch 仅脚本内）
 └── tests/                      # 纯算法与结构单元测试
 ```
 
