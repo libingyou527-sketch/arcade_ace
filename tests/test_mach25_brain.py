@@ -283,5 +283,40 @@ class TestOcrDeferForSteer(unittest.TestCase):
         self.assertFalse(ocr_defer_for_steer(False, 1e9, 0.12))   # 从没按过（since_release 初始 -1e9 的语义）
 
 
+class TestMach25M31CorridorSafety(unittest.TestCase):
+    """0.3.9 M31：22:48 局复盘 —— 选道必须看「横移走廊」，不能只看目标整数车道中心。"""
+
+    def test_repro_2262_swerves_right_not_left_through_cone(self) -> None:
+        # ring：车 -0.62、近锥 (-1.06, y=.74)。旧版 base=-1 → 判 -2 道窗口清空，往左打正好穿锥撞死
+        hz = [Hazard(lane=-1.06, y=0.74), Hazard(lane=1.91, y=0.55), Hazard(lane=-0.33, y=0.49)]
+        self.assertEqual(Mach25Brain.safety_dodge_steer(-0.62, hz, -2, 2), 1)
+
+    def test_same_lane_cone_slightly_left_goes_right(self) -> None:
+        # 车 -1.0、锥 -1.06（略偏左同车道）：向右离开，而不是继续往左压
+        hz = [Hazard(lane=-1.06, y=0.76)]
+        self.assertEqual(Mach25Brain.safety_dodge_steer(-1.0, hz, -2, 2), 1)
+
+    def test_dodge_picks_side_with_lower_corridor_threat(self) -> None:
+        # 左右两侧都会进锥道，但右侧 y=.60 比左邻道 y=.79 远得多 → 选右
+        hz = [Hazard(lane=0.0, y=0.80), Hazard(lane=-1.0, y=0.79), Hazard(lane=1.0, y=0.60)]
+        self.assertEqual(Mach25Brain.safety_dodge_steer(0.0, hz, -2, 2), 1)
+
+    def test_corridor_threat_detects_midpath_cone(self) -> None:
+        # 车 -0.62 → 候选 0：途中 -0.3 的锥（y=.62）必须算进走廊威胁；候选 -2 会穿过 -1.06
+        hz = [Hazard(lane=-0.30, y=0.62), Hazard(lane=-1.06, y=0.74)]
+        self.assertAlmostEqual(Mach25Brain.corridor_threat(-0.62, 0, hz), 0.62)
+        self.assertAlmostEqual(Mach25Brain.corridor_threat(-0.62, -2, hz), 0.74)
+
+    def test_switch_path_safe_blocks_cone_lane_and_corridor(self) -> None:
+        # 22:48 局：车 +0.30，脑为道具想切 -1 道，但 -1 道 y=.54 已有锥 → 主动换道被拦
+        hz = [Hazard(lane=-1.0, y=0.54)]
+        self.assertFalse(Mach25Brain.switch_path_safe(0.30, -1.0, hz))
+        self.assertTrue(Mach25Brain.switch_path_safe(0.30, 1.0, hz))
+        # 当前车道已有 y≥0.45 的锥 → 不允许主动换道（只能由保命闪避处理）
+        self.assertFalse(Mach25Brain.switch_path_safe(0.30, 1.0, [Hazard(lane=0.30, y=0.50)]))
+        # 走廊中间穿锥
+        self.assertFalse(Mach25Brain.switch_path_safe(-0.62, -2.0, [Hazard(lane=-1.06, y=0.50)]))
+
+
 if __name__ == '__main__':
     unittest.main()

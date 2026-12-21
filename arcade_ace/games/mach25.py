@@ -160,6 +160,7 @@ class Mach25Op(BaseArcadeGameOp):
         self._steer_start_lane: float = 0.0
         self._steer_target_lane: float = 0.0
         self._steer_dir: int = 0                   # 当前转向符号：+1 右 / -1 左（M7 单向到位判定用）
+        self._last_released_dir: int = 0           # 0.3.9 M31：最近一次松手时的转向符号（反向锁定用）
         self._steer_start_car_x: float = 0.0
         self._steer_warned: bool = False
         self._last_anchor_ok: bool = False        # 0.3.9 M19：最近一帧车锚是否有效（闭环松手定时器读）
@@ -302,7 +303,14 @@ class Mach25Op(BaseArcadeGameOp):
         safety = self._safety_steer(raw, invincible) if self._m3_enabled else 0
         if safety != 0:
             # 保命优先：动态规划有时会为了后续收益留在原车道，但锥已经贴脸时先躲再说
-            action = Mach25Action(safety, 'safety_dodge', None)
+            target = clamp(round(self._lane) + safety, float(self._lo), float(self._hi))
+            action = Mach25Action(safety, 'safety_dodge', int(target))
+        elif action.steer != 0:
+            # 0.3.9 M31：主动换道（brain 的 switch/dodge/为道具变道）安全闸：
+            # ① 车必须已停稳在车道中心附近（避免惯性滑行中叠按跨 2~3 道）；② 横移走廊与目标车道
+            # y≥0.35 无锥（22:48 局就是脑为道具把车切进 -1 道 y=.54 的锥）；不满足就原地保持。
+            if not self._proactive_switch_allowed(raw, action):
+                action = Mach25Action(0, 'hold_unsafe_switch', action.target_lane)
         # 0.3.9 M21：急闪（safety_dodge / 当前车道有贴脸锥）允许覆盖松手冷却 —— 20:30 局 20.33s 与
         # 21.22~21.30s 两次贴脸锥都因 0.45s 冷却期被 `_apply_steer` 直接 return 掉，车没躲成。
         urgent = bool(safety != 0) or (
@@ -522,11 +530,45 @@ class Mach25Op(BaseArcadeGameOp):
 
     # ------------------------------------------------------------ 保命闪避
     def _safety_steer(self, raw: Any, invincible: bool = False) -> int:
-        """最近锥已经贴到本车道时无条件闪到相邻车道（M3：查目标邻道换道窗口；两侧都有威胁选威胁最小）。"""
+        """0.3.9 M31：走廊感知保命闪避 + 反向锁定（防左右秋千/惯性叠加）。
+
+        - 纯选方向逻辑在 Mach25Brain.safety_dodge_steer（检查横移走廊，不会往相邻锥道/穿锥方向打）；
+        - 刚松手 MACH25_STEER_REVERSE_LOCK_S 内禁止朝反方向重按（除非当前车道真锥已 y≥0.78 马上撞）；
+        - 正在按住方向键期间不发新方向（由 _poll_steer/定时器闭环松手）。
+        """
         if invincible:
             return 0
-        # 0.3.9 M29：候选排序加入离中心罚分（并列威胁优先回中间车道），纯逻辑在 Mach25Brain.safety_dodge_steer
-        return Mach25Brain.safety_dodge_steer(self._lane, list(raw.hazards), self._lo, self._hi)
+        hazards = list(raw.hazards)
+        steer = Mach25Brain.safety_dodge_steer(self._lane, hazards, self._lo, self._hi)
+        if steer == 0:
+            return 0
+        if self._steering is not None:
+            return 0
+        now = time.monotonic()
+        since_release = now - self._steer_released_mono
+        if (self._last_released_dir != 0 and steer == -self._last_released_dir
+                and since_release < float(palette.MACH25_STEER_REVERSE_LOCK_S)):
+            cur_t = max((float(h.y) for h in hazards
+                         if abs(float(h.lane) - self._lane) < float(palette.MACH25_SAFETY_LANE_HALF)),
+                        default=0.0)
+            if cur_t < float(palette.MACH25_SAFETY_REVERSE_OVERRIDE_Y):
+                return 0
+        return steer
+
+    def _proactive_switch_allowed(self, raw: Any, action: Any) -> bool:
+        """0.3.9 M31：主动换道闸门——车已停稳 + 横移走廊与目标车道近处无锥。"""
+        if self._steering is not None:
+            return False
+        # 车必须接近整数车道中心（惯性滑行中 / 道间位置不接新换道；紧急闪避走 _safety_steer 不受此限）
+        if abs(self._lane - round(self._lane)) > 0.32:
+            return False
+        lo, hi = float(self._lo), float(self._hi)
+        target = (float(action.target_lane) if action.target_lane is not None
+                  else round(self._lane) + float(action.steer))
+        target = clamp(target, lo, hi)
+        if abs(target - self._lane) < 1e-6:
+            return False
+        return Mach25Brain.switch_path_safe(self._lane, target, list(raw.hazards))
 
     # ------------------------------------------------------------ 诊断
     def _diagnose(self, screen: Any, raw: Any, action: Any, now: float, invincible: bool) -> None:
@@ -699,6 +741,7 @@ class Mach25Op(BaseArcadeGameOp):
                 log.error('25马赫：松开方向键失败', exc_info=True)
             self._steering = None
             self._steer_dir = 0
+            self._last_released_dir = steer_dir
             self._steer_released_mono = time.monotonic()
             held = self._steer_released_mono - self._steer_started_mono
         self._log_steer_release(direction, held, steer_dir, raw, why=why)
@@ -736,6 +779,7 @@ class Mach25Op(BaseArcadeGameOp):
                     now_mono = time.monotonic()
                     self._steering = None
                     self._steer_dir = 0
+                    self._last_released_dir = sdir
                     self._steer_released_mono = now_mono
                     self._timer_released = (direction, now_mono - self._steer_started_mono, sdir, why)
                 return

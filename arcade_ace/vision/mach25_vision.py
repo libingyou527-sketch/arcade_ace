@@ -278,8 +278,13 @@ class Mach25Vision:
         entries: list[tuple[tuple[float, float], Hazard]] = []
         aspect_lo, aspect_hi = palette.MACH25_CONE_ASPECT
         near_y = float(palette.MACH25_NEAR_Y_MAX)
-        car_half, car_y = palette.MACH25_CAR_ZONE[1], palette.MACH25_CAR_ZONE[2]
-        max_area = float(palette.MACH25_CONE_MAX_AREA) * float(h * w) / _REF_AREA
+        scale = float(h * w) / _REF_AREA
+        # 0.3.9 M31：旧代码错把 MACH25_CAR_ZONE[1]/[2] 当半宽/ y（实际是旧三元组）→ 近场真锥被全吞。
+        # 新口径 (half_w_ratio, y_min)：只丢贴近车轴、很低、且面积很小的车体紫焰碎片。
+        car_half, car_y = float(palette.MACH25_CAR_ZONE[0]), float(palette.MACH25_CAR_ZONE[1])
+        near_gate_y = float(getattr(palette, 'MACH25_CONE_NEAR_Y_GATE', 0.60))
+        near_min_area = float(getattr(palette, 'MACH25_CONE_NEAR_MIN_AREA', 500)) * scale
+        max_area = float(palette.MACH25_CONE_MAX_AREA) * scale
         off_max = float(getattr(palette, 'MACH25_LANE_OFFSET_MAX', 2.8))
         min_fill = float(getattr(palette, 'MACH25_CONE_MIN_FILL', 0.0))
         for b in blobs:
@@ -294,7 +299,12 @@ class Mach25Vision:
             # 近场整段丢弃：车头/尾焰/车灯都在这里，既躲不掉又最容易误判成锥（真机出现过恒定 y≈0.88 的假锥）
             if y_ratio >= near_y:
                 continue
-            if abs(x_ratio - self._car_x) < car_half and y_ratio >= car_y:
+            # 0.3.9 M31：近场按透视尺寸过滤假锥（车尾紫焰/边角碎片只有 ~200px，真锥在 y=.73 有 5000+px）
+            if y_ratio >= near_gate_y and float(b.area) < near_min_area:
+                continue
+            # 车体遮挡区：只丢「贴车轴 + 很低 + 小块」的尾焰碎片；大块真锥即使贴车也保留
+            if (abs(x_ratio - self._car_x) < car_half and y_ratio >= car_y
+                    and float(b.area) < near_min_area):
                 continue
             # 形状过滤：锥是竖直的三角，过扁（速度线/条纹）或过细（扫描线）都不是
             if b.h <= 0 or b.w <= 0:
@@ -356,7 +366,7 @@ class Mach25Vision:
         entries: list[tuple[tuple, TrackItem]] = []
         off_max = float(getattr(palette, 'MACH25_LANE_OFFSET_MAX', 2.8))
         near_y = float(palette.MACH25_NEAR_Y_MAX)
-        car_half, car_y = palette.MACH25_CAR_ZONE[1], palette.MACH25_CAR_ZONE[2]
+        car_half, car_y = float(palette.MACH25_CAR_ZONE[0]), float(palette.MACH25_CAR_ZONE[1])
         item_car_half, item_car_y = palette.MACH25_ITEM_CAR_EXCLUDE
         item_min_area = int(min_area) * 4   # 17×12~17×24 的引擎盖/路面色阶碎片一律不算真道具（真油桶/时钟远景 ≥ 20×30）
         for kind, hsv_range in (

@@ -21,6 +21,12 @@ HAZARD_TOLERANCE = 0.75      # 锥尖与候选车道的横向距离容差（单�
 # 21:43 局车在 -0.89 道时两邻道窗口威胁并列 0，旧排序按车道号取小直接选了左边 -2 道（撞隐藏边锥）；
 # 有并列/接近时选 0 道（中间）才有左右回旋余地，也不容易被顶到墙边。
 SAFETY_EDGE_BIAS = 0.04
+# 0.3.9 M31：保命选道口径（走廊感知，替代只看目标整数车道中心）
+SAFETY_LANE_HALF = 0.55      # 锥落在车道中心 ±此值内算占道
+SAFETY_AHEAD_EPS = 0.03      # 当前车身旁 ±此值内同格的锥算「已在脚下」，不挡反向离开
+SAFETY_WINDOW_Y = 0.40       # y≥此值的锥参与换道走廊判定（防往相邻锥道/穿锥方向打）
+SAFETY_NEAR_Y = 0.55         # 当前格有 y≥此值的锥才触发紧急闪避
+SAFETY_TOWARD_PENALTY = 0.40  # 往「锥所在偏移方向」打的附加罚分（车 -1.0 锥 -1.06 时同分选右）
 ITEM_TOLERANCE = 0.60
 SWITCH_COST = 0.35
 MARGIN_DEFAULT = 0.12
@@ -193,34 +199,87 @@ class Mach25Brain:
         return t
 
     @staticmethod
-    def safety_dodge_steer(lane: float, hazards: list[Hazard], lo: int, hi: int,
-                           near_y: float = 0.55) -> int:
-        """0.3.9 M29：贴脸锥保命闪避选方向（纯函数，供操作层 _safety_steer 调用/单测）。
+    def _hazard_blocks_move(lane: float, target: float, h: Hazard,
+                            window_y: float = SAFETY_WINDOW_Y,
+                            lane_half: float = SAFETY_LANE_HALF,
+                            ahead_eps: float = SAFETY_AHEAD_EPS) -> bool:
+        """从 lane 横移到 target 的「走廊」是否被锥 h 挡住。
 
-        当前车道有 y≥near_y 的锥才闪；候选=最近整数车道 ±1 夹在 [lo,hi]；
-        排序键 = 窗口威胁 + SAFETY_EDGE_BIAS*|候选车道|（威胁并列/接近时优先靠中间，不默认撞向边道）。
+        旧版只查目标整数车道中心 ±0.75 的窗口威胁，车在 -0.62、锥在 -1.06 时会判「-2 道清空」、
+        实际横移正好穿锥。新口径分三段：
+        - 锥在目标车道 ±lane_half 内 → 挡；
+        - 向右移：锥在 (lane+eps, target+half) 这段前方走廊内 → 挡（已在车左侧/脚下的不挡，允许离开）；
+        - 向左移：对称，锥在 (target-half, lane-eps) 内 → 挡。
         """
-        near = [h for h in hazards if abs(h.lane - lane) < 0.6 and h.y >= near_y]
+        if h.y < window_y:
+            return False
+        if abs(h.lane - target) < lane_half:
+            return True
+        if target > lane:
+            return (h.lane > lane + ahead_eps) and (h.lane < target + lane_half)
+        if target < lane:
+            return (h.lane < lane - ahead_eps) and (h.lane > target - lane_half)
+        return False
+
+    @staticmethod
+    def corridor_threat(lane: float, target: float, hazards: list[Hazard],
+                        window_y: float = SAFETY_WINDOW_Y,
+                        lane_half: float = SAFETY_LANE_HALF) -> float:
+        """从 lane 横移到 target 的走廊内最高威胁 y（0 = 全程无锥）。"""
+        t = 0.0
+        for h in hazards:
+            if Mach25Brain._hazard_blocks_move(lane, target, h, window_y, lane_half) and h.y > t:
+                t = float(h.y)
+        return t
+
+    @staticmethod
+    def switch_path_safe(lane: float, target: float, hazards: list[Hazard],
+                         window_y: float = 0.35) -> bool:
+        """主动换道/为道具变道前的安全校验：当前格近处无锥，且横移走廊（含目标车道）无锥。
+
+        22:48 局实录：车在 0 道（+0.30），脑为吃道具把目标定到 -1 道，而 -1 道 y=.54 已有锥；
+        旧 window_threat 窗口从 y=.58 起算没看见，车切进 -1 道后 0.4s 撞锥。故主动换道改用更宽窗口。
+        """
+        if abs(float(target) - float(lane)) < 1e-6:
+            return True
+        for h in hazards:
+            if h.y >= max(window_y, 0.45) and abs(h.lane - lane) < 0.40:
+                return False
+        return Mach25Brain.corridor_threat(lane, target, hazards, window_y=window_y) <= 0.0
+
+    @staticmethod
+    def safety_dodge_steer(lane: float, hazards: list[Hazard], lo: int, hi: int,
+                           near_y: float = SAFETY_NEAR_Y) -> int:
+        """0.3.9 M31：走廊感知的贴脸锥保命闪避方向（纯函数，供操作层 _safety_steer/单测）。
+
+        1. 当前车道 ±SAFETY_LANE_HALF 内有 y≥near_y 的锥才触发；
+        2. 候选 = 范围内所有整数车道（按 |候选−lane| 升序），对每个候选计算横移走廊威胁
+           （见 _hazard_blocks_move，含目标车道本身与途中穿过的锥）；
+        3. 排序键 = 2*走廊威胁 + 0.10*横移距离 + SAFETY_EDGE_BIAS*|车道| + 朝锥偏移方向罚分；
+           即：先保证不穿锥/不切进锥道，再偏好近、靠中、远离当前锥的一侧；
+        4. 不再有「优先级几乎总选左」的 base±1 对称假设；车在 -0.62、锥在 -1.06 时选 +1（右），
+           而不是旧版的 -1（左，正穿锥）。
+        """
+        near = [h for h in hazards if abs(h.lane - lane) < SAFETY_LANE_HALF and h.y >= near_y]
         if not near:
             return 0
-        cur_t = max(h.y for h in near)
-        base = max(lo, min(hi, int(round(lane))))
-        best: tuple[float, int] | None = None
-        for cand in (base - 1, base + 1):
-            if cand < lo or cand > hi:
-                continue
-            wt = Mach25Brain.window_threat(cand, hazards)
-            score = wt + SAFETY_EDGE_BIAS * abs(cand)
-            key = (score, abs(cand))
-            if best is None or key < (best[0], abs(best[1])):
-                best = (score, cand)
+        candidates = [c for c in range(lo, hi + 1) if abs(c - lane) >= 0.5]
+        if not candidates:
+            candidates = [c for c in range(lo, hi + 1) if abs(c - lane) > 1e-6]
+        if not candidates:
+            return 0
+        best: tuple[float, float, int, int] | None = None  # (score, key, cand, direction)
+        for cand in candidates:
+            ct = Mach25Brain.corridor_threat(lane, cand, hazards, window_y=SAFETY_WINDOW_Y)
+            direction = 1 if cand > lane else -1
+            score = (2.0 * ct + 0.10 * abs(cand - lane)
+                     + SAFETY_EDGE_BIAS * abs(cand))
+            key = (score, abs(cand - lane))
+            if best is None or key < best[:2]:
+                best = (score, abs(cand - lane), cand, direction)
         if best is None:
             return 0
-        score, chosen = best
-        wt = score - SAFETY_EDGE_BIAS * abs(chosen)
-        if wt <= 0.0 or score < cur_t:
-            return -1 if chosen < base else 1
-        return 0
+        return best[3]
 
     # ------------------------------------------------------------ 同行锥合成行 → 5 道可达性 DP
     @staticmethod
@@ -448,21 +507,22 @@ class Mach25Brain:
 
         # ---- 1) 贴脸紧急：当前车道 y ≥ IMMEDIATE_Y 有锥 → 立刻闪 ----
         if cur_threat >= IMMEDIATE_Y:
-            adj = [l for l in (cur - 1, cur + 1) if lo <= l <= hi]
-            if adj:
-                # 两侧都有威胁时选「换道窗口内威胁最小」的一侧；再按可达性 + 价值路径排
-                best_lane: int | None = None
-                best_key: tuple[float, int, float] | None = None
-                for lane in adj:
-                    wt = self.window_threat(lane, hazards)
-                    feasible = 0 if self.can_survive(rows, lane, lo, hi) else 1
-                    s, _p = self._solve_path(events, cur, lo, hi, state, first_fixed=lane)
-                    key = (wt, feasible, -s)
-                    if best_key is None or key < best_key:
-                        best_key = key
-                        best_lane = lane
-                if best_lane is not None and best_lane != cur:
-                    return Mach25Action(1 if best_lane > cur else -1, 'dodge', best_lane)
+            # 0.3.9 M31：贴脸闪避也改用走廊感知（与操作层 safety_dodge_steer 同口径），
+            # 不再用 ±0.75 的 window_threat 误把旁边锥道当清空/把反向穿锥当最优。
+            d = self.safety_dodge_steer(state.lane, hazards, lo, hi, near_y=IMMEDIATE_Y)
+            if d == 0:
+                base = max(lo, min(hi, int(round(state.lane))))
+                adj = [l for l in (base - 1, base + 1) if lo <= l <= hi]
+                feasible = [l for l in adj if self.can_survive(rows, l, lo, hi)]
+                pool = feasible if feasible else adj
+                if pool:
+                    pool.sort(key=lambda l: (self.window_threat(l, hazards), abs(l)))
+                    d = 1 if pool[0] > state.lane else -1
+            if d != 0:
+                target = max(lo, min(hi, int(round(state.lane + d))))
+                if target == cur and abs(state.lane - cur) < 0.35:
+                    target = max(lo, min(hi, cur + d))
+                return Mach25Action(d, 'dodge', target)
             return Mach25Action(0, 'keep', cur)
 
         # ---- 2) 可达性 DP：当前车道「还能不能过」；不能过而某邻道能过 → 提前换 ----

@@ -103,8 +103,10 @@ class TestMach25SteerConstants(unittest.TestCase):
 
     def test_m17_cone_color_and_fill_constants(self) -> None:
         self.assertAlmostEqual(palette.MACH25_CONE_MIN_FILL, 0.35)
-        # 第二段紫色 S 下限 110→150（假锥=怀表边缘 S 中位 128–157 被排除，真锥 S 中位 202–219 保留）
-        self.assertEqual(palette.MACH25_CONE_HSV[1][0][1], 150)
+        # 0.3.9 M31：删除低 Hue 第一段，只保留高饱和紫红段（H≥148 S≥135 V≥95）
+        self.assertEqual(len(palette.MACH25_CONE_HSV), 1)
+        self.assertEqual(palette.MACH25_CONE_HSV[0][0], (148, 135, 95))
+        self.assertEqual(palette.MACH25_CONE_HSV[0][1], (179, 255, 255))
 
 
 W, H = 1920, 1080
@@ -222,6 +224,50 @@ class TestMach25ItemFilter(unittest.TestCase):
             moving_key = ('boost', 0.54, 0.50)
             kept2 = v._drop_static([(moving_key, it)], v._item_static_seen, v._item_static_blocked)
             self.assertEqual(len(kept2), 1)
+
+
+class TestMach25M31ConeFilters(unittest.TestCase):
+    """0.3.9 M31：22:48 局复盘 —— 假近锥（车尾紫焰/蓝灰钟边）与真锥被 CAR_ZONE 半宽 0.60 误吞。"""
+
+    def test_old_low_hue_segment_blue_clock_edge_rejected(self) -> None:
+        # 旧第一段 (118–136) 会收进蓝紫怀表/车尾焰；新单段 H≥148 → 140 色相不再算锥
+        hsv = _hsv()
+        hsv[480:520, 1000:1020] = (132, 200, 150)
+        v = Mach25Vision()
+        self.assertEqual(v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60), [])
+
+    def test_small_near_car_tail_flame_rejected(self) -> None:
+        # 202.5 帧实测：车尾紫焰 x≈0.402 y≈0.733 面积≈230（1080p 尺度 ~180–260）→ 近场面积门槛丢弃
+        hsv = _hsv()
+        hsv[785:815, 767:777] = (163, 190, 155)   # x≈0.402, bottom≈0.755, area≈300, aspect 3.0
+        v = Mach25Vision()
+        v._car_x = 0.402
+        self.assertEqual(v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60), [])
+
+    def test_large_near_true_cone_not_eaten_by_car_zone(self) -> None:
+        # 203.75 帧实测大真锥（x≈0.430 y≈0.739 area 6021@1440p）：贴车轴 + y≥0.80 也因面积大而保留
+        hsv2 = _hsv()
+        hsv2[800:886, 930:970] = (163, 188, 154)  # bottom≈0.820, area 3440, x≈0.495, aspect 2.15
+        v = Mach25Vision()
+        v._car_x = 0.495
+        out = v._detect_hazards(hsv2, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(out), 1)
+        self.assertTrue(0.74 < out[0].y < 0.84)
+
+    def test_far_small_true_cone_still_detected(self) -> None:
+        # 203.75 帧远中真锥 y≈0.486 area≈411@1440p → 1080p 约 230：y<0.60 不触发近场面积门槛
+        hsv = _hsv()
+        hsv[500:520, 940:955] = (163, 184, 152)   # bottom≈0.481, area 300, aspect 1.33
+        v = Mach25Vision()
+        out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(out), 1)
+        self.assertAlmostEqual(out[0].y, 520.0 / H, places=3)
+
+    def test_car_zone_constant_is_halfwidth_and_ymin(self) -> None:
+        half, ymin = palette.MACH25_CAR_ZONE
+        self.assertAlmostEqual(half, 0.085)
+        self.assertAlmostEqual(ymin, 0.80)
+        self.assertEqual(len(palette.MACH25_CAR_ZONE), 2)
 
 
 if __name__ == '__main__':

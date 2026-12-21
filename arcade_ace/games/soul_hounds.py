@@ -39,13 +39,16 @@ _BOARD_INVALID_HARD_RATIO = 0.55
 _BOARD_INVALID_SECONDS = 1.2   # 持续这么久的「全 H 盘」才进入疑似结算
 _BOARD_INVALID_END_S = 4.5     # 疑似结算持续这么久（OCR 也没命中）也直接判结束
 # 操作节奏：方向/攻击 async 排队（每次按住 40ms），连续挖块/五连击间隔 110ms（约 7~9 次/秒），
-# 下落时每 120ms 补点一次「下」加速下落并触发下落攻击；横移失败才重试/反向，不再乱跳。
+# 下落时每 120ms 补点一次「下」加速下落并触发下落攻击。
+# M31：横移单独用 90ms 按住（40ms 在 60fps 实战里多次只触发转向/丢输入，且操作层曾「自动反向」
+# 把狗送进落块列）；横移失败不再反向补键，交给策略拉黑该方向并换路。
 HOUNDS_TAP_TIME_S = 0.04
+HOUNDS_MOVE_TAP_S = 0.09
 HOUNDS_DIG_RETRY_S = 0.11
 HOUNDS_DROP_TAP_S = 0.12
-HOUNDS_MOVE_THROTTLE_S = 0.18
+HOUNDS_MOVE_THROTTLE_S = 0.22
 HOUNDS_OTHER_THROTTLE_S = 0.35
-HOUNDS_MIN_CMD_GAP_S = 0.085   # 任意两次出招最小间隔：两键(80ms)不会在后台 FIFO 队列里堆积
+HOUNDS_MIN_CMD_GAP_S = 0.11    # 任意两次出招最小间隔：覆盖 90ms 横移按住后再留 20ms 空档
 # 0.3.8 H1：非紧急动作（dig / drop / switch_col / flash 类）必须等「网格 + 狗位连续 2 帧完全一致」才出招；
 # 闪避/打断类（dodge_drop / hit_spartan / break_spartan / spike_escape* / breakout* / laser）保留即时，不能被压。
 HOUNDS_STRICT_HOLD_MAX_S = 0.9   # 逃生阀：被压超过这么久仍不稳定就照常出招，避免动画永不停把狗站死
@@ -507,14 +510,12 @@ class SoulHoundsOp(BaseArcadeGameOp):
             if move_blocked:
                 self._stuck_count += 1
                 if self._stuck_count >= 3:
-                    opp = 'right' if kind == 'move_left' else 'left'
-                    log.warning('噬魂犬3：%s 连续 %d 次未改变狗列（grid变化=%s），反向尝试 %s',
-                                kind, self._stuck_count, not same_grid, opp)
-                    self._tap_dir_async(opp)
+                    # M31：不再自动反向（旧逻辑把 (4,5) 的狗直接送进右侧悬块列砸死）。
+                    # brain.note_action 会在同格同方向第 3 次时拉黑该方向 0.8s，下一帧由寻路换别的动作。
+                    log.warning('噬魂犬3：%s 连续 %d 次未改变狗列（grid变化=%s），交给策略换路（不再自动反向）',
+                                kind, self._stuck_count, not same_grid)
+                    self.brain.note_action(action)
                     self._stuck_count = 0
-                    self._mark_executed(action, grid, now)
-                    self._move_from_col = int(dog[1]) if dog is not None else None
-                    self._col_change_streak = 0
                     return
             else:
                 self._stuck_count = 0
@@ -557,9 +558,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
         jump_key = str(getattr(self.config, 'key_jump', 'k') or 'k')
 
         if kind == 'move_left':
-            self._tap_dir_async('left')
+            self._tap_dir_async('left', HOUNDS_MOVE_TAP_S)
         elif kind == 'move_right':
-            self._tap_dir_async('right')
+            self._tap_dir_async('right', HOUNDS_MOVE_TAP_S)
         elif kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
             direction, target = {
                 'dig_down': ('down', (r + 1, c)),
