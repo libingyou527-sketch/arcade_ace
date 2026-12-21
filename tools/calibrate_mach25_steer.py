@@ -33,8 +33,14 @@
 不要和 ZZZ-OD 的自动任务同时跑（会抢键盘）。脚本每次发键前都会把游戏窗口切到前台（在终端按回车后前台是终端，
 不切会打空），所以**回车之后不要再去点终端窗口**。
 
-可选参数：`--hold-ms 50,100,150,200,300 --trials 3 --settle 0.8 --left-key a --right-key d`。
+可选参数：`--hold-ms 300,600,1000,1500,2000 --trials 3 --settle 0.8 --left-key a --right-key d`。
 跑完把打印出来的表格整段贴回给助手，由助手定最终 `MACH25_STEER_HOLD_S` 并写进 docs/校准指南.md。
+
+0.3.9 第二轮（第一轮 50–300ms 全部「未换道」，见 docs/校准指南.md §10.3）追加三种诊断模式：
+  - `--mode steer`（默认）：按住时长扫描（默认档位 300,600,1000,1500,2000ms），并在松手后 0.8s 内连续采样车锚轨迹；
+  - `--mode probe`：按住 `--probe-ms`（默认 2000）一个方向，**按住期间**每 ~0.1s 打印一行 car_x（看车到底动不动、动多快）；
+  - `--mode manual`：脚本**不发任何键**，只采样 `--manual-s`（默认 12）秒；由人切回游戏手动「按住 d 约 2s → 按住 a 约 2s」，
+    用来区分「车锚测量看不到换道」还是「脚本发键没被游戏接收」。
 """
 
 from __future__ import annotations
@@ -301,11 +307,133 @@ def _classify(delta: float) -> str:
     return '连换2条+'
 
 
+def _read_car_x(vision, grab):
+    """读一帧：返回 (car_x, anchor_ok, purple_screen) 或 None（截图失败）。不传 lane。"""
+    screen = grab()
+    if screen is None:
+        return None
+    raw = vision.analyze(screen)
+    return float(raw.car_x), bool(getattr(raw, 'anchor_ok', False)), bool(getattr(raw, 'purple_screen', False))
+
+
+def _sample_after(vision, grab, duration_s: float) -> list[tuple[float, float, bool]]:
+    """连采 duration_s 秒（每帧约 0.08–0.1s）：返回 [(相对秒, car_x, anchor_ok)]。"""
+    out: list[tuple[float, float, bool]] = []
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < duration_s:
+        r = _read_car_x(vision, grab)
+        if r is None:
+            break
+        out.append((time.monotonic() - t0, r[0], r[1]))
+    return out
+
+
+def _tail_median(trace, n: int = 3, spread_max: float = 0.01):
+    """轨迹最后 n 帧都 anchor_ok 且抖动 ≤ spread_max → 中位 car_x；否则 None。"""
+    if len(trace) < n:
+        return None
+    tail = trace[-n:]
+    if not all(bool(ok) for _, _, ok in tail):
+        return None
+    vals = [float(x) for _, x, _ in tail]
+    if max(vals) - min(vals) > spread_max:
+        return None
+    return statistics.median(vals)
+
+
+def _run_probe(args, backend, vision, grab, activate_game, pitch: float) -> int:
+    """诊断：长按 `--probe-ms` 一个方向，按住期间每 ~0.1s 采一行 car_x 看车到底动没动。"""
+    key = str(args.probe_key).strip().lower() or 'd'
+    hold_s = float(args.probe_ms) / 1000.0
+    input(f'[诊断] 请人工进入 25 马赫比赛、跑到一段直道，然后按回车：脚本将按住「{key}」{args.probe_ms}ms，'
+          f'并按住期间每 ~0.1s 采样 car_x…')
+    activate_game()
+    base = _median_car_x(vision, grab)
+    if base is None:
+        print('[诊断] 起始车锚无效（fallback/抖动）→ 请换一段直道重跑', flush=True)
+        return 2
+    start_x = base[0]
+    print(f'[诊断] 起始 car_x={start_x:.3f}；按住 {key} {args.probe_ms}ms（按住期间逐帧采样）…', flush=True)
+    trace: list[tuple[float, float, bool, bool]] = []
+    t0 = time.monotonic()
+    backend.press(key)
+    actual_ms = 0
+    try:
+        while time.monotonic() - t0 < hold_s:
+            r = _read_car_x(vision, grab)
+            if r is not None:
+                trace.append((time.monotonic() - t0, r[0], r[1], r[2]))
+    finally:
+        t1 = time.monotonic()
+        actual_ms = round((t1 - t0) * 1000.0)
+        backend.release(key)
+    post = _sample_after(vision, grab, float(args.settle))
+    print(f'[诊断] 实际按住 {actual_ms}ms（按住期间采到 {len(trace)} 帧，松手后采到 {len(post)} 帧）', flush=True)
+    for t, x, ok, purple in trace:
+        print(f'[诊断-按住] t={t:5.2f}s car_x={x:.3f} anchor_ok={ok}' + (' 紫屏' if purple else ''), flush=True)
+    for t, x, ok in post:
+        print(f'[诊断-松手] t=+{t:4.2f}s car_x={x:.3f} anchor_ok={ok}', flush=True)
+    ok_hold = [x for _, x, ok, _ in trace if ok]
+    ok_post = [x for _, x, ok in post if ok]
+    print('=== 诊断汇总（长按轨迹） ===')
+    print(f'按住键={key} 请求={args.probe_ms}ms 实际={actual_ms}ms 起始car_x={start_x:.3f}')
+    if ok_hold:
+        span = (max(ok_hold) - min(ok_hold)) / pitch
+        print(f'按住期间 anchor_ok 样本 n={len(ok_hold)}/{len(trace)} min={min(ok_hold):.3f} max={max(ok_hold):.3f} '
+              f'峰峰={span:+.2f}道')
+    else:
+        print(f'按住期间没有 anchor_ok 样本（n=0/{len(trace)}）')
+    end_x = _tail_median(post)
+    if end_x is not None:
+        print(f'松手后尾值 car_x={end_x:.3f} Δ={(end_x - start_x) / pitch:+.2f}道 → {_classify((end_x - start_x) / pitch)}')
+    elif ok_post:
+        print(f'松手后 car_x 区间 {min(ok_post):.3f}~{max(ok_post):.3f}')
+    print('判读：按住期间 car_x 明显偏移（峰峰 ≥0.5 道）→ 发键有效，看偏移随时间怎么长；'
+          '一直 ≈0 → 发键没被游戏接收 或 车锚看不到横向位移')
+    return 0
+
+
+def _run_manual(args, vision, grab, activate_game, pitch: float) -> int:
+    """诊断：脚本不发任何键，只采样；由人手动按住 d/a，验证「车锚能不能看到换道」。"""
+    dur = float(args.manual_s)
+    input(f'[人工] 接下来 {dur:.0f}s 只采样、不发任何按键。按回车后：立刻用鼠标点一下游戏窗口 → '
+          f'在采样窗口内【按住 d 约 2s 松开，再按住 a 约 2s 松开】…')
+    t0 = time.monotonic()
+    trace: list[tuple[float, float, bool]] = []
+    while time.monotonic() - t0 < dur:
+        r = _read_car_x(vision, grab)
+        t = time.monotonic() - t0
+        if r is None:
+            continue
+        trace.append((t, r[0], r[1]))
+        print(f'[人工] t={t:5.2f}s car_x={r[0]:.3f} anchor_ok={r[1]}' + (' 紫屏' if r[2] else ''), flush=True)
+    valid = [x for _, x, ok in trace if ok]
+    print('=== 诊断汇总（人工按键，只采样） ===')
+    if not valid:
+        print(f'全程没有 anchor_ok 样本（0/{len(trace)}）→ 车锚测不到：确认在比赛中、不是紫屏/结算画面')
+        return 0
+    span = (max(valid) - min(valid)) / pitch
+    print(f'有效样本 {len(valid)}/{len(trace)}；car_x min={min(valid):.3f} max={max(valid):.3f} 峰峰={span:.2f}道')
+    if span >= 0.5:
+        print('结论：人工按住 a/d 时车锚明显变化（≥0.5 道）→ car_x 测量有效；问题在「脚本发键未生效」或「按住时长不够」')
+    elif span >= 0.15:
+        print('结论：人工按住 a/d 时车锚只有轻微变化（<0.5 道）→ 可能按得不够久，或车锚有噪声')
+    else:
+        print('结论：人工按住 a/d 时车锚几乎不动 → car_x 不能反映换道（或人工按键也没被游戏识别）')
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description='25马赫换道按住时长标定（只读 car_x，不改任何阈值）')
-    ap.add_argument('--hold-ms', default='50,100,150,200,300', help='要测的按住时长（毫秒，逗号分隔）')
+    ap.add_argument('--mode', choices=('steer', 'probe', 'manual'), default='steer',
+                    help='steer=按住时长扫描（默认）；probe=长按一个方向并逐帧采样；manual=不发键、只采样（人工按）')
+    ap.add_argument('--hold-ms', default='300,600,1000,1500,2000',
+                    help='steer 模式要测的按住时长（毫秒，逗号分隔；第一轮 50–300 已测全 0，默认改长档）')
     ap.add_argument('--trials', type=int, default=3, help='每档重复次数（默认 3）')
-    ap.add_argument('--settle', type=float, default=0.8, help='松手后等待秒数（默认 0.8）')
+    ap.add_argument('--settle', type=float, default=0.8, help='松手后采样/等待秒数（默认 0.8）')
+    ap.add_argument('--probe-ms', type=int, default=2000, help='probe 模式按住时长（毫秒，默认 2000）')
+    ap.add_argument('--probe-key', default='d', help='probe 模式按住的键（默认 d）')
+    ap.add_argument('--manual-s', type=float, default=12.0, help='manual 模式采样秒数（默认 12）')
     ap.add_argument('--left-key', default='a')
     ap.add_argument('--right-key', default='d')
     ap.add_argument('--zzz-src', default=DEFAULT_ZZZ_SRC)
@@ -327,8 +455,12 @@ def main() -> int:
 
     hold_list = [int(x) for x in str(args.hold_ms).split(',') if x.strip()]
     pitch = lane_pitch(float(palette.MACH25_CAR_ROW_Y))
-    print(f'[标定] 车道宽 pitch(y={palette.MACH25_CAR_ROW_Y}) = {pitch:.4f}（画面宽比例）; '
-          f'档位={hold_list}ms × {args.trials} 次; 松手等待 {args.settle}s', flush=True)
+    if args.mode == 'steer':
+        print(f'[标定] 车道宽 pitch(y={palette.MACH25_CAR_ROW_Y}) = {pitch:.4f}（画面宽比例）; '
+              f'档位={hold_list}ms × {args.trials} 次; 松手等待 {args.settle}s', flush=True)
+    else:
+        print(f'[标定] 车道宽 pitch(y={palette.MACH25_CAR_ROW_Y}) = {pitch:.4f}（画面宽比例）; '
+              f'模式={args.mode}（诊断；不覆盖阈值）', flush=True)
 
     backend = _make_backend(args.zzz_src, args.backend)
     print(f'[标定] 输入/截图后端 = {backend.name}', flush=True)
@@ -357,6 +489,16 @@ def main() -> int:
             print(f'[标定] 激活游戏窗口失败（请手动点一下游戏窗口再继续）：{exc}', flush=True)
 
     vision = Mach25Vision(5)
+    if args.mode in ('manual', 'probe'):
+        try:
+            if args.mode == 'manual':
+                return _run_manual(args, vision, grab, activate_game, pitch)
+            return _run_probe(args, backend, vision, grab, activate_game, pitch)
+        finally:
+            try:
+                backend.restore_mode(switched_fg)
+            except Exception:  # noqa: BLE001
+                pass
     rows: list[dict] = []
     held_key: str | None = None
     last_dir = 'right'
@@ -402,13 +544,17 @@ def main() -> int:
                     t1 = time.monotonic()
                     backend.release(key)
                     held_key = None
-                    time.sleep(max(0.0, float(args.settle)))
-                    end = _median_car_x(vision, grab)
-                    if end is None:
-                        print(f'[标定] {hold_ms}ms #{trial} 结束车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}', flush=True)
+                    # 0.3.9 第二轮：松手后 settle 秒内连续采样（不仅是等 0.8s 再取 3 帧），记录松手后轨迹
+                    post = _sample_after(vision, grab, max(0.0, float(args.settle)))
+                    end_x = _tail_median(post)
+                    if end_x is None:
+                        print(f'[标定] {hold_ms}ms #{trial} 结束车锚无效（fallback/抖动）→ 作废重测 {attempt}/{args.max_retry}',
+                              flush=True)
                         continue
-                    end_x = end[0]
                     delta = (end_x - start_x) / pitch
+                    ok_post = [x for _, x, ok in post if ok]
+                    max_dev = max((abs(x - start_x) for x in ok_post), default=0.0) / pitch
+                    note = f'松手后max|Δ|={max_dev:.2f}道'
                     result = {
                         'hold_ms': hold_ms,
                         'actual_ms': round((t1 - t0) * 1000.0),
@@ -417,8 +563,10 @@ def main() -> int:
                         'end_x': end_x,
                         'delta': delta,
                         'verdict': _classify(delta),
-                        'note': '',
+                        'note': note,
                     }
+                    tr_s = ','.join(f'{x:.3f}' for x in ok_post)
+                    print(f'[轨迹] {hold_ms}ms #{trial} 松手后 {args.settle}s 内 car_x: {tr_s}', flush=True)
                     last_dir = direction
                     break
                 if result is None:
