@@ -234,6 +234,15 @@ class ArcadeAceConfig(ApplicationConfig):
     def mach25_switch_times(self, value: int) -> None:
         self.update('mach25_switch_times', max(0, int(value)))
 
+    @property
+    def mach25_enable_m3(self) -> bool:
+        """0.3.9 M3 挂账开关：默认 False（M1 holdout tol0.30 未达 90% 前不启用换道决策，只做门禁 + 结算）。"""
+        return bool(self.get('mach25_enable_m3', False))
+
+    @mach25_enable_m3.setter
+    def mach25_enable_m3(self, value: bool) -> None:
+        self.update('mach25_enable_m3', bool(value))
+
     # ------------------------------------------------------------ 怪奇旅伴
     @property
     def brigade_profile(self) -> str:

@@ -105,6 +105,7 @@ class TestPluginStructure(unittest.TestCase):
     def test_brain_modules_are_pure(self) -> None:
         brain_files = [PKG / 'games' / 'snake_brain.py', PKG / 'games' / 'hounds_brain.py',
                        PKG / 'games' / 'mach25_brain.py', PKG / 'games' / 'brigade_brain.py',
+                       PKG / 'games' / 'brigade_select.py',
                        PKG / 'data' / 'games.py', PKG / 'data' / 'shop_priority.py',
                        PKG / 'data' / 'achievements.py', PKG / 'const.py']
         for path in brain_files:

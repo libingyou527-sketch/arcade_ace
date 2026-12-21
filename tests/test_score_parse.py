@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from arcade_ace.games.score_parse import (  # noqa: E402
+    extract_round_score_from_words,
     extract_score_from_words,
     has_any_keyword,
     parse_score_text,
@@ -79,6 +80,32 @@ class TestScoreParse(unittest.TestCase):
     def test_has_any_keyword(self) -> None:
         self.assertTrue(has_any_keyword(['本局成绩', '任意键继续'], ('本局成绩', '最佳成绩')))
         self.assertFalse(has_any_keyword(['返回', 'ESC'], ('本局成绩', '任意键继续')))
+
+    # ---------------------------------------------------------- 0.3.9 M9：只取「本轮得分」
+    def test_round_score_takes_benlun_not_max(self) -> None:
+        # 09:10 真机结算：「本轮得分 3966／最高得分 32160／按[J]键继续」——旧版取 max 错报 32160
+        words = [
+            ('本轮得分', 700.0, 520.0),
+            ('3966', 1010.0, 522.0),
+            ('最高得分', 700.0, 600.0),
+            ('32160', 1010.0, 602.0),
+            ('按[J]键继续', 960.0, 880.0),
+        ]
+        self.assertEqual(extract_round_score_from_words(words), 3966)
+
+    def test_round_score_same_token(self) -> None:
+        words = [('本轮得分: 3966', 900.0, 520.0), ('最高得分 32160', 900.0, 600.0)]
+        self.assertEqual(extract_round_score_from_words(words), 3966)
+
+    def test_round_score_no_label_returns_zero_not_max(self) -> None:
+        # 没有「本轮/本次/本局」标签时返回 0（绝不兜底取全屏最大数字）
+        words = [('最高得分', 700.0, 520.0), ('32160', 1010.0, 522.0)]
+        self.assertEqual(extract_round_score_from_words(words), 0)
+
+    def test_round_score_ignores_zuigao_token(self) -> None:
+        # 「本轮最高得分」这种带「最高」字样的词不能当本轮得分
+        words = [('本轮最高得分 32160', 900.0, 520.0), ('本轮成绩', 700.0, 600.0), ('5530', 1000.0, 602.0)]
+        self.assertEqual(extract_round_score_from_words(words), 5530)
 
 
 if __name__ == '__main__':

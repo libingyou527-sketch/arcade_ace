@@ -202,6 +202,12 @@ MACH25_LANE_PITCH_K = 0.15
 MACH25_LANE_PITCH_YH = 0.295
 MACH25_LANE_PITCH_MIN = 0.020
 MACH25_LANE_OFFSET_MAX = 2.8   # 离车超过这么多车道宽度的锥/道具一律丢弃（5 车道最远也就 ±2.5）
+# 0.3.9 M7：实测车道换算（车锚 car_x → 车道号）：lane = (car_x − 0.5) / pitch(MACH25_CAR_ROW_Y)
+MACH25_LANE_CENTER_X = 0.5
+MACH25_CAR_ROW_Y = 0.92
+MACH25_STEER_HOLD_S = 0.18       # M7 临时值：单次换道最短按住时长（待 tools/calibrate_mach25_steer.py 人工标定后回填）
+MACH25_STEER_HOLD_MAX_S = 0.45   # M7：单次换道最长按住时长（超时强制松手）
+MACH25_STEER_ARRIVE_TOL = 0.35   # M7：实测车道与目标车道差 ≤ 此值 → 到位松手（单位：车道）
 # 道路透视模型（扫描带遮罩用；相机不横向跟车，所以只用来限定「大致的路面走廊」，不做车道换算）
 MACH25_ROAD: dict[str, float] = {
     'y_horizon': 0.30,      # 灭点 y
@@ -244,3 +250,11 @@ BRIGADE_THREAT_RADIUS = 0.42                  # 归一化距离，超出则不�
 BRIGADE_PICKUP_RADIUS = 0.45
 BRIGADE_DIRECTION_HYSTERESIS = 0.15           # 方向切换迟滞
 BRIGADE_SHOP_OCR_INTERVAL_S = 0.6
+
+# ---- 0.3.9 B1–B4：选人阶段（键盘 WASD 选格 + J 两段确认；不再鼠标点角色名/按钮） ----
+BRIGADE_CONFIRM_KEY = 'j'                     # 确认键：第一次 J=使用角色，第二次 J=开始战斗
+BRIGADE_SELECT_ROI = (0.04, 0.16, 0.96, 0.88)  # 选人网格（头像 + 角色名）占屏归一化 ROI，实机校准项
+BRIGADE_SELECT_ROWS = 3                       # 选人网格行数（21 名探梦者 → 3×7），实机校准项
+BRIGADE_SELECT_COLS = 7                       # 选人网格列数，实机校准项
+BRIGADE_SELECT_STEP_INTERVAL_S = 0.55         # 选人阶段每步（一次 WASD 短按 / 一次 J）最小间隔（≥0.5s）
+BRIGADE_SELECT_START_RETRY_S = 3.0            # 第二次 J（开始战斗）后若仍在选人阶段，间隔多久才允许补按

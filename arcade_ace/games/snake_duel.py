@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from one_dragon.base.geometry.point import Point
@@ -134,6 +135,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._cell_dt_fast: float = 0.0
         self._sample_boost_state: bool = False   # 上一个蛇头观测时的加速档位（判定「这一格全程同档」）
         self._head_rejects: int = 0     # 视觉蛇头落在 FOOD/POWER/SOLID 标签格被拒的次数
+        # 0.3.9 S10：拒头分原因计数 + 最近被拒头（ring 用）+ 头龄超时（寻回模式）帧数
+        self._head_reject_food: int = 0
+        self._head_reject_power: int = 0
+        self._head_reject_solid: int = 0
+        self._last_rejected_head: tuple[int, int] | None = None
+        self._last_rejected_reason: str | None = None
+        self._last_rejected_at: float = -1e9
+        self._stall_frames: int = 0
         # 真实帧间隔统计（区别于 tick_interval 这个最小节拍）
         self._last_frame_at: float = 0.0
         self._frame_dt_ema: float = 0.0
@@ -243,6 +252,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_head_cell = None
         self._last_head_at = 0.0
         self._head_rejects = 0
+        self._head_reject_food = 0
+        self._head_reject_power = 0
+        self._head_reject_solid = 0
+        self._last_rejected_head = None
+        self._last_rejected_reason = None
+        self._last_rejected_at = -1e9
+        self._stall_frames = 0
         self._save_debug_once(screen, 'snake_board', force=False)
         log.info('蛇对蛇：识别到棋盘 %dx%d，玩家蛇长度=%d 蛇头=%s 朝向=%s 眼睛=%s',
                  state.cols, state.rows, len(state.player_body), _fmt_cell(state.player_body[0]),
@@ -263,7 +279,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 长时间丢失时不再用旧的上一帧状态参与蛇头配对打分，直接靠眼睛重新捕获
         ref_state = self._prev_state if self._lost_since <= 0 else None
         # 0.3.8 S1：门控上一帧失步（synced=False）或 stale → 本帧视觉兜底只接受「移动候选」（排除同格假头）
-        move_only = bool(ref_state is not None and (not self.tracker.synced or self.tracker.stale))
+        # 0.3.9 S9：头龄超时（寻回模式）同样只接受移动候选
+        move_only = bool(ref_state is not None and (not self.tracker.synced or self.tracker.stale
+                                                     or self.tracker.stalled(now)))
         raw = self._analyze(screen, ref_state, move_only=move_only)
         state = self.vision.build_state(raw, ref_state, now=now) if raw.ok else None
         hud_gone = self._hud_missing_since > 0 and (now - self._hud_missing_since) >= 0.30
@@ -336,7 +354,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                     self._cell_dt_slow = sorted(self._cell_samples_slow)[len(self._cell_samples_slow) // 2]
         self._last_frame_synced = bool(self.tracker.synced)
         # 0.3.7 C10：写环形缓冲（纯内存 append，不写盘）
-        self._record_ring(state, now)
+        self._record_ring(state, now, raw)
 
         if not self._moving and (now - self._play_started_at) >= START_TIMEOUT_S:
             end = self._check_end_screen(screen, now)
@@ -352,7 +370,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             sync_pct = (100.0 * self._sync_ok_frames / self._sync_frames) if self._sync_frames > 0 else 0.0
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms / 决策 %.1fms）'
                      ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 冻结=%d 不确定=%d'
-                     ' 拒头=%d 兜底=%d 重同步=%d %s',
+                     ' 拒头=%d(食%d/力%d/固%d) 门控拒=%d 冻结拒=%d 兜底=%d 重同步=%d(拒头%d) 头龄=%.2fs 寻回=%d %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema, self._decide_ms_ema,
@@ -361,7 +379,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      '门控拒绝' if not self.tracker.synced else '门控一致',
                      self._urgent_turns, self._cross_turns, self._boost_switches, sync_pct,
                      self._stale_frames, self._inv_uncertain_frames,
-                     self._head_rejects, self._vision_safety_turns, self.tracker.resyncs,
+                     self._head_rejects, self._head_reject_food, self._head_reject_power, self._head_reject_solid,
+                     self.tracker.rejects, self.tracker.stale_rejects,
+                     self._vision_safety_turns, self.tracker.resyncs, self.tracker.rejected_resyncs,
+                     self.tracker.head_age(now), self._stall_frames,
                      self._ocr_panel.stat())
 
         if self.timed_out():
@@ -417,6 +438,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 「SOLID」标签格 = 多半把敌蛇头当成了玩家蛇头（白眼配对允许 SOLID 格，敌蛇同样是白眼+紫身）。
         # 必须看 raw.labels：build_state 会把蛇头格在 grid 里强写成 CELL_PLAYER，查 grid 什么都查不到。
         vision_head: tuple[int, int] | None = (head_r, head_c)
+        rejected_head: tuple[int, int] | None = None
         if vision_head is not None:
             vr, vc = vision_head
             lab: str | None = None
@@ -430,12 +452,24 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 elif vcell == CELL_SOLID:
                     lab = 'SOLID'
             if lab in ('FOOD', 'POWER') or (lab == 'SOLID' and not state.invincible):
-                vision_head = None
+                # 0.3.9 S8：被拒头不直接丢弃 —— 交给门控走同一 pending 机制（连续 2 帧互相连续 → 硬同步）
+                rejected_head = vision_head
+                reason = 'food' if lab == 'FOOD' else ('power' if lab == 'POWER' else 'solid')
+                if reason == 'food':
+                    self._head_reject_food += 1
+                elif reason == 'power':
+                    self._head_reject_power += 1
+                else:
+                    self._head_reject_solid += 1
                 self._head_rejects += 1
+                self._last_rejected_head = vision_head
+                self._last_rejected_reason = reason
+                self._last_rejected_at = now
+                vision_head = None
 
         self.tracker.set_bounds(state.rows, state.cols)
         self.tracker.update(vision_head, cur_dir, state.player_body, now, cell_dt,
-                            in_play=bool(self._moving))
+                            in_play=bool(self._moving), rejected_head=rejected_head)
         self._sync_frames += 1
         if self.tracker.synced:
             self._sync_ok_frames += 1
@@ -448,9 +482,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
             # 也不发反向急转（真机 22:09 局就是在这两种状态下连发 20 条补发把蛇带进死路）
             self._apply_boost(False)
             return
-        if not self.tracker.trustworthy:
-            # 失步帧：不做常规转向决策，但本帧视觉看到前方不可进入 → 立即保命转向
-            self._vision_safety(state, vision_head, now)
+        # 0.3.9 S9：头龄超时（门控卡在同一格/停在旧头超 max(0.6s, 3×cell_dt)）→ 强制进寻回模式
+        stalled = self.tracker.stalled(now)
+        if stalled:
+            self._stall_frames += 1
+        if not self.tracker.trustworthy or stalled:
+            # 失步帧（含 S7 拒头帧 / S9 寻回头龄超时）：不做常规转向决策，但视觉保命兜底照挂 ——
+            # 0.3.9 S7 起 _vision_safety 不再因 vision_head=None 早退（依次取原始眼对头 / tracker.head）
+            self._vision_safety(state, vision_head, now, raw=raw)
             return
         state = self._tracked_state(state)
         head_r, head_c = state.player_body[0]
@@ -554,9 +593,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
                  len(state.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
                  tag)
 
-    def _vision_safety(self, state: SnakeState, vision_head: tuple[int, int] | None, now: float) -> None:
+    def _vision_safety(self, state: SnakeState, vision_head: tuple[int, int] | None, now: float,
+                       raw: SnakeRawFrame | None = None) -> None:
         """门控失步时的视觉保命兜底（0.3.7 C7 重写）：前方不可进入 → 立即发逃命转向。
 
+        0.3.9 S7：**去掉 `vision_head is None` 早退**（真机 12-21 09:09 局：门控最后 2.5s 拒头 45 次，
+        vision_head 全是 None → 兜底整段哑火 → 一条键都没发就撞了）。候选头依次取：
+        `vision_head` → 被拒前原始眼对头（`raw.head_cell`）→ `tracker.head`；
         候选朝向 = 门控朝向（tracker.dir）/ 视觉朝向（state.direction）/ 蛇身位移朝向（body[0]-body[1]）。
         - 触发条件（C7-1）必须含**身体**：越界 / 墙 / SOLID / 下一格 ∈ `tracked body ∪ vision body`
           （0.3.6 只看 grid，撞自己时身体格在 grid 里是 EMPTY → 不出手）；
@@ -565,9 +608,24 @@ class SnakeDuelOp(BaseArcadeGameOp):
         - 去重（C7-3）：同一 (头, 逃命方向) 去重窗口 VISION_SAFETY_DEDUP_S（120ms），窗口外允许补发
           （该转向被后续命令覆盖后还能再发，不会卡死）。
         """
-        if vision_head is None:
+        head = vision_head
+        head_src = 'vision'
+        if head is None and raw is not None and raw.head_cell is not None:
+            head = (int(raw.head_cell[0]), int(raw.head_cell[1]))
+            head_src = 'raw'
+        if head is None and self.tracker.head is not None:
+            head = (int(self.tracker.head[0]), int(self.tracker.head[1]))
+            head_src = 'tracker'
+        if head is None:
             return
-        hr, hc = vision_head
+        hr, hc = head
+        if not (0 <= hr < state.rows and 0 <= hc < state.cols):
+            return
+        # 候选头与 vision state 的蛇头不一致时，构造一个以候选头为蛇头的浅拷贝参与判定
+        sstate = state
+        if not state.player_body or state.player_body[0] != head:
+            rest = [c for c in state.player_body if c != head]
+            sstate = replace(state, player_body=[head] + rest)
         cands: list[int] = []
 
         def _add(d: int | None) -> None:
@@ -576,7 +634,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
         _add(self.tracker.dir)
         _add(int(state.direction))
-        body = state.player_body
+        body = sstate.player_body
         if len(body) >= 2:
             dr = body[0][0] - body[1][0]
             dc = body[0][1] - body[1][1]
@@ -585,10 +643,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if not cands:
             return
         if state.invincible:
-            res = wall_safety_turn(state, cands)
+            res = wall_safety_turn(sstate, cands, head)
         else:
-            blocked_cells = set(self.tracker.body or ()) | set(state.player_body)
-            res = safety_turn(state, cands, blocked_cells)
+            blocked_cells = set(self.tracker.body or ()) | set(sstate.player_body)
+            res = safety_turn(sstate, cands, blocked_cells)
         if res is None:
             return
         blocked_dir, esc = res
@@ -604,10 +662,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._send_direction(esc, hr, hc, now)
         self._cmd_lock_cell = (hr, hc)
         self._cmd_lock_at = time.monotonic()
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，视觉兜底：门控失步但前方%s%s不可进入）',
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，视觉兜底[源头=%s]：门控失步但前方%s%s不可进入）',
                  now - self._play_started_at, hr, hc,
                  DIR_NAMES[blocked_dir].upper(), DIR_NAMES[esc].upper(),
-                 len(body), '越界/墙' if state.invincible else '', DIR_NAMES[blocked_dir].upper())
+                 len(sstate.player_body), head_src,
+                 '越界/墙' if state.invincible else '', DIR_NAMES[blocked_dir].upper())
 
     @staticmethod
     def _escape_dir(state: SnakeState, cur_dir: int) -> int | None:
@@ -768,13 +827,30 @@ class SnakeDuelOp(BaseArcadeGameOp):
         return self.finish(True, 'ended', score=score)
 
     # ------------------------------------------------------------ 0.3.7 C10 诊断环形缓冲
-    def _record_ring(self, state: SnakeState, now: float) -> None:
+    def _record_ring(self, state: SnakeState, now: float, raw: SnakeRawFrame | None = None) -> None:
         """把本帧的关键信息记进内存环形缓冲（最近 RING_SECONDS 秒，纯内存不写盘）。
 
         每帧：视觉蛇头/朝向/蛇身 + 门控状态 + 最近一次发出的命令。死亡/丢失时由 `_dump_ring` 落盘一次。
+        0.3.9 S10：另带「最近被拒头位置 + 原因」「原始眼对头（raw.head_cell）」「橙色格列表」「头龄」。
         """
         try:
             body = [[int(r), int(c)] for (r, c) in state.player_body[:RING_BODY_LIMIT]]
+            orange: list[list[int]] = []
+            raw_head: list[int] | None = None
+            if raw is not None:
+                if raw.head_cell is not None:
+                    raw_head = [int(raw.head_cell[0]), int(raw.head_cell[1])]
+                labels = raw.labels or []
+                for rr in range(len(labels)):
+                    row = labels[rr]
+                    for cc in range(len(row)):
+                        if row[cc] == 'PLAYER':
+                            orange.append([int(rr), int(cc)])
+                            if len(orange) >= RING_BODY_LIMIT:
+                                break
+                    if len(orange) >= RING_BODY_LIMIT:
+                        break
+            age = self.tracker.head_age(now)
             rec = {
                 't': round(now - self._play_started_at, 3),
                 'head': [int(state.player_body[0][0]), int(state.player_body[0][1])],
@@ -784,6 +860,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 'brel': bool(state.body_reliable),
                 'invunc': bool(state.inv_uncertain),
                 'body': body,
+                'raw_head': raw_head,
+                'orange': orange,
+                'rej_head': list(self._last_rejected_head) if self._last_rejected_head is not None else None,
+                'rej_why': self._last_rejected_reason,
+                'age': round(age, 3),
                 'trk': {
                     'head': list(self.tracker.head) if self.tracker.head is not None else None,
                     'dir': int(self.tracker.dir),
@@ -793,6 +874,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
                     'rejects': int(self.tracker.rejects),
                     'resyncs': int(self.tracker.resyncs),
                     'stale_rejects': int(self.tracker.stale_rejects),
+                    'rej_resyncs': int(self.tracker.rejected_resyncs),
+                    'age': round(age, 3),
+                    'stalled': bool(self.tracker.stalled(now)),
                 },
                 'boost': bool(self._boost_down),
                 'cmd': self._last_cmd,

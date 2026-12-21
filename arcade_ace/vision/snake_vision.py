@@ -50,6 +50,8 @@ class SnakeRawFrame:
     player_cell_count: int = 0
     # 0.3.8 S2：本帧蛇头来自「重同步候选」（连续多帧无正常候选后单独开出，诊断/日志用）
     head_resync: bool = False
+    # 0.3.9 S11：纯 SOLID 格上的眼对（敌蛇头）归这里，不再「先当玩家头再被拒」
+    enemy_heads: list[tuple[int, int, int]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -94,6 +96,8 @@ class SnakeVision:
         self._inv_still: int = 0
         self._inv_uncertain: bool = False
         self._inv_locked: bool = False
+        # 0.3.9 S11：本帧被归为「敌蛇头」的纯 SOLID 眼对候选 [(row, col, dir)]
+        self._enemy_eye_heads: list[tuple[int, int, int]] = []
 
     # ------------------------------------------------------------ 棋盘定位
     @staticmethod
@@ -296,16 +300,27 @@ class SnakeVision:
 
         # 定位蛇头：双眼/单眼共用同一份白色掩码连通域，避免重复计算
         eyes = self._eye_blobs_from_mask(eye_mask, board)
-        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes, move_only=move_only)
+        # 0.3.9 S11：SOLID 格上的眼对只有在「可能是彩虹/无敌态」或「与橙色蛇身相邻」时才算玩家头候选；
+        # 其余纯 SOLID 格（敌蛇白眼+紫身）归敌蛇列表 —— 真机 12-21 09:09 局就是敌蛇头 (13,18)/(13,9)
+        # 被当成玩家头（len=1）每帧闪现，门控拒头 45 次后整段哑火。
+        solid_count = sum(1 for row in labels for v in row if v == 'SOLID')
+        rainbow_hint = bool(invincible_ref or self._inv_on or self._inv_locked)
+        allow_solid = bool(rainbow_hint
+                           or (prev_state is not None and prev_state.length >= 3
+                               and player_count <= 1 and solid_count >= 2))
+        self._enemy_eye_heads = []
+        obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes, move_only=move_only,
+                                        allow_solid=allow_solid)
         if obs is None:
-            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state, eyes=eyes, move_only=move_only)
+            obs = self._detect_head_by_single_eye(rgb, board, labels, prev_state, eyes=eyes,
+                                                  move_only=move_only, allow_solid=allow_solid)
         resync = False
         if obs is None and prev_state is not None:
             # 0.3.8 S2：连续 HEAD_RESYNC_AFTER 帧无任何正常候选 → 允许一次重同步候选（单独计分）
             self._head_miss_streak += 1
             if self._head_miss_streak >= HEAD_RESYNC_AFTER:
                 obs = self._detect_head_by_eyes(rgb, board, labels, prev_state, eyes=eyes,
-                                                move_only=False, resync=True)
+                                                move_only=False, resync=True, allow_solid=allow_solid)
                 if obs is not None:
                     resync = True
                     self.head_resyncs += 1
@@ -325,6 +340,7 @@ class SnakeVision:
             eyes_detected=bool(obs is not None and obs.by_eyes),
             player_cell_count=player_count,
             head_resync=resync,
+            enemy_heads=list(self._enemy_eye_heads),
         )
 
     # ------------------------------------------------------------ 眼睛/蛇头检测
@@ -368,7 +384,8 @@ class SnakeVision:
     def _detect_head_by_eyes(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
                              prev_state: SnakeState | None,
                              eyes: list[tuple[float, float, int]] | None = None,
-                             move_only: bool = False, resync: bool = False) -> _HeadObs | None:
+                             move_only: bool = False, resync: bool = False,
+                             allow_solid: bool = True) -> _HeadObs | None:
         if eyes is None:
             eyes = self._eye_blobs(rgb, board)
         if len(eyes) < 2:
@@ -411,6 +428,12 @@ class SnakeVision:
                     continue
                 head_label = labels[row][col]
                 include_solid = head_label == 'SOLID'
+                if include_solid and not allow_solid and _player_neighbor_count(labels, row, col) == 0:
+                    # 0.3.9 S11：纯 SOLID 格（不与橙色身体相邻）上的眼对 = 敌蛇头 → 归敌蛇列表，不当玩家头候选
+                    allowed_e = (0, 2) if ux > uy else (1, 3)
+                    ed = _direction_from_neck(labels, row, col, allowed_e, None, include_solid=True)
+                    self._record_enemy_eye_head(row, col, ed)
+                    continue
                 body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
                 if resync:
                     if body_nbrs < 1:
@@ -447,7 +470,8 @@ class SnakeVision:
     def _detect_head_by_single_eye(self, rgb: MatLike, board: GridBoard, labels: list[list[str]],
                                    prev_state: SnakeState | None,
                                    eyes: list[tuple[float, float, int]] | None = None,
-                                   move_only: bool = False) -> _HeadObs | None:
+                                   move_only: bool = False,
+                                   allow_solid: bool = True) -> _HeadObs | None:
         """一帧只识别到一只眼睛（另一只被描边/特效遮挡）时的兜底。"""
         if eyes is None:
             eyes = self._eye_blobs(rgb, board)
@@ -471,6 +495,11 @@ class SnakeVision:
                 continue
             head_label = labels[row][col]
             include_solid = head_label == 'SOLID'
+            if include_solid and not allow_solid and _player_neighbor_count(labels, row, col) == 0:
+                # 0.3.9 S11：单眼落在纯 SOLID 格上（不与橙色身体相邻）→ 敌蛇，不进玩家头候选
+                ed = _direction_from_neck(labels, row, col, (0, 1, 2, 3), None, include_solid=True)
+                self._record_enemy_eye_head(row, col, ed)
+                continue
             body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
             if include_solid:
                 if body_nbrs < 1:
@@ -524,6 +553,16 @@ class SnakeVision:
         (r, c) = best[1]
         return _HeadObs(r, c, float(c), float(r), best[2], by_eyes=False)
 
+    def _record_enemy_eye_head(self, row: int, col: int, direction: int | None) -> None:
+        """0.3.9 S11：纯 SOLID 格上的眼对候选记为敌蛇头（同格去重；朝向未知记 -1）。"""
+        d = int(direction) if direction is not None and 0 <= int(direction) < 4 else -1
+        for i, old in enumerate(self._enemy_eye_heads):
+            if old[0] == row and old[1] == col:
+                if old[2] < 0 and d >= 0:
+                    self._enemy_eye_heads[i] = (int(row), int(col), d)
+                return
+        self._enemy_eye_heads.append((int(row), int(col), d))
+
     def reset_play_state(self) -> None:
         """新一局开始时清掉跨局缓存（棋盘框、无敌迟滞），避免把上一局的状态带进来。"""
         self._cell_boxes_key = None
@@ -539,6 +578,7 @@ class SnakeVision:
         self._inv_still = 0
         self._inv_uncertain = False
         self._inv_locked = False
+        self._enemy_eye_heads = []
 
     # ------------------------------------------------------------ 状态构建
     def build_state(self, raw: SnakeRawFrame, prev_state: SnakeState | None = None,
@@ -750,6 +790,7 @@ class SnakeVision:
             head_pos=(float(head_pos[0]), float(head_pos[1])),
             body_reliable=body_reliable,
             inv_uncertain=bool(self._inv_uncertain),
+            enemy_heads=list(raw.enemy_heads or ()),
         )
 
     @staticmethod

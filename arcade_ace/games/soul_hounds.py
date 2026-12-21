@@ -20,8 +20,10 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 # 结算关键词（与蛇对蛇对齐：本次成绩/最好成绩/再次挑战 这些同店结算面板用词旧版全漏了）
+# 0.3.9 H7：补「点击空格键继续 / 本轮得分 / 最高得分 / 本轮成绩」（真机结算面板原话）
 END_WORDS: tuple[str, ...] = (
-    '点击空白处', '本局成绩', '本次成绩', '本次分数', '本局分数', '最佳成绩', '最好成绩',
+    '点击空白处', '点击空格键继续', '本局成绩', '本次成绩', '本次分数', '本局分数', '最佳成绩', '最好成绩',
+    '本轮得分', '最高得分', '本轮成绩',
     '再来一次', '再次挑战', '任意键继续', '本局得分', '挑战结束', '游戏结束', 'GAME OVER',
 )
 # HUD 右侧栏归一化 ROI（能量/生命/深度/分数所在的右侧信息栏，避开最右按键区）
@@ -153,6 +155,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
             self._last_hud_at = now
             self._update_hud(screen, now)
             if self._lives is not None and self._lives <= 0:
+                # 0.3.9 H7：parse_hounds_hud 允许 ×0 后该分支才真正可达；先落诊断帧再结束
+                log.info('噬魂犬3：HUD 生命=%d（×0），判定本局结束（no_lives）；%s', self._lives, self._ocr_hud.stat())
+                save_debug_frame(self.ctx, screen, 'hounds_end')
                 return self.finish(True, 'no_lives', score=self._score)
 
         raw = self.vision.analyze(screen)

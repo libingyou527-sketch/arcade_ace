@@ -129,3 +129,67 @@ def extract_score_from_words(words: Iterable[tuple[str, float, float]]) -> int:
 def has_any_keyword(texts: Sequence[str], keywords: Iterable[str]) -> bool:
     """文本列表中是否包含任一关键字。"""
     return any(kw in t for kw in keywords for t in texts)
+
+
+# ------------------------------------------------------------ 0.3.9 M9：只取「本轮得分」
+ROUND_SCORE_LABELS: tuple[str, ...] = (
+    '本轮得分', '本轮成绩', '本轮分数', '本次成绩', '本次分数', '本次得分',
+    '本局得分', '本局成绩', '本局分数',
+)
+# 出现这些字样的词一律不当作「本轮得分」（最高分/历史最佳/排名等）
+_NOT_ROUND_SCORE_WORDS: tuple[str, ...] = ('最高', '最佳', '最好', '历史', '排名', '纪录')
+
+
+def _is_round_score_label(text: str) -> bool:
+    return any(lbl in text for lbl in ROUND_SCORE_LABELS) and not any(bad in text for bad in _NOT_ROUND_SCORE_WORDS)
+
+
+def extract_round_score_from_words(words: Iterable[tuple[str, float, float]]) -> int:
+    """0.3.9 M9：从结算面板 OCR 词表里只解析「本轮得分 / 本轮成绩 / 本次成绩 / 本局得分」。
+
+    - 不做「取全屏最大数字」的兜底 —— 旧版把「最高得分 32160」当成本局得分（真机 09:10/09:13 两局都错报 32160）；
+    - 标签词自身带数字（'本轮得分 3966'）→ 直接取标签后的数字；
+    - 否则取同一行右侧最近的数字词（跳过 x249 这类数量标记与带「最高/最佳/历史」的行）。
+    找不到返回 0。
+    """
+    items: list[tuple[str, float, float]] = [
+        (str(t), float(cx), float(cy)) for t, cx, cy in words if str(t).strip()
+    ]
+    if not items:
+        return 0
+
+    # 1) 同一个词里同时有「本轮得分」标签和数字
+    for label in ROUND_SCORE_LABELS:
+        for text, _, _ in items:
+            if label not in text:
+                continue
+            if any(bad in text for bad in _NOT_ROUND_SCORE_WORDS):
+                continue
+            val = _extract_after_label(text, label)
+            if val is not None:
+                return val
+
+    # 2) 标签词 + 同行右侧数字词
+    for label in ROUND_SCORE_LABELS:
+        for text, cx, cy in items:
+            if label not in text:
+                continue
+            if any(bad in text for bad in _NOT_ROUND_SCORE_WORDS):
+                continue
+            best: tuple[float, int] | None = None
+            for text2, cx2, cy2 in items:
+                if text2 == text and cx2 == cx and cy2 == cy:
+                    continue
+                if abs(cy2 - cy) > 45 or cx2 < cx - 8:
+                    continue
+                if any(bad in text2 for bad in _NOT_ROUND_SCORE_WORDS):
+                    continue
+                stripped = text2.strip()
+                if stripped[:1] in _NON_SCORE_PREFIXES:
+                    continue
+                val = parse_score_text(stripped)
+                if val is not None and val > 0 and (best is None or (cx2 - cx) < best[0]):
+                    best = (cx2 - cx, val)
+            if best is not None:
+                return best[1]
+    return 0

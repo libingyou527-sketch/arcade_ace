@@ -305,6 +305,81 @@ class TestSnakeTracker(unittest.TestCase):
         self.assertTrue(t.update((13, 10), 1, _body((13, 10), 7, 1), now=100.8, cell_dt=0.19))
         self.assertFalse(t.stale)
 
+    # ---------------------------------------------------------- 0.3.9 S8 / S9
+    def test_rejected_head_needs_two_coherent_frames_to_resync(self) -> None:
+        # S8：被 FOOD/POWER/SOLID 过滤掉的头走同一 pending 机制：连续 2 帧互相连续 → 硬同步
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((6, 3), 0, _body((6, 3), 8), now=42.0, cell_dt=0.19)
+        # 第 1 帧被拒头（SOLID 格）→ 只累计 pending，不同步
+        self.assertFalse(t.update(None, None, [(6, 4)], now=43.40, cell_dt=0.19, rejected_head=(6, 4)))
+        self.assertFalse(t.synced)
+        self.assertEqual(t.rejected_resyncs, 0)
+        # 第 2 帧与原被拒头相邻（互相连续）→ 硬同步
+        self.assertTrue(t.update(None, None, [(6, 5)], now=43.45, cell_dt=0.19, rejected_head=(6, 5)))
+        self.assertTrue(t.synced)
+        self.assertEqual(t.head, (6, 5))
+        self.assertEqual(t.rejected_resyncs, 1)
+        self.assertEqual(t.resyncs, 1)
+        self.assertEqual(t.dir, 1)          # 朝向按「上帧被拒头→本帧」位移 = RIGHT
+        self.assertEqual(len(t.body), 8)    # 被拒头视觉蛇身只有 [头] → 用旧蛇身接上，别塌成 1
+        self.assertEqual(t.body[0], (6, 5))
+
+    def test_alternating_rejected_heads_never_resync(self) -> None:
+        # 真机 12-21 09:09 局：两处非橙色格眼对 (13,18)/(13,9) 逐帧交替闪现，相距 9 格 → 永远不连续
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((6, 3), 0, _body((6, 3), 8), now=42.0, cell_dt=0.19)
+        for k in range(20):
+            tm = 43.40 + 0.05 * k
+            rh = (13, 18) if k % 2 == 0 else (13, 9)
+            self.assertFalse(t.update(None, None, [rh], now=tm, cell_dt=0.19, rejected_head=rh))
+        self.assertEqual(t.head, (6, 3))
+        self.assertEqual(t.rejected_resyncs, 0)
+        self.assertFalse(t.synced)
+        self.assertGreaterEqual(t.rejects, 20)
+
+    def test_static_rejected_head_never_resyncs(self) -> None:
+        # S8 保守：被拒头原地重复（距离 0）不算「互相连续」——吃掉静态假头（食物高光）不硬同步
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((6, 3), 0, _body((6, 3), 8), now=42.0, cell_dt=0.19)
+        for k in range(10):
+            self.assertFalse(t.update(None, None, [(13, 18)], now=43.4 + 0.05 * k, cell_dt=0.19,
+                                      rejected_head=(13, 18)))
+        self.assertEqual(t.head, (6, 3))
+        self.assertEqual(t.rejected_resyncs, 0)
+
+    def test_rejected_head_equal_to_tracked_cell_ignored(self) -> None:
+        # 被拒头正好落在门控当前格 → 清零 pending（防 FOOD 格假头自锁）
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((6, 3), 0, _body((6, 3), 8), now=42.0, cell_dt=0.19)
+        self.assertFalse(t.update(None, None, [(6, 3)], now=43.4, cell_dt=0.19, rejected_head=(6, 4)))
+        self.assertFalse(t.update(None, None, [(6, 3)], now=43.45, cell_dt=0.19, rejected_head=(6, 3)))
+        self.assertFalse(t.synced)
+        self.assertEqual(t.rejected_resyncs, 0)
+
+    def test_head_age_and_stalled(self) -> None:
+        # S9：last_step_at 只在「蛇头换格被接受」时刷新；同格接受不刷新 → 超阈值判 stalled
+        t = SnakeTracker()
+        t.set_bounds(25, 29)
+        t.update((6, 3), 0, _body((6, 3), 8), now=100.0, cell_dt=0.19)
+        self.assertEqual(t.last_step_at, 100.0)
+        self.assertFalse(t.stalled(100.5))
+        # 同格接受：synced 仍 True，但头龄继续涨
+        self.assertTrue(t.update((6, 3), 0, _body((6, 3), 8), now=100.30, cell_dt=0.19))
+        self.assertEqual(t.last_step_at, 100.0)
+        self.assertAlmostEqual(t.head_age(100.30), 0.30, places=3)
+        # 阈值 = max(0.6, 3×0.19=0.57) = 0.6s
+        self.assertFalse(t.stalled(100.59))
+        self.assertTrue(t.stalled(100.61))
+        # 换格被接受 → 头龄清零
+        self.assertTrue(t.update((5, 3), 0, _body((5, 3), 8), now=100.70, cell_dt=0.19))
+        self.assertEqual(t.last_step_at, 100.70)
+        self.assertFalse(t.stalled(100.80))
+        self.assertAlmostEqual(t.head_age(100.80), 0.10, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

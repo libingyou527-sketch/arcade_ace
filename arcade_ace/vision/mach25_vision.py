@@ -43,6 +43,23 @@ def lane_offset_to_x_ratio(offset: float, y_ratio: float, car_x: float) -> float
     return car_x + offset * lane_pitch(y_ratio)
 
 
+def lane_from_car_x(car_x: float, y_ratio: float | None = None) -> float:
+    """0.3.9 M7：实测车锚 x → 实测车道号（车道 k 中心 x = CENTER + k·pitch(y)，相机不横向跟车）。
+
+    与 x_ratio_to_lane_offset 互逆：把 (x=car_x, y=y_car) 代入偏移公式，车道 k 落回整数 k。
+    """
+    y = palette.MACH25_CAR_ROW_Y if y_ratio is None else float(y_ratio)
+    return (float(car_x) - float(palette.MACH25_LANE_CENTER_X)) / lane_pitch(y)
+
+
+def car_anchor_px_bounds(width: int, height: int) -> tuple[int, int]:
+    """0.3.9 M11：车锚蓝焰像素上下限 —— 基准 1920×1080 的 _REF_AREA，其它分辨率按画面面积等比缩放。"""
+    scale = float(width) * float(height) / _REF_AREA
+    lo = max(1, int(round(float(palette.MACH25_CAR_ANCHOR_MIN_PX) * scale)))
+    hi = max(lo + 1, int(round(float(palette.MACH25_CAR_ANCHOR_MAX_PX) * scale)))
+    return lo, hi
+
+
 @dataclass
 class Mach25RawFrame:
     hazards: list[Hazard] = field(default_factory=list)
@@ -51,6 +68,7 @@ class Mach25RawFrame:
     ok: bool = False
     car_x: float = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)   # 本帧车锚（蓝焰质心 x）
     purple_screen: bool = False                                  # 整屏紫（无敌态）
+    anchor_ok: bool = False                                      # 0.3.9 M7：本帧蓝焰是否实测到（False=沿用旧锚/fallback）
 
 
 class Mach25Vision:
@@ -92,12 +110,13 @@ class Mach25Vision:
             return Mach25RawFrame(frame_id=self._frame_counter, car_x=self._car_x)
 
         purple = self._detect_purple_screen(rgb)
+        anchor_ok = False
         if not purple:
-            self._update_car_anchor(rgb)
+            anchor_ok = self._update_car_anchor(rgb)
         if purple:
             # 整屏紫：锥/道具颜色全被紫罩住（检出全是噪声）→ 不再检测；无敌判决在操作层用「紫屏 + 速度 598」双条件
             return Mach25RawFrame(frame_id=self._frame_counter, ok=True,
-                                  car_x=self._car_x, purple_screen=True)
+                                  car_x=self._car_x, purple_screen=True, anchor_ok=False)
 
         y_top = int(h * palette.MACH25_SCAN_Y_TOP)
         y_bottom = int(h * palette.MACH25_SCAN_Y_BOTTOM)
@@ -110,7 +129,7 @@ class Mach25Vision:
         hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
         items = self._detect_items(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
         return Mach25RawFrame(hazards, items, self._frame_counter, True,
-                              car_x=self._car_x, purple_screen=False)
+                              car_x=self._car_x, purple_screen=False, anchor_ok=anchor_ok)
 
     # ------------------------------------------------------------ 紫屏 / 车锚
     @staticmethod
@@ -128,8 +147,12 @@ class Mach25Vision:
         except Exception:
             return False
 
-    def _update_car_anchor(self, rgb: MatLike) -> None:
-        """M1：车尾蓝焰质心作为车锚；像素数上下限 + y 带 + 跳变确认，防单帧蓝紫噪点甩飞锚点。"""
+    def _update_car_anchor(self, rgb: MatLike) -> bool:
+        """M1：车尾蓝焰质心作为车锚；像素数上下限（M11 按 1920×1080 基准缩放）+ y 带 + 跳变确认。
+
+        返回 True = 本帧蓝焰实测并已采纳（或已进入 2 帧自洽候选）；False = 没测到/噪声/跳变待确认
+        —— 操作层据此决定「保持上次实测车道」（0.3.9 M7）。
+        """
         try:
             h, w = rgb.shape[:2]
             rx1, ry1, rx2, ry2 = palette.MACH25_CAR_ANCHOR_ROI
@@ -138,26 +161,24 @@ class Mach25Vision:
             y1 = max(0, int(h * ry1))
             y2 = min(h, int(h * ry2))
             if x2 - x1 < 10 or y2 - y1 < 10:
-                return
+                return False
             hsv = to_hsv(rgb[y1:y2, x1:x2])
             mask = in_hsv_range(hsv, palette.MACH25_CAR_FLAME_HSV)
             n = int(np.count_nonzero(mask))
-            scale = float(h * w) / _REF_AREA
-            lo = int(palette.MACH25_CAR_ANCHOR_MIN_PX * scale)
-            hi = int(palette.MACH25_CAR_ANCHOR_MAX_PX * scale)
+            lo, hi = car_anchor_px_bounds(w, h)
             if n < lo or n > hi:
-                return
+                return False
             ys, xs = np.nonzero(mask)
             cx = (float(xs.mean()) + x1) / float(w)
             cy = (float(ys.mean()) + y1) / float(h)
             ylo, yhi = palette.MACH25_CAR_ANCHOR_Y_RANGE
             if not (ylo <= cy <= yhi):
-                return
+                return False
             if abs(cx - self._car_x) <= palette.MACH25_CAR_ANCHOR_MAX_STEP:
                 self._car_x = cx
                 self._car_cand = cx
                 self._car_cand_n = 1
-                return
+                return True
             # 跳变过大：连续 2 帧候选 x 自洽才切换锚点
             if self._car_cand is not None and abs(cx - self._car_cand) <= palette.MACH25_CAR_ANCHOR_AGREE:
                 self._car_cand_n += 1
@@ -168,8 +189,10 @@ class Mach25Vision:
                 self._car_x = cx
                 self._car_cand_n = 0
                 self._car_cand = None
+                return True
+            return False
         except Exception:
-            pass
+            return False
 
     # ------------------------------------------------------------ 区域掩码
     @staticmethod

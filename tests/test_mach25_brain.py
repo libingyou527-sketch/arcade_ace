@@ -20,7 +20,7 @@ class TestMach25Brain(unittest.TestCase):
 
     def test_dodges_hazard_ahead(self) -> None:
         state = Mach25State(lane=0.0, hazards=[Hazard(lane=0.0, y=0.8)], lane_count=5)
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertNotEqual(action.steer, 0)
         self.assertEqual(action.reason, 'dodge')
 
@@ -31,7 +31,7 @@ class TestMach25Brain(unittest.TestCase):
             hazards=[Hazard(lane=0.0, y=0.80), Hazard(lane=-1.0, y=0.85)],
             lane_count=5,
         )
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 1)
         self.assertEqual(action.reason, 'dodge')
         self.assertEqual(action.target_lane, 1)
@@ -43,13 +43,13 @@ class TestMach25Brain(unittest.TestCase):
             hazards=[Hazard(lane=0.0, y=0.80), Hazard(lane=-1.0, y=0.62), Hazard(lane=1.0, y=0.88)],
             lane_count=5,
         )
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, -1)
         self.assertEqual(action.reason, 'dodge')
 
     def test_keeps_lane_without_hazards(self) -> None:
         state = Mach25State(lane=0.0, hazards=[], lane_count=5)
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 0)
         self.assertEqual(action.reason, 'keep')
 
@@ -61,19 +61,19 @@ class TestMach25Brain(unittest.TestCase):
 
     def test_pacifist_ignores_items(self) -> None:
         state = Mach25State(lane=0.0, hazards=[], items=[TrackItem(kind='clock', lane=1.0, y=0.6)], lane_count=5)
-        action = Mach25Brain('pacifist').decide(state)
+        action = Mach25Brain('pacifist', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 0)
 
     def test_high_score_collects_clock(self) -> None:
         state = Mach25State(lane=0.0, hazards=[], items=[TrackItem(kind='clock', lane=1.0, y=0.6)], lane_count=5)
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 1)
         self.assertEqual(action.target_lane, 1)
 
     def test_slow_sign_ignored(self) -> None:
         # M2：减速牌只记录，不进决策（不为了躲它变道、也不为了吃它变道）
         state = Mach25State(lane=0.0, hazards=[], items=[TrackItem(kind='slow_sign', lane=1.0, y=0.6)], lane_count=5)
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 0)
         self.assertEqual(action.reason, 'keep')
 
@@ -86,7 +86,7 @@ class TestMach25Brain(unittest.TestCase):
             invincible=True,
             lane_count=5,
         )
-        action = Mach25Brain('invincible_hunt').decide(state)
+        action = Mach25Brain('invincible_hunt', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 0)
 
         state2 = Mach25State(
@@ -96,7 +96,7 @@ class TestMach25Brain(unittest.TestCase):
             invincible=True,
             lane_count=5,
         )
-        action2 = Mach25Brain('high_score').decide(state2)
+        action2 = Mach25Brain('high_score', m3_enabled=True).decide(state2)
         self.assertEqual(action2.steer, 1)
 
     def test_plans_around_wide_cone_wall_early(self) -> None:
@@ -106,7 +106,7 @@ class TestMach25Brain(unittest.TestCase):
             hazards=[Hazard(lane=x, y=0.50) for x in (-2.0, -1.0, 0.0, 1.0)],
             lane_count=5,
         )
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, 1)
         self.assertEqual(action.target_lane, 2)
 
@@ -119,13 +119,13 @@ class TestMach25Brain(unittest.TestCase):
                      Hazard(lane=0.0, y=0.45), Hazard(lane=1.0, y=0.62)],
             lane_count=5,
         )
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, -1)
         self.assertEqual(action.target_lane, -1)
 
     def test_row_reachability_dp(self) -> None:
         # 同行锥合成行 → 5 道可达性 DP：只回答「能不能过」
-        b = Mach25Brain('high_score')
+        b = Mach25Brain('high_score', m3_enabled=True)
         wall = _Event(y=0.60, hazards=[Hazard(lane=x, y=0.60) for x in (-2.0, -1.0, 0.0, 1.0)])
         self.assertTrue(b.can_survive([wall], 0, -2, 2))
         self.assertTrue(b.can_survive([wall], 2, -2, 2))
@@ -143,10 +143,25 @@ class TestMach25Brain(unittest.TestCase):
 
     def test_boundary_not_exceeded(self) -> None:
         state = Mach25State(lane=2.0, hazards=[Hazard(lane=2.0, y=0.8)], lane_count=5)
-        action = Mach25Brain('high_score').decide(state)
+        action = Mach25Brain('high_score', m3_enabled=True).decide(state)
         self.assertEqual(action.steer, -1)
         state2 = Mach25State(lane=2.0, hazards=[], lane_count=5)
-        self.assertEqual(Mach25Brain('high_score').decide(state2).steer, 0)
+        self.assertEqual(Mach25Brain('high_score', m3_enabled=True).decide(state2).steer, 0)
+
+    # ---------------------------------------------------------- 0.3.9 M3 挂账：默认关闭
+    def test_m3_disabled_by_default_keeps_lane(self) -> None:
+        # 默认 Mach25Brain 不启用 M3：本车道贴脸锥 + 邻道有时钟，也只保速不换道
+        state = Mach25State(
+            lane=0.0,
+            hazards=[Hazard(lane=0.0, y=0.9)],
+            items=[TrackItem(kind='clock', lane=1.0, y=0.6)],
+            lane_count=5,
+        )
+        brain = Mach25Brain('high_score')
+        self.assertFalse(brain.m3_enabled)
+        action = brain.decide(state)
+        self.assertEqual(action.steer, 0)
+        self.assertEqual(action.reason, 'm3_disabled_keep')
 
 
 if __name__ == '__main__':

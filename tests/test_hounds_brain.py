@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.hounds_brain import HoundCell, HoundsBrain, HoundsState, grid_hard_ratio
+from arcade_ace.games.hounds_brain import HoundCell, HoundsAction, HoundsBrain, HoundsState, grid_hard_ratio
 
 
 def make_grid(rows: int, cols: int, default: int = int(HoundCell.EMPTY)) -> list[list[int]]:
@@ -108,16 +108,25 @@ class TestHoundsBrain(unittest.TestCase):
         action = brain.decide(state)
         self.assertNotEqual(action.kind, 'dig_down')
 
-    def test_clear_above_when_below_is_hard_and_idle(self) -> None:
-        # 头顶砸下来的块：下方是硬块 → 向上吸碎它，而不是干等挨砸
+    def test_tight_overhead_block_flashes_instead_of_digging_up(self) -> None:
+        # 0.3.9 H5：正上方紧贴块（gap==0）是最高优先级威胁；逃命不允许原地继续挖（旧版 dig_up/clear_above）
         grid = make_grid(8, 7, default=int(HoundCell.HARD))
         grid[2][2] = int(HoundCell.EMPTY)
-        grid[1][2] = int(HoundCell.BLOCK_RED)
+        grid[1][2] = int(HoundCell.BLOCK_RED)     # gap==0 紧贴
         state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=True,
                             idle_seconds=1.0)
         action = HoundsBrain('depth').decide(state)
-        self.assertEqual(action.kind, 'dig_up')
-        self.assertEqual(action.reason, 'clear_above')
+        self.assertEqual(action.kind, 'jump')
+        self.assertEqual(action.reason, 'flash_jump')
+        # 下方有空格时：紧贴块逃命 = 向下闪一格（drop），仍不是原地挖
+        grid2 = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid2[1][2] = int(HoundCell.BLOCK_RED)
+        grid2[2][2] = int(HoundCell.EMPTY)
+        grid2[3][2] = int(HoundCell.EMPTY)
+        state2 = HoundsState(rows=8, cols=7, grid=grid2, dog_pos=(2, 2), stable=True)
+        action2 = HoundsBrain('depth').decide(state2)
+        self.assertEqual(action2.kind, 'drop')
+        self.assertEqual(action2.reason, 'flash_down')
 
     def test_stuck_breaks_out_instead_of_waiting_forever(self) -> None:
         # 同一格连续 22 帧没位移 → 破局：全硬块被围时只剩「跳」可用（不再盲目 dig 硬块/无敌块）
@@ -278,11 +287,12 @@ class TestHoundsBrain(unittest.TestCase):
             brain.note_action(last)
         self.assertEqual(last.reason, 'hit_spartan')
 
-    def test_clear_above_does_not_interrupt_spartan_combo(self) -> None:
-        # 头顶砸着软块、下方是打了一半的斯巴达：先打完 5 连击，绝不分心抬头
+    def test_spartan_combo_kept_when_overhead_gap_is_one(self) -> None:
+        # 0.3.9 H5：只有 gap==0（正上方紧贴块）才让路；gap==1（头顶隔 1 格有空隙）时 5 连击继续，不被打断
         grid = make_grid(8, 7, default=int(HoundCell.HARD))
-        grid[2][2] = int(HoundCell.EMPTY)
-        grid[1][2] = int(HoundCell.BLOCK_RED)
+        grid[0][2] = int(HoundCell.BLOCK_RED)   # 头顶 gap=1（不是紧贴）
+        grid[1][2] = int(HoundCell.EMPTY)
+        grid[2][2] = int(HoundCell.EMPTY)       # 狗
         grid[3][2] = int(HoundCell.SPARTAN)
         brain = HoundsBrain('depth')
         brain.note_dig_executed(3, 2, int(HoundCell.SPARTAN))
@@ -316,15 +326,25 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action.kind, 'dig_left')
         self.assertIn(action.reason, ('dig_spartan_1', 'combat_spartan', 'dig_col_1'))
 
-    def test_spartan_above_gets_dug_up_when_below_hard(self) -> None:
-        # 下方硬块、两侧无路时抬头把斯巴达吸掉（不能只会 jump 死循环）
+    def test_spartan_directly_above_flashes_instead_of_dig_up(self) -> None:
+        # 0.3.9 H5：正上方紧贴斯巴达块（gap==0）→ 先躲/闪，不再原地抬头吸（旧版 eat_upward）；
+        # 四周全硬闪无可闪时才落到 jump(flash_jump)
         grid = make_grid(8, 7, default=int(HoundCell.HARD))
         grid[3][2] = int(HoundCell.EMPTY)
         grid[2][2] = int(HoundCell.SPARTAN)
         state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
         action = HoundsBrain('depth').decide(state)
-        self.assertEqual(action.kind, 'dig_up')
-        self.assertEqual(action.reason, 'eat_upward')
+        self.assertEqual(action.kind, 'jump')
+        self.assertEqual(action.reason, 'flash_jump')
+        # 下方有空格：向下闪一格离开紧贴块所在列
+        grid2 = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid2[2][2] = int(HoundCell.SPARTAN)
+        grid2[3][2] = int(HoundCell.EMPTY)
+        grid2[4][2] = int(HoundCell.EMPTY)
+        state2 = HoundsState(rows=8, cols=7, grid=grid2, dog_pos=(3, 2), stable=True)
+        action2 = HoundsBrain('depth').decide(state2)
+        self.assertEqual(action2.kind, 'drop')
+        self.assertEqual(action2.reason, 'flash_down')
 
     def test_grid_hard_ratio(self) -> None:
         grid = make_grid(4, 5, default=int(HoundCell.HARD))
@@ -666,9 +686,9 @@ class TestHoundsBrain(unittest.TestCase):
         self.assertEqual(action.reason, 'flash_jump')
 
     def test_overhead_urgent_beats_spartan_combo(self) -> None:
-        # gap=1 马上砸到：连斯巴达 5 连击也得先让路（躲开比掉血强，连击可以回头重打）
+        # 0.3.9 H5：gap==0（正上方紧贴块）马上砸到 → 连斯巴达 5 连击也得先让路
         grid = make_grid(8, 7)
-        grid[1][2] = int(HoundCell.BLOCK_RED)    # gap=1
+        grid[2][2] = int(HoundCell.BLOCK_RED)    # 紧贴头顶 gap==0
         grid[4][2] = int(HoundCell.SPARTAN)
         brain = HoundsBrain('depth')
         brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))
@@ -720,10 +740,11 @@ class TestHoundsBrain(unittest.TestCase):
 
     # ---------------------------------------------------------- 0.3.7 B5 fallback 重排
     def test_fallback_clears_diggable_overhead_first(self) -> None:
-        # 四周全是 HARD、走不动：唯一可挖的是头顶软块 → dig_up / clear_above
+        # 四周全是 HARD、走不动：唯一可挖的是头顶「不会掉落的百层石块」→ dig_up / clear_above
+        # （0.3.9 H5 后软块/斯巴达在头顶归 _overhead_threat 先躲，这里用 LAYER 验证 fallback ① 分支仍在）
         grid = make_grid(6, 5, default=int(HoundCell.HARD))
         grid[2][2] = int(HoundCell.EMPTY)
-        grid[1][2] = int(HoundCell.BLOCK_RED)
+        grid[1][2] = int(HoundCell.LAYER)
         state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
         action = HoundsBrain('depth').decide(state)
         self.assertEqual(action.kind, 'dig_up')
@@ -765,6 +786,248 @@ class TestHoundsBrain(unittest.TestCase):
         second = brain.decide(state)
         self.assertEqual(second.kind, 'wait')
         self.assertEqual(second.reason, 'stuck_wait')
+
+
+class TestHounds039(unittest.TestCase):
+    """0.3.9 H5–H9 回归：紧贴块最高威胁 / 挖了就撤 / 生命 ×0 / 不稳定帧方向锁 / 死代码清理。"""
+
+    # ------------------------------------------------------------ H5
+    def test_h5_tight_overhead_block_is_top_threat(self) -> None:
+        grid = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid[1][2] = int(HoundCell.BLOCK_RED)
+        grid[2][2] = int(HoundCell.EMPTY)
+        state = HoundsState(rows=6, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        brain = HoundsBrain('depth')
+        threat = brain._overhead_threat(state, 2, 2)
+        self.assertIsNotNone(threat)
+        self.assertEqual(threat[0], 0)                       # gap==0 正上方紧贴
+        self.assertEqual(int(threat[1]), int(HoundCell.BLOCK_RED))
+        # 上方全空 → 无威胁
+        grid2 = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid2[2][2] = int(HoundCell.EMPTY)
+        self.assertIsNone(brain._overhead_threat(
+            HoundsState(rows=6, cols=5, grid=grid2, dog_pos=(2, 2), stable=True), 2, 2))
+        # HARD 紧贴上方不会掉落 → 不算威胁（避免狗永远觉得头顶有块）
+        grid3 = make_grid(6, 5, default=int(HoundCell.HARD))
+        grid3[1][2] = int(HoundCell.HARD)
+        grid3[2][2] = int(HoundCell.EMPTY)
+        self.assertIsNone(brain._overhead_threat(
+            HoundsState(rows=6, cols=5, grid=grid3, dog_pos=(2, 2), stable=True), 2, 2))
+
+    def test_h5_tight_overhead_allows_only_single_hit_side_dig(self) -> None:
+        # gap==0：左邻是软块（cost<=1 允许侧挖），右邻是斯巴达（cost=5 不允许慢慢挖）
+        grid = make_grid(8, 5, default=int(HoundCell.HARD))
+        grid[1][2] = int(HoundCell.BLOCK_RED)   # 紧贴头顶
+        grid[2][2] = int(HoundCell.EMPTY)       # 狗
+        grid[2][1] = int(HoundCell.BLOCK_RED)   # 左：一下就能破
+        grid[2][3] = int(HoundCell.SPARTAN)     # 右：5 下
+        state = HoundsState(rows=8, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'dig_left')
+        self.assertEqual(action.reason, 'dodge_drop')
+
+    def test_h5_tight_overhead_no_side_dig_and_no_place_dig(self) -> None:
+        # gap==0：左右都是斯巴达（cost>1）→ 不侧挖、不原地 dig_down；下方空 → 向下闪一格
+        grid = make_grid(8, 5, default=int(HoundCell.HARD))
+        grid[1][2] = int(HoundCell.BLOCK_RED)
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[2][1] = int(HoundCell.SPARTAN)
+        grid[2][3] = int(HoundCell.SPARTAN)
+        grid[3][2] = int(HoundCell.EMPTY)
+        state = HoundsState(rows=8, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'drop')
+        self.assertEqual(action.reason, 'flash_down')
+        # 下方是软块（可挖）也不允许原地 dig_down —— 紧贴块逃命禁止原地继续挖
+        grid2 = make_grid(8, 5, default=int(HoundCell.HARD))
+        grid2[1][2] = int(HoundCell.BLOCK_RED)
+        grid2[2][2] = int(HoundCell.EMPTY)
+        grid2[2][1] = int(HoundCell.HARD)
+        grid2[2][3] = int(HoundCell.HARD)
+        grid2[3][2] = int(HoundCell.BLOCK_RED)
+        state2 = HoundsState(rows=8, cols=5, grid=grid2, dog_pos=(2, 2), stable=True)
+        action2 = HoundsBrain('depth').decide(state2)
+        self.assertNotEqual(action2.kind, 'dig_down')
+        self.assertEqual(action2.kind, 'jump')
+        self.assertEqual(action2.reason, 'flash_jump')
+
+    def test_h5_covered_column_gets_no_shield_bonus(self) -> None:
+        # 删掉「有盾 +0.9/+1.8」：右列上方压着硬块（旧版当盾加分）不再优先；左右平手时按先遇到的左列走
+        grid = make_grid(8, 5)
+        grid[1][2] = int(HoundCell.BLOCK_RED)   # 本列紧贴威胁 gap==0
+        grid[2][2] = int(HoundCell.EMPTY)       # 狗
+        grid[2][1] = int(HoundCell.EMPTY)       # 左列：可走、上空全开
+        grid[2][3] = int(HoundCell.EMPTY)       # 右列：可走、上方有硬块「盖」
+        grid[0][3] = int(HoundCell.HARD)
+        grid[1][3] = int(HoundCell.HARD)
+        state = HoundsState(rows=8, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'move_left')
+        self.assertEqual(action.reason, 'dodge_drop')
+
+    def test_h5_target_column_tgap_zero_rejected(self) -> None:
+        # 目标列上方也是「紧贴块」（tgap==0）→ 不能躲进去（旧版只判 tgap>=1）
+        grid = make_grid(8, 5)
+        grid[1][2] = int(HoundCell.BLOCK_RED)   # 本列紧贴
+        grid[1][1] = int(HoundCell.BLOCK_RED)   # 左列同样紧贴 → 拒绝
+        grid[2][2] = int(HoundCell.EMPTY)
+        grid[2][1] = int(HoundCell.EMPTY)
+        grid[2][3] = int(HoundCell.EMPTY)
+        state = HoundsState(rows=8, cols=5, grid=grid, dog_pos=(2, 2), stable=True)
+        action = HoundsBrain('depth').decide(state)
+        self.assertEqual(action.kind, 'move_right')
+        self.assertEqual(action.reason, 'dodge_drop')
+
+    def test_h5_unstable_tight_overhead_skips_spartan_combo(self) -> None:
+        # 不稳定帧里正上方紧贴块 → 连 unstable_spartan 也让路
+        grid = make_grid(8, 7)
+        grid[2][2] = int(HoundCell.BLOCK_RED)   # 紧贴头顶 gap==0
+        grid[4][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))
+        brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=False)
+        action = brain.decide(state)
+        self.assertIn(action.kind, ('move_left', 'move_right'))
+        self.assertEqual(action.reason, 'dodge_drop')
+
+    # ------------------------------------------------------------ H6
+    def test_h6_dig_then_must_leave_column(self) -> None:
+        # 本列上方悬着块（gap=1，不紧急）且斯巴达连击正打了一半：刚在本列 dig 过 → 0.45s 内强制离开本列
+        grid = make_grid(8, 7)
+        grid[0][2] = int(HoundCell.BLOCK_RED)
+        grid[1][2] = int(HoundCell.EMPTY)       # gap=1
+        grid[3][2] = int(HoundCell.EMPTY)       # 狗
+        grid[4][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))   # 第 1 下（_last_dog_cell 还没定 → evac 不生效）
+        first = brain.decide(state)                              # → hit_spartan（gap=1 不紧急，连击优先）
+        self.assertEqual(first.kind, 'dig_down')
+        self.assertEqual(first.reason, 'hit_spartan')
+        brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))   # 第 2 下：此刻 _last_dog_cell=(3,2) → evac 打点
+        second = brain.decide(state)
+        self.assertEqual(second.reason, 'dodge_drop')
+        self.assertIn(second.kind, ('move_left', 'move_right'))
+
+    def test_h6_evac_expires_after_fall_delay(self) -> None:
+        from unittest import mock
+        import arcade_ace.games.hounds_brain as hb
+        grid = make_grid(8, 7)
+        grid[0][2] = int(HoundCell.BLOCK_RED)
+        grid[1][2] = int(HoundCell.EMPTY)
+        grid[3][2] = int(HoundCell.EMPTY)
+        grid[4][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        with mock.patch.object(hb.time, 'monotonic', return_value=1000.0):
+            brain.decide(state)                                   # 定 _last_dog_cell=(3,2)
+            brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))
+        with mock.patch.object(hb.time, 'monotonic', return_value=1000.0 + hb.OVERHEAD_FALL_DELAY_S - 0.1):
+            self.assertEqual(brain.decide(state).reason, 'dodge_drop')
+        with mock.patch.object(hb.time, 'monotonic', return_value=1000.0 + hb.OVERHEAD_FALL_DELAY_S + 0.05):
+            after = brain.decide(state)
+        self.assertEqual(after.kind, 'dig_down')
+        self.assertEqual(after.reason, 'hit_spartan')
+
+    def test_h6_evac_cleared_once_left_column(self) -> None:
+        # 狗已经离开挖掘时那一列 → 撤离完成（_dig_evacuate_due 返回 None）
+        grid = make_grid(8, 7)
+        grid[0][1] = int(HoundCell.BLOCK_RED)
+        grid[0][2] = int(HoundCell.BLOCK_RED)
+        grid[1][1] = int(HoundCell.EMPTY)
+        grid[1][2] = int(HoundCell.EMPTY)
+        grid[3][1] = int(HoundCell.EMPTY)
+        grid[3][2] = int(HoundCell.EMPTY)
+        grid[4][1] = int(HoundCell.SPARTAN)
+        grid[4][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state0 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        brain.decide(state0)                    # _last_dog_cell 记成 (3,2)（挖掘列=2）
+        brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))
+        th_same = brain._overhead_threat(state0, 3, 2)
+        self.assertIsNotNone(th_same)
+        self.assertIsNotNone(brain._dig_evacuate_due(state0, 3, 2, th_same))
+        th_left = brain._overhead_threat(state0, 3, 1)
+        self.assertIsNotNone(th_left)
+        self.assertIsNone(brain._dig_evacuate_due(state0, 3, 1, th_left))
+
+    def test_h6_recomputed_after_scroll_new_rows(self) -> None:
+        # 滚屏移入新行后按新 grid 重算 overhead：上方块滚走（新行全空）→ threat=None → evac 不触发
+        grid = make_grid(8, 7)
+        grid[0][2] = int(HoundCell.BLOCK_RED)
+        grid[1][2] = int(HoundCell.EMPTY)
+        grid[3][2] = int(HoundCell.EMPTY)
+        grid[4][2] = int(HoundCell.SPARTAN)
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(3, 2), stable=True)
+        brain.decide(state)
+        brain.note_dig_executed(4, 2, int(HoundCell.SPARTAN))
+        # 滚屏后：狗所在列上方变成全空（新移入的行）→ threat=None → 不走 evac，正常连击
+        grid2 = make_grid(8, 7)
+        grid2[3][2] = int(HoundCell.EMPTY)
+        grid2[4][2] = int(HoundCell.SPARTAN)
+        state2 = HoundsState(rows=8, cols=7, grid=grid2, dog_pos=(3, 2), stable=True)
+        self.assertIsNone(brain._overhead_threat(state2, 3, 2))
+        action = brain.decide(state2)
+        self.assertEqual(action.kind, 'dig_down')
+        self.assertEqual(action.reason, 'hit_spartan')
+
+    # ------------------------------------------------------------ H8
+    def _unstable_grid(self) -> list[list[int]]:
+        grid = make_grid(8, 7, default=int(HoundCell.HARD))
+        grid[1][2] = int(HoundCell.HARD)        # 头顶硬块（不是威胁）
+        grid[1][1] = int(HoundCell.EMPTY)
+        grid[1][3] = int(HoundCell.EMPTY)
+        grid[2][1] = int(HoundCell.EMPTY)       # 左邻可走
+        grid[2][2] = int(HoundCell.EMPTY)       # 狗
+        grid[2][3] = int(HoundCell.EMPTY)       # 右邻可走
+        grid[3][2] = int(HoundCell.HARD)        # 下方不通
+        return grid
+
+    def test_h8_unstable_dir_locked_against_opposite_resume(self) -> None:
+        grid = self._unstable_grid()
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False)
+        brain.note_action(HoundsAction('move_left', 'x'))
+        first = brain.decide(state)
+        self.assertEqual(first.kind, 'move_left')
+        self.assertEqual(first.reason, 'unstable_move')
+        # 紧接着 _resume_action 被改成反向（视觉抖动）：0.25s 内 / 未位移 1 格 → 仍保持左
+        brain.note_action(HoundsAction('move_right', 'x'))
+        second = brain.decide(state)
+        self.assertEqual(second.kind, 'move_left')
+        self.assertEqual(second.reason, 'unstable_move')
+
+    def test_h8_unstable_dir_unlocks_after_cell_move(self) -> None:
+        grid = self._unstable_grid()
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False)
+        brain.note_action(HoundsAction('move_left', 'x'))
+        self.assertEqual(brain.decide(state).kind, 'move_left')
+        brain.note_action(HoundsAction('move_right', 'x'))
+        state2 = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 1), stable=False)
+        self.assertEqual(brain.decide(state2).kind, 'move_right')
+
+    def test_h8_unstable_dir_unlocks_after_hold_time(self) -> None:
+        from unittest import mock
+        import arcade_ace.games.hounds_brain as hb
+        grid = self._unstable_grid()
+        brain = HoundsBrain('depth')
+        state = HoundsState(rows=8, cols=7, grid=grid, dog_pos=(2, 2), stable=False)
+        with mock.patch.object(hb.time, 'monotonic', return_value=500.0):
+            brain.note_action(HoundsAction('move_left', 'x'))
+            self.assertEqual(brain.decide(state).kind, 'move_left')
+            brain.note_action(HoundsAction('move_right', 'x'))
+            self.assertEqual(brain.decide(state).kind, 'move_left')   # 同一时刻：仍锁左
+        with mock.patch.object(hb.time, 'monotonic', return_value=500.0 + hb.UNSTABLE_DIR_MIN_HOLD_S + 0.02):
+            self.assertEqual(brain.decide(state).kind, 'move_right')  # 过了 0.25s：解锁换向
+
+    # ------------------------------------------------------------ H9
+    def test_h9_hanging_block_dead_code_removed(self) -> None:
+        self.assertFalse(hasattr(HoundsBrain, '_has_hanging_block'))
+        src = (HoundsBrain._open_overhead.__doc__ or '')
+        self.assertIn('全空', src)   # _open_overhead 降级保留
 
 
 if __name__ == '__main__':

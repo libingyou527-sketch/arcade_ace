@@ -72,7 +72,12 @@ STUCK_FRAMES = 22
 # 兜底跳的最小间隔：连跳 30 秒毫无收益（真机 21:26:53-21:27:28 刷了 29 次 stuck/breakout jump）
 STUCK_JUMP_MIN_INTERVAL_S = 1.2
 # 头顶悬空块的空隙 ≤ 这个值时，连斯巴达连击也要先躲（砸下来就是掉血，连击可以之后重打）
-OVERHEAD_URGENT_GAP = 1
+# 0.3.9 H5：1 → 0 —— 正上方「紧贴块」（gap==0）才是最高优先级威胁（真机三命都是头顶紧贴块仍原地挖）。
+OVERHEAD_URGENT_GAP = 0
+# 0.3.9 H6：「挖了就撤」—— 本列上方有可落块且刚在本列 dig/break 后，这么久之内必须离开本列，否则强制 dodge_drop。
+OVERHEAD_FALL_DELAY_S = 0.45
+# 0.3.9 H8：不稳定帧（方块下落动画）同方向最小保持时长；或狗位移满 1 格后才允许换向
+UNSTABLE_DIR_MIN_HOLD_S = 0.25
 
 
 def is_soft(cell: int) -> bool:
@@ -171,6 +176,13 @@ class HoundsBrain:
         self._breakout_flip: int = 0
         # 上一次「已实际发出」的跳的时刻（兜底跳限频，B5）
         self._last_jump_at: float = -1e9
+        # 0.3.9 H6：「挖了就撤」记账 —— 最近一次 dig/break 的时刻与狗当时所在列（本列上方有可落块 → 0.45s 内必须撤离）
+        self._dig_evac_until: float = -1e9
+        self._dig_evac_col: int | None = None
+        # 0.3.9 H8：不稳定帧方向锁定 —— 记住最近一次在 unstable 帧发出的横向方向 / 起始时刻 / 起始格
+        self._unstable_dir: int = 0
+        self._unstable_dir_at: float = -1e9
+        self._unstable_dir_cell: tuple[int, int] | None = None
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -232,9 +244,16 @@ class HoundsBrain:
         # ★ 头顶掉落响应（最高战术优先级，稳定帧里第一个看）：
         #   先「躲」——横移到没有悬空威胁的列（走进去 / 侧挖进去都算）；
         #   躲不了再「闪」——向下闪一格（drop / dig_down）→ 跳。
-        #   正在打斯巴达 5 连击、且落块还有 2 格以上距离时，连击优先（中途撤了连击清零白打）；
-        #   空隙 ≤1 格就是马上砸到，连击也得先让路。
+        #   0.3.9 H5：_overhead_threat 改 gap >= 0（正上方紧贴块 = 最高优先级威胁）；删掉「有盾 +0.9/+1.8」；
+        #   目标列上方检查 tgap >= 0；gap==0 时斯巴达 combo 让路；gap==0 逃命只允许走空格或 cost==1 的侧挖。
+        #   0.3.9 H6：「挖了就撤」——刚在本列 dig/break 且本列上方有可落块 → 0.45s 内必须离开本列。
         threat = self._overhead_threat(state, r, c)
+        evac = self._dig_evacuate_due(state, r, c, threat)
+        if evac is not None:
+            resp = self._respond_overhead(state, r, c, evac)
+            if resp is not None and resp.kind != 'wait':
+                self._remember_lateral(resp)
+                return resp
         if threat is not None and (combo is None or threat[0] <= OVERHEAD_URGENT_GAP):
             resp = self._respond_overhead(state, r, c, threat)
             if resp is not None:
@@ -289,24 +308,35 @@ class HoundsBrain:
 
     # ------------------------------------------------------------ 不稳定帧
     def _decide_unstable(self, state: HoundsState, r: int, c: int) -> HoundsAction:
-        """方块下落动画期间：绝不原地干等（会被天花板掉块连续砸中），保持推进。"""
+        """方块下落动画期间：绝不原地干等（会被天花板掉块连续砸中），保持推进。
+
+        0.3.9 H5：先判头顶威胁（gap==0 紧贴块时连不稳定帧的斯巴达连击也得让路，先去躲）。
+        """
         rows, cols, grid = state.rows, state.cols, state.grid
         below = self._cell_type(grid, rows, cols, r + 1, c)
+        threat = self._overhead_threat(state, r, c)
+        urgent_threat = threat is not None and threat[0] <= OVERHEAD_URGENT_GAP
+        evac = self._dig_evacuate_due(state, r, c, threat)
+        if evac is not None:
+            # H6：挖了就撤（不稳定帧同样生效；gap==0 时逃命只允许走空格或 cost==1 的侧挖）
+            resp = self._respond_overhead(state, r, c, evac)
+            if resp is not None and resp.kind != 'wait':
+                self._remember_lateral(resp)
+                return resp
 
-        # 1) 斯巴达连击绝不能空拍（规则是「连续吸取 5 次」，空一拍就清零）
+        # 1) 斯巴达连击绝不能空拍（规则是「连续吸取 5 次」，空一拍就清零）——0.3.9 H5：gap==0 时让路
         combo = self._spartan_combo_action(state, r, c)
-        if combo is not None:
+        if combo is not None and not urgent_threat:
             self._prev_move_dir = 0
             return HoundsAction(combo.kind, 'unstable_spartan')
-        if (r + 1 < rows and int(below) == int(HoundCell.SPARTAN)
+        if (not urgent_threat and r + 1 < rows and int(below) == int(HoundCell.SPARTAN)
                 and (r + 1, c) not in self._exhausted and (r + 1, c) not in self._invincible):
             self._prev_move_dir = 0
             self._spartan_hit_count(r + 1, c)
             return HoundsAction('dig_down', 'unstable_spartan')
 
         # 2) 头顶正有块砸下来：不稳定帧里先躲（能横移就横移、能向下闪就闪）
-        threat = self._overhead_threat(state, r, c)
-        if threat is not None and (combo is None or threat[0] <= OVERHEAD_URGENT_GAP):
+        if threat is not None and (combo is None or urgent_threat):
             resp = self._respond_overhead(state, r, c, threat)
             if resp is not None and resp.kind != 'wait':
                 self._remember_lateral(resp)
@@ -319,14 +349,29 @@ class HoundsBrain:
             return HoundsAction('drop', 'unstable_drop')
 
         # 4) 续行：沿用上一个已执行过的横移/侧挖（目标还成立才续）
+        #    0.3.9 H8：unstable 帧不换向 —— 沿用 _resume_action 方向；同方向最小保持 ≥ UNSTABLE_DIR_MIN_HOLD_S
+        #    或狗位移满 1 格才允许换向（否则视觉抖动会让狗在相邻两列间反复横跳挨砸）。
         ra = self._resume_action
-        if ra is not None and ra.kind in ('move_left', 'move_right', 'dig_left', 'dig_right'):
-            nc = c - 1 if ra.kind in ('move_left', 'dig_left') else c + 1
+        locked = self._unstable_dir_locked(r, c)
+        want = locked
+        if want == 0 and ra is not None and ra.kind in ('move_left', 'move_right', 'dig_left', 'dig_right'):
+            want = -1 if ra.kind in ('move_left', 'dig_left') else 1
+        if want != 0:
+            nc = c + want
             if 0 <= nc < cols:
                 side_cell = int(grid[r][nc])
-                side_ok = is_walkable(side_cell) or self._dig_cost(state, (r, nc), side_cell) > 0
-                if side_ok:
-                    return HoundsAction(ra.kind, 'unstable_move')
+                if is_walkable(side_cell) or self._dig_cost(state, (r, nc), side_cell) > 0:
+                    self._note_unstable_dir(want, r, c)
+                    if ra is not None and ra.kind in ('move_left', 'move_right', 'dig_left', 'dig_right'):
+                        ra_dir = -1 if ra.kind in ('move_left', 'dig_left') else 1
+                        if ra_dir == want:
+                            return HoundsAction(ra.kind, 'unstable_move')
+                    if is_walkable(side_cell):
+                        return HoundsAction('move_left' if want < 0 else 'move_right', 'unstable_move')
+                    return HoundsAction('dig_left' if want < 0 else 'dig_right', 'unstable_move')
+                if locked != 0:
+                    # 锁定方向走不通：宁可不换向（交给下面的 dig_up / wait），也不在 0.25s 内反向打脸
+                    pass
 
         # 5) 下落动画期间连「下 / 横」都不通：先吸碎头顶那块（只吸真能挖穿的，无敌块不管）
         if r - 1 >= 0:
@@ -338,21 +383,40 @@ class HoundsBrain:
 
     # ------------------------------------------------------------ 头顶掉落
     def _overhead_threat(self, state: HoundsState, r: int, c: int) -> tuple[int, int] | None:
-        """狗所在列正上方是否有「悬空可掉落块」：返回 (gap, cell)；无威胁返回 None。
+        """狗所在列正上方是否有「悬空/紧贴可掉落块」：返回 (gap, cell)；无威胁返回 None。
 
-        gap = 狗与上方最近实体块之间的空格数（≥1 才会掉下来砸狗）。可掉落块 = 软块 / 斯巴达块
+        gap = 狗与上方最近实体块之间的空格数。0.3.9 H5：**gap >= 0 都算威胁** —— gap==0 是正上方
+        紧贴块（真机三命都是头顶紧贴块仍原地挖，0.4~1.0s 后被砸中）。可掉落块 = 软块 / 斯巴达块
         （硬块、百层石块、无敌块不会掉落；宝石/花纹块不算）。
+        每次都用**当前帧** grid 现算（滚屏移入新行后直接按新行重算，不拿滚屏前的 gap）。
         """
         gap, cell = self._gap_above(state.grid, r, c)
-        if gap >= 1 and (is_soft(cell) or int(cell) == int(HoundCell.SPARTAN)):
+        if gap >= 0 and (is_soft(cell) or int(cell) == int(HoundCell.SPARTAN)):
             return gap, cell
         return None
+
+    def _dig_evacuate_due(self, state: HoundsState, r: int, c: int,
+                          threat: tuple[int, int] | None) -> tuple[int, int] | None:
+        """0.3.9 H6「挖了就撤」：本列上方有可落块且刚在本列 dig/break → OVERHEAD_FALL_DELAY_S 内必须离开本列。
+
+        计时由 `note_dig_executed` 打点（操作层确实发出 dig 时）；狗一旦离开那一列（c != 挖掘列）即达标。
+        threat 由调用方用当前帧 grid 现算（滚屏换行后同样生效，不会拿旧 grid 判 gap）。
+        """
+        if threat is None or self._dig_evac_col is None:
+            return None
+        if time.monotonic() > self._dig_evac_until:
+            return None
+        if self._dig_evac_col != c:
+            return None   # 已经离开挖掘时那一列 → 撤离完成
+        return threat
 
     def _respond_overhead(self, state: HoundsState, r: int, c: int,
                           threat: tuple[int, int] | None) -> HoundsAction | None:
         """头顶落块响应：① 先横向「躲」；② 躲不了（左右都无路）再「闪」。
 
         threat=None 表示「没有悬空块、只是上空全开想找个有盖的列」（停滞兜底调用）。
+        0.3.9 H5：目标列上方检查 tgap >= 0；删掉「有盾 +0.9/+1.8」（上方压着块不是安全，是风险）；
+        gap==0（紧贴）时逃命只允许走到空格或 cost==1 的侧挖，不允许原地继续挖（_flash_escape 禁 dig_down）。
         """
         rows, cols, grid = state.rows, state.cols, state.grid
         gap = threat[0] if threat is not None else 3
@@ -361,9 +425,9 @@ class HoundsBrain:
             nc = c + step
             if nc < 0 or nc >= cols:
                 continue
-            # 目标列自己也得安全：上方不能同样悬着可掉落块
+            # 目标列自己也得安全：上方不能同样悬着/紧贴可掉落块（0.3.9 H5：tgap >= 0 都算）
             tgap, tcell = self._gap_above(grid, r, nc)
-            if tgap >= 1 and (is_soft(tcell) or int(tcell) == int(HoundCell.SPARTAN)):
+            if tgap >= 0 and (is_soft(tcell) or int(tcell) == int(HoundCell.SPARTAN)):
                 continue
             cell = int(grid[r][nc])
             if is_walkable(cell):
@@ -373,15 +437,11 @@ class HoundsBrain:
                 cost = self._dig_cost(state, (r, nc), cell)
                 if cost <= 0:
                     continue
-                # 空隙太小（gap≤1，马上砸到）来不及慢慢挖：只认「一下就能破」的软块/百层石块
+                # 空隙太小（gap<=1，马上砸到）来不及慢慢挖：只认「一下就能破」的软块/百层石块
                 if gap <= 1 and cost > 1:
                     continue
                 score = 2.4 - 0.2 * (cost - 1.0)
                 act = HoundsAction(dig_name, 'dodge_drop')
-            if not self._open_overhead(grid, r, nc):
-                # 上方有块压着 = 有盾：天花板掉块先砸那块，自己更安全
-                hard_cover = any(int(grid[rr][nc]) == int(HoundCell.HARD) for rr in range(0, r))
-                score += 1.8 if hard_cover else 0.9
             if self._prev_move_dir == step:
                 score += 0.35
             elif self._prev_move_dir == -step:
@@ -393,16 +453,20 @@ class HoundsBrain:
         if threat is None:
             return None
         # ② 躲不了（左右都堵死/无路可走）→「闪」：向下闪一格 → 跳
-        return self._flash_escape(state, r, c)
+        #    0.3.9 H5：gap==0 紧贴块时不允许原地 dig_down（那是「原地继续挖」），只允许落进下方空格或跳
+        return self._flash_escape(state, r, c, allow_dig=(gap > 0))
 
-    def _flash_escape(self, state: HoundsState, r: int, c: int) -> HoundsAction:
-        """横向无路可躲时的「闪」：先向下闪一格（空就落、块就挖），都不行就跳。"""
+    def _flash_escape(self, state: HoundsState, r: int, c: int, allow_dig: bool = True) -> HoundsAction:
+        """横向无路可躲时的「闪」：先向下闪一格（空就落、块就挖），都不行就跳。
+
+        0.3.9 H5：allow_dig=False（上方紧贴块 gap==0）时不做 dig_down —— 逃命只认「走到空格」或侧挖。
+        """
         rows, cols, grid = state.rows, state.cols, state.grid
         below = self._cell_type(grid, rows, cols, r + 1, c)
         if r + 1 < rows and is_walkable(int(below)):
             self._prev_move_dir = 0
             return HoundsAction('drop', 'flash_down')
-        if r + 1 < rows and self._dig_cost(state, (r + 1, c), below) > 0:
+        if allow_dig and r + 1 < rows and self._dig_cost(state, (r + 1, c), below) > 0:
             self._prev_move_dir = 0
             return HoundsAction('dig_down', 'flash_down')
         self._prev_move_dir = 0
@@ -797,6 +861,30 @@ class HoundsBrain:
         elif action.kind in ('dig_down', 'dig_up', 'drop'):
             self._prev_move_dir = 0
 
+    def _unstable_dir_locked(self, r: int, c: int) -> int:
+        """0.3.9 H8：不稳定帧方向锁。
+
+        同方向还没保持满 UNSTABLE_DIR_MIN_HOLD_S、且狗还在同一格（没位移 1 格）→ 返回锁定方向（-1/+1）；
+        否则返回 0（解锁）。狗一换格就算「位移 1 格」，立刻解锁。
+        """
+        if self._unstable_dir == 0:
+            return 0
+        if self._unstable_dir_cell != (r, c):
+            self._unstable_dir = 0
+            return 0
+        if time.monotonic() - self._unstable_dir_at >= UNSTABLE_DIR_MIN_HOLD_S:
+            self._unstable_dir = 0
+            return 0
+        return self._unstable_dir
+
+    def _note_unstable_dir(self, direction: int, r: int, c: int) -> None:
+        """0.3.9 H8：记录不稳定帧刚刚选择的横向方向（同向同格不重置计时；换向或换格重新起算）。"""
+        if direction == self._unstable_dir and self._unstable_dir_cell == (r, c):
+            return
+        self._unstable_dir = direction
+        self._unstable_dir_at = time.monotonic()
+        self._unstable_dir_cell = (r, c)
+
     def _spartan_hit_count(self, r: int, c: int) -> int:
         if self._spartan_pos == (r, c):
             return self._spartan_hits
@@ -829,6 +917,9 @@ class HoundsBrain:
         """
         if cell_type is None:
             cell_type = int(HoundCell.SPARTAN)
+        # 0.3.9 H6：「挖了就撤」打点 —— 记下挖掘时刻与狗当时所在列（本列上方有可落块 → 0.45s 内必须离开本列）
+        self._dig_evac_until = time.monotonic() + OVERHEAD_FALL_DELAY_S
+        self._dig_evac_col = self._last_dog_cell[1] if self._last_dog_cell is not None else None
         if int(cell_type) == int(HoundCell.SPARTAN):
             if self._spartan_pos == (r, c):
                 self._spartan_hits += 1
@@ -862,14 +953,6 @@ class HoundsBrain:
         if r < 0 or r >= rows or c < 0 or c >= cols:
             return int(HoundCell.HARD)
         return int(grid[r][c])
-
-    @staticmethod
-    def _has_hanging_block(grid: list[list[int]], r: int, c: int) -> bool:
-        """头顶 3 格内是否存在可下落砸伤狗的普通灵魂块（固定花纹/石块不会掉落）。"""
-        for rr in range(max(0, r - 3), r):
-            if is_soft(int(grid[rr][c])):
-                return True
-        return False
 
     @staticmethod
     def _open_overhead(grid: list[list[int]], r: int, c: int) -> bool:

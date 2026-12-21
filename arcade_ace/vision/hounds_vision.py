@@ -125,7 +125,8 @@ def parse_hounds_hud(words: list[tuple[str, float, float]]) -> HoundsHud:
             if 0 <= val <= 150:
                 hud.energy = float(val)
             used.add(i)
-        elif ('命' in t or '×' in t or 'x' in low) and 1 <= val <= 9:
+        elif ('命' in t or '×' in t or 'x' in low or '✕' in t or '✖' in t) and 0 <= val <= 9:
+            # 0.3.9 H7：生命允许 0（×0）—— 第三次掉命 HUD 显示 ×0 时才能落盘 ring 并进结算
             hud.lives = val
             used.add(i)
 
@@ -144,7 +145,10 @@ def parse_hounds_hud(words: list[tuple[str, float, float]]) -> HoundsHud:
         if i in used or entries[i][3] is None:
             continue
         val = entries[i][3]
-        if hud.lives is None and val is not None and 1 <= val <= 9:
+        tok = entries[i][0]
+        lives_like = ('命' in tok or '×' in tok or '✕' in tok or '✖' in tok or 'x' in tok.lower())
+        # 0.3.9 H7：1..9 任意数字词仍可兜底成命数；0 只认带「命 / × / x」符号的词（防止把能量 0 当命数）
+        if hud.lives is None and val is not None and (1 <= val <= 9 or (val == 0 and lives_like)):
             hud.lives = val
             used.add(i)
             break

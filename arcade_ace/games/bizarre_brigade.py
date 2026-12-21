@@ -1,4 +1,14 @@
-"""怪奇旅伴操作：阶段识别（选人/战斗/商店/结算）+ 走位风筝 + 商店 Planner。"""
+"""怪奇旅伴操作：阶段识别（选人/战斗/商店/结算）+ 走位风筝 + 商店 Planner。
+
+0.3.9 B1–B4（选人改键盘两段式确认）：
+- B1 `_handle_select` 不再鼠标点角色名/按钮：WASD 短按（`driver.tap`，按住 50ms）移动光标 + J 确认；
+- B2 两段式确认：第一次 J = 使用角色（`_char_selected=True`，日志「按 J 使用探梦者『xxx』」）；
+  第二次 J = 开始战斗；每步间隔 ≥ `BRIGADE_SELECT_STEP_INTERVAL_S`（0.55s）且每 tick 重新 OCR 阶段；
+- B3 `_classify` 的 shop 判定收紧：必须看到「购买/买入」（或「金币」且无「波」）；「按[J]键继续」不算 shop，
+  商店离开按钮也用 `find_leave_pos` 显式排除「按[J]键继续」这类提示词；
+- B4 指定 `config.brigade_character` 时：OCR 角色名坐标 → 选人网格 (row,col) → 从第一格 WASD 走过去再 J；
+  找不到则默认第一格直接 J，不卡死。
+"""
 
 from __future__ import annotations
 
@@ -12,9 +22,11 @@ from one_dragon.utils.log_utils import log
 
 from .. import const
 from ..core.frame_reader import save_debug_frame
+from ..data import palette
 from ..vision.brigade_vision import BrigadeVision
 from .base import BaseArcadeGameOp, find_word_pos, ocr_words_with_pos, parse_score_text
 from .brigade_brain import BrigadeBattleState, BrigadeBrain, ShopItem, ShopPlanner, ShopState
+from .brigade_select import classify_select_words, find_leave_pos, plan_select
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -55,6 +67,12 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
         self._last_click_at: float = -1e9
         self._idle_since: float = 0.0
         self._debug_saved: bool = False
+        # 0.3.9 B1/B2/B4：选人阶段状态（本轮选人 session 的状态，离开非战斗阶段时由 _enter_phase 清零）
+        self._select_planned: bool = False
+        self._select_plan: list[str] = []
+        self._select_label: str = ''
+        self._select_name: str = ''
+        self._start_pressed_at: float = -1e9
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -148,7 +166,7 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
 
         phase = self._phase
         if phase == 'select':
-            self._handle_select(words, now)
+            self._handle_select(words, screen, now)
             return None
         if phase == 'shop':
             self._handle_shop(words, screen, now)
@@ -167,7 +185,13 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
         if phase != 'battle':
             self.driver.release_all()
             self._bought_sig.clear()
+            # 0.3.9 B2：选人 session 重新开始（两段式确认从第 1 段重来）
             self._char_selected = False
+            self._select_planned = False
+            self._select_plan = []
+            self._select_label = ''
+            self._select_name = ''
+            self._start_pressed_at = -1e9
         if phase == 'shop':
             self._refresh_count = 0
             self._last_click_at = -1e9
@@ -181,30 +205,58 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
                         self._wave = max(self._wave, val)
                     break
 
-    def _handle_select(self, words: list[tuple[str, float, float]], now: float) -> None:
-        if now - self._last_click_at < 0.8:
+    def _confirm_key(self) -> str:
+        return str(getattr(self.config, 'key_confirm', '') or '').strip() or palette.BRIGADE_CONFIRM_KEY
+
+    def _handle_select(self, words: list[tuple[str, float, float]], screen: Any, now: float) -> None:
+        """0.3.9 B1/B2/B4：WASD 短按移动光标 + J 两段式确认（每步间隔 ≥0.55s，words 每次都是新 OCR）。"""
+        step_s = float(palette.BRIGADE_SELECT_STEP_INTERVAL_S)
+        if now - self._last_click_at < step_s:
             return
-        char = str(getattr(self.config, 'brigade_character', '') or '').strip()
-        if char and not self._char_selected:
-            hit = find_word_pos(words, (char,))
-            if hit is not None:
-                self._click(hit[1], hit[2])
+        km = self.key_map()
+        confirm_key = self._confirm_key()
+
+        if not self._char_selected:
+            # ---- 第 1 段：先把光标走到目标角色格（或默认第一格），再按 J「使用角色」
+            if not self._select_planned:
+                h, w = (screen.shape[:2] if screen is not None and getattr(screen, 'ndim', 2) >= 2
+                        else (1080, 1920))
+                char = str(getattr(self.config, 'brigade_character', '') or '').strip()
+                plan = plan_select(char, words, int(w), int(h))
+                self._select_plan = list(plan.moves)
+                self._select_label = plan.label
+                self._select_name = char if (char and plan.found) else '第一格默认'
+                self._select_planned = True
+                log.info('怪奇旅伴：选人规划 %s（总步数=%d）', plan.label, len(plan.moves))
+            if self._select_plan:
+                direction = self._select_plan.pop(0)
+                key = km.get(direction)
+                if key:
+                    self.driver.tap(key)      # 短按（50ms），不是长按
                 self._last_click_at = now
-                self._char_selected = True
-                log.info('怪奇旅伴：点击探梦者「%s」', hit[0])
+                log.info('怪奇旅伴：选人 WASD 短按 %s（剩余 %d 步）', direction.upper(), len(self._select_plan))
                 return
-        confirm = find_word_pos(words, ('确定', '开始游戏', '准备出发', '出发'))
-        if confirm is not None and (self._char_selected or not char):
-            self._click(confirm[1], confirm[2])
+            self._char_selected = True
             self._last_click_at = now
-            log.info('怪奇旅伴：点击「%s」开始战斗', confirm[0])
+            self.driver.tap(confirm_key)
+            log.info('怪奇旅伴：按 J 使用探梦者『%s』（键=%s %s）', self._select_name, confirm_key, self._select_label)
+            return
+
+        # ---- 第 2 段：再按一次 J 开始战斗（按过之后等 BRIGADE_SELECT_START_RETRY_S 再允许补按）
+        if now - self._start_pressed_at < float(palette.BRIGADE_SELECT_START_RETRY_S):
+            return
+        self._start_pressed_at = now
+        self._last_click_at = now
+        self.driver.tap(confirm_key)
+        log.info('怪奇旅伴：按 J 开始战斗（第 2 段确认）')
 
     def _handle_shop(self, words: list[tuple[str, float, float]], screen: Any, now: float) -> None:
         if now - self._last_click_at < _CLICK_COOLDOWN_S:
             return
         h, w = screen.shape[:2]
         coins = self._parse_coins(words, w, h)
-        leave_pos = find_word_pos(words, ('下一波', '继续', '出发', '跳过', '离开'))
+        # 0.3.9 B3：「按[J]键继续」这类含「键/[/]/按」的提示词显式排除，不能当商店离开按钮
+        leave_pos = find_leave_pos(words)
 
         if coins is None:
             # 读不到金币：只按「离开」按钮推进，避免误买
@@ -343,13 +395,5 @@ class BizarreBrigadeOp(BaseArcadeGameOp):
 
     @staticmethod
     def _classify(words: list[tuple[str, float, float]]) -> str | None:
-        joined = '|'.join(t for t, _, _ in words)
-        if any(k in joined for k in ('挑战失败', '通关', '结算', '本局结束', '游戏结束')):
-            return 'result'
-        if any(k in joined for k in ('购买', '买入', '刷新')):
-            return 'shop'
-        if any(k in joined for k in ('探梦者', '选择角色', '选择探梦', '准备出发')):
-            return 'select'
-        if '波' in joined:
-            return 'battle'
-        return None
+        """0.3.9 B3：阶段归类收紧（委托 brigade_select.classify_select_words）。"""
+        return classify_select_words(words)

@@ -249,6 +249,23 @@ class BaseArcadeGameOp(ZOperation):
         if key:
             self.driver.tap(key)
 
+    def hold_dir(self, direction_name: str) -> bool:
+        """0.3.9 M7：按住方向键不松（key_down），直到 release_dir / release_all / finish。
+
+        真机验证：25马赫小车移动必须长按 a/d，单点几乎不动。返回是否成功按下。
+        """
+        key = self.key_map().get(direction_name)
+        if not key:
+            return False
+        self.driver.key_down(key)
+        return self.driver.is_down(key)
+
+    def release_dir(self, direction_name: str) -> None:
+        """0.3.9 M7：松开 hold_dir 按住的方向键（key_up）。"""
+        key = self.key_map().get(direction_name)
+        if key:
+            self.driver.key_up(key)
+
     def after_operation_done(self, result: Any) -> None:
         """操作无论成功失败：强制释放按键并恢复输入模式，杜绝卡键。"""
         try:

@@ -53,6 +53,11 @@ CELL_FAST_MAX_RATIO = 0.95
 STALE_MIN_S = 0.35
 STALE_CELL_RATIO = 2.2
 
+# 0.3.9 S9：头龄（距最近一次「蛇头换格被接受」的秒数）超过 max(STALL_MIN_S, STALL_CELL_RATIO×cell_dt)
+# → 视为门控卡死/寻回（真机 12-21 09:09 局：最后 2.5s 门控停在 (6,3) 一个格都没推进，操作层却以为还同步）。
+STALL_MIN_S = 0.6
+STALL_CELL_RATIO = 3.0
+
 
 def cell_period_sample(dist: int, dt: float, same_regime: bool, *,
                        synced: bool = True, fast: bool = False) -> float | None:
@@ -120,6 +125,13 @@ class SnakeTracker:
         self._stale: bool = False
         self.stale_rejects: int = 0        # 同格冻结拒收次数（诊断）
         self.stale_dir_grace: int = 0      # 方向变化宽限次数（诊断）
+        # 0.3.9 S8：被 FOOD/POWER/SOLID 过滤掉的头（rejected_head）走同一 pending 机制
+        self._rej_pending_head: tuple[int, int] | None = None
+        self._rej_pending_n: int = 0
+        self._rej_pending_at: float = 0.0
+        self.rejected_resyncs: int = 0     # 被拒头连续 2 帧互相连续 → 硬同步次数（诊断）
+        # 0.3.9 S9：头龄（最近一次蛇头换格被接受的时刻）
+        self.last_step_at: float = 0.0
 
     # ------------------------------------------------------------ 状态
     def reset(self) -> None:
@@ -142,6 +154,11 @@ class SnakeTracker:
         self._stale = False
         self.stale_rejects = 0
         self.stale_dir_grace = 0
+        self._rej_pending_head = None
+        self._rej_pending_n = 0
+        self._rej_pending_at = 0.0
+        self.rejected_resyncs = 0
+        self.last_step_at = 0.0
 
     def set_bounds(self, rows: int, cols: int) -> None:
         self._rows = int(rows)
@@ -184,6 +201,18 @@ class SnakeTracker:
         """0.3.8 S1：本帧是否因「同格同向冻结超时」被拒收（stale）。"""
         return self._stale
 
+    def head_age(self, now: float) -> float:
+        """0.3.9 S9：头龄 = 距最近一次「蛇头换格被接受」的秒数（未同步/尚无换格 → 0）。"""
+        if self._head is None or self.last_step_at <= 0:
+            return 0.0
+        return max(0.0, float(now) - self.last_step_at)
+
+    def stalled(self, now: float) -> bool:
+        """0.3.9 S9：头龄 > max(STALL_MIN_S, STALL_CELL_RATIO×cell_dt) → 强制进寻回模式。"""
+        if self._head is None or self.last_step_at <= 0:
+            return False
+        return (float(now) - self.last_step_at) > max(STALL_MIN_S, STALL_CELL_RATIO * self._cell_dt)
+
     @property
     def mismatch_target(self) -> tuple[int, int] | None:
         return self._mismatch_target
@@ -218,20 +247,72 @@ class SnakeTracker:
         self._pending_n = 0
         self._pending_at = 0.0
 
+    def _clear_rej_pending(self) -> None:
+        self._rej_pending_head = None
+        self._rej_pending_n = 0
+        self._rej_pending_at = 0.0
+
+    def _update_rejected(self, rhead: tuple[int, int], direction: int | None,
+                         body: list[tuple[int, int]] | None, now: float) -> bool:
+        """0.3.9 S8：被 FOOD/POWER/SOLID 过滤掉的「被拒头」也走 pending 机制。
+
+        与正常矛盾观测同一判据：连续 RESYNC_CONFIRM_FRAMES 帧互相连续（曼哈顿 ≤MAX_STEP_CELLS、
+        间隔 ≤RESYNC_GAP_S）→ 硬同步。单帧闪现（食物高光/敌蛇白眼）凑不出连续两帧 → 不会误同步；
+        同格自锁（被拒头 == 门控当前格）直接清零，避免 FOOD 格假头把自己锁死。
+        """
+        if not self.in_bounds(rhead):
+            self._clear_rej_pending()
+            return False
+        if self._head is not None and rhead == self._head:
+            self._clear_rej_pending()
+            return False
+        step = (abs(rhead[0] - self._rej_pending_head[0]) + abs(rhead[1] - self._rej_pending_head[1])
+                if self._rej_pending_head is not None else 0)
+        # 「互相连续」必须是真的在走（1..MAX_STEP_CELLS 格）：原地重复的静态假头（食物高光/定格敌蛇）不算
+        consecutive = (self._rej_pending_head is not None
+                       and 1 <= step <= MAX_STEP_CELLS
+                       and (now - self._rej_pending_at) <= RESYNC_GAP_S)
+        self._rej_pending_n = (self._rej_pending_n + 1) if consecutive else 1
+        prev_pending = self._rej_pending_head if consecutive else None
+        self._rej_pending_head = rhead
+        self._rej_pending_at = now
+        if self._rej_pending_n >= RESYNC_CONFIRM_FRAMES:
+            # 被拒头的视觉蛇身多半只有 [头]（头格不是橙色）→ 用旧蛇身把新头接上去，别把长度塌成 1
+            use_body = body
+            if (not use_body or len(use_body) < 2) and self._body:
+                use_body = [rhead] + [c for c in self._body if c != rhead][: max(0, len(self._body) - 1)]
+            self._accept(rhead, direction, use_body, now, prefer_vision=True, pending_prev=prev_pending)
+            self.resyncs += 1
+            self.rejected_resyncs += 1
+            self._last_update_had_head = True
+            self._synced = True
+            self._mismatch_target = None
+            self._clear_pending()
+            self._clear_rej_pending()
+            return True
+        self.rejects += 1
+        return False
+
     def update(self, head: tuple[int, int] | None, direction: int | None,
                body: list[tuple[int, int]] | None, now: float, cell_dt: float,
-               in_play: bool = True) -> bool:
+               in_play: bool = True, rejected_head: tuple[int, int] | None = None) -> bool:
         """喂一帧视觉观测；返回本帧观测是否与门控状态一致（synced）。
 
         0.3.8 S1：新增 `in_play`（只在比赛进行中才累计 stale；暂停/倒计时/结算帧不计）与
         「同格同向持续超阈值 → stale 拒收」；同格但方向变化给 1 帧宽限。
+        0.3.9 S8：新增 `rejected_head`——被 FOOD/POWER/SOLID 标签过滤掉的原始视觉头；head 为 None 时
+        也走同一 pending 机制（连续 2 帧互相连续 → 硬同步）。
         """
         self._cell_dt = max(0.04, float(cell_dt or 0.10))
         self._stale = False
         if head is None:
             self._last_update_had_head = False
             self._synced = False
+            if rejected_head is not None and in_play:
+                return self._update_rejected(rejected_head, direction, body, now)
+            self._clear_rej_pending()
             return False
+        self._clear_rej_pending()
         self._last_update_had_head = True
         if not self.in_bounds(head):
             self._synced = False
@@ -338,3 +419,4 @@ class SnakeTracker:
         self._last_obs_dir = vis_dir
         self._stale = False
         self._synced = True
+        self.last_step_at = now        # 0.3.9 S9：头龄计时起点（同格接受不刷新）
