@@ -171,7 +171,26 @@ class Mach25Vision:
             mask = in_hsv_range(hsv, palette.MACH25_CAR_FLAME_HSV)
             n = int(np.count_nonzero(mask))
             lo, hi = car_anchor_px_bounds(w, h)
-            if n < lo or n > hi:
+            if n < lo:
+                # 0.3.9 M28：变道倾斜帧蓝焰只剩细竖条（实测 14~20px）。只在上次车锚附近 ±0.09 内采信，
+                # 远离车身的蓝色怀表/装饰不满足连续性，仍会被拒。
+                scale = float(w * h) / float(_REF_AREA)
+                tilt_lo = max(4, int(round(palette.MACH25_CAR_ANCHOR_MIN_PX_TILT * scale)))
+                if n < tilt_lo:
+                    return False
+                ys, xs = np.nonzero(mask)
+                cx = (float(xs.mean()) + x1) / float(w)
+                cy = (float(ys.mean()) + y1) / float(h)
+                ylo, yhi = palette.MACH25_CAR_ANCHOR_Y_RANGE
+                if not (ylo <= cy <= yhi):
+                    return False
+                if abs(cx - self._car_x) > palette.MACH25_CAR_ANCHOR_TILT_STEP:
+                    return False
+                self._car_x = cx
+                self._car_cand = cx
+                self._car_cand_n = 1
+                return True
+            if n > hi:
                 return False
             ys, xs = np.nonzero(mask)
             cx = (float(xs.mean()) + x1) / float(w)

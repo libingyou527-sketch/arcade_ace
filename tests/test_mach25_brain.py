@@ -14,6 +14,23 @@ from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, Tra
 
 class TestMach25Brain(unittest.TestCase):
 
+    def test_safety_dodge_tie_prefers_center_over_edge(self) -> None:
+        # 0.3.9 M29：21:43 局车在 -0.89 道、左右邻道窗口威胁并列 0（0 道近锥 y=0.56 未进换道窗口），
+        # 旧排序取较小车道号 → 往左 -2 道（边锥隐藏）撞死；现在并列/接近时优先靠中间的 0 道（向右）
+        hz = [Hazard(lane=2.1, y=0.65), Hazard(lane=-1.0, y=0.60),
+              Hazard(lane=0.0, y=0.56), Hazard(lane=0.9, y=0.46)]
+        self.assertEqual(Mach25Brain.safety_dodge_steer(-0.89, hz, -2, 2), 1)   # +1 = 向右回 0 道
+
+    def test_safety_dodge_near_tie_prefers_center(self) -> None:
+        hz = [Hazard(lane=0.39, y=0.74), Hazard(lane=0.81, y=0.78), Hazard(lane=1.71, y=0.73)]
+        # 本道 0.81 道已有 y=0.78 贴脸锥；左邻 0 道威胁 0.74、右邻 2 道威胁 0.73：差 0.01 小于边沿罚分 0.04
+        # → 优先 0 道（向左），而不是被旧「威胁小 0.01」带去 2 道边线
+        self.assertEqual(Mach25Brain.safety_dodge_steer(0.81, hz, -2, 2), -1)
+
+    def test_safety_dodge_far_threat_only_ignored(self) -> None:
+        hz = [Hazard(lane=-1.0, y=0.50)]
+        self.assertEqual(Mach25Brain.safety_dodge_steer(-0.89, hz, -2, 2), 0)
+
     def test_lane_bounds(self) -> None:
         self.assertEqual(Mach25Brain.lane_bounds(5), (-2, 2))
         self.assertEqual(Mach25Brain.lane_bounds(4), (-2, 1))

@@ -66,6 +66,29 @@ class TestCarAnchorPxBounds(unittest.TestCase):
         self.assertGreater(hi, lo)
 
 
+class TestMach25AnchorTilt(unittest.TestCase):
+
+    def test_low_pixel_tilt_flame_tracks_near_last_anchor(self) -> None:
+        # 0.3.9 M28：变道倾斜时蓝焰只剩 ~14px 竖条；距上次车锚 0.02 内应继续采信，而不是判 anchor_ok=False
+        rgb = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        x0 = int(round(0.482 * 1920)); y0 = int(0.88 * 1080)
+        rgb[y0:y0 + 16, x0:x0 + 1] = (0, 0, 255)   # 16 px 细竖条（实际倾斜帧 14~20px）
+        v = Mach25Vision()
+        v._car_x = 0.495
+        self.assertTrue(v._update_car_anchor(rgb))
+        self.assertAlmostEqual(v._car_x, 0.482, delta=0.02)
+
+    def test_low_pixel_far_blue_clock_rejected(self) -> None:
+        # 低像素兜底必须卡「距上次车锚 ≤0.09」：远处蓝色怀表/装饰 14px 不能把车锚拽走
+        rgb = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        x0 = int(round(0.300 * 1920)); y0 = int(0.88 * 1080)
+        rgb[y0:y0 + 16, x0:x0 + 1] = (0, 0, 255)
+        v = Mach25Vision()
+        v._car_x = 0.500
+        self.assertFalse(v._update_car_anchor(rgb))
+        self.assertAlmostEqual(v._car_x, 0.500, places=6)
+
+
 class TestMach25SteerConstants(unittest.TestCase):
 
     def test_hold_constants(self) -> None:

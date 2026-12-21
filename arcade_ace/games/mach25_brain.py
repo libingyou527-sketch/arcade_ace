@@ -17,6 +17,10 @@ from dataclasses import dataclass, field
 PROFILES: tuple[str, ...] = ('high_score', 'pacifist', 'first_crash', 'invincible_hunt', 'survive')
 
 HAZARD_TOLERANCE = 0.75      # 锥尖与候选车道的横向距离容差（单位：车道）
+# 0.3.9 M29：保命闪避选邻道时，候选威胁相近优先靠中间车道（每远离中心 1 道加 0.04 罚分）。
+# 21:43 局车在 -0.89 道时两邻道窗口威胁并列 0，旧排序按车道号取小直接选了左边 -2 道（撞隐藏边锥）；
+# 有并列/接近时选 0 道（中间）才有左右回旋余地，也不容易被顶到墙边。
+SAFETY_EDGE_BIAS = 0.04
 ITEM_TOLERANCE = 0.60
 SWITCH_COST = 0.35
 MARGIN_DEFAULT = 0.12
@@ -189,6 +193,36 @@ class Mach25Brain:
             if abs(h.lane - lane) < tolerance and y_lo <= h.y <= y_hi and h.y > t:
                 t = h.y
         return t
+
+    @staticmethod
+    def safety_dodge_steer(lane: float, hazards: list[Hazard], lo: int, hi: int,
+                           near_y: float = 0.55) -> int:
+        """0.3.9 M29：贴脸锥保命闪避选方向（纯函数，供操作层 _safety_steer 调用/单测）。
+
+        当前车道有 y≥near_y 的锥才闪；候选=最近整数车道 ±1 夹在 [lo,hi]；
+        排序键 = 窗口威胁 + SAFETY_EDGE_BIAS*|候选车道|（威胁并列/接近时优先靠中间，不默认撞向边道）。
+        """
+        near = [h for h in hazards if abs(h.lane - lane) < 0.6 and h.y >= near_y]
+        if not near:
+            return 0
+        cur_t = max(h.y for h in near)
+        base = max(lo, min(hi, int(round(lane))))
+        best: tuple[float, int] | None = None
+        for cand in (base - 1, base + 1):
+            if cand < lo or cand > hi:
+                continue
+            wt = Mach25Brain.window_threat(cand, hazards)
+            score = wt + SAFETY_EDGE_BIAS * abs(cand)
+            key = (score, abs(cand))
+            if best is None or key < (best[0], abs(best[1])):
+                best = (score, cand)
+        if best is None:
+            return 0
+        score, chosen = best
+        wt = score - SAFETY_EDGE_BIAS * abs(chosen)
+        if wt <= 0.0 or score < cur_t:
+            return -1 if chosen < base else 1
+        return 0
 
     # ------------------------------------------------------------ 同行锥合成行 → 5 道可达性 DP
     @staticmethod

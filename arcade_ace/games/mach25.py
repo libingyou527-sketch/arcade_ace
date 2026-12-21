@@ -57,6 +57,14 @@
   离车范围过滤同步改为 `abs(abs_lane) <= 2.8`；`play_loop` 移除 M23 的 analyze 后车道差平移；
 - M27（操作）：`MACH25_STEER_REPRESS_GAP_S=0.08` —— 任意两次按键（含 urgent 急闪覆盖冷却）之间至少留 80ms
   空档，修复松手后 2ms 同方向重按被游戏丢键（连续「按住 left 0.31s 车锚未动」）。
+
+0.3.9 M28–M29（12-21 21:42–21:43 两局 2526/2442，约 11s 撞锥；视频逐帧复核）：
+- M28（视觉/车锚）：变道倾斜帧车尾蓝焰被车身遮住，只剩 14~20px 竖条；旧下限 30px 判「没测到」，
+  按住 0.31s 全程车锚停在旧 x（日志「.570→.567 未动」），实际车已横移 1.6 道 → 闭环看不到到位、放到 MAX
+  惯性冲到 -1.8 道。新增低像素倾斜帧兜底：≥8px 且质心距上次车锚 ≤0.09 即采信（远离车身的蓝色怀表仍拒绝）。
+- M29（策略）：保命闪避候选邻道排序改为「窗口威胁 + 0.04×|候选车道|」并优先靠中间：21:43 局车在 -0.89 道
+  两邻道窗口威胁并列 0 时旧排序按车道号取小往 -2 边道躲，正撞隐藏边锥；现在并列/接近（差 <0.04）时回 0 道。
+  `_safety_steer` 逻辑抽成纯函数 `Mach25Brain.safety_dodge_steer` 便于单测。
 """
 
 from __future__ import annotations
@@ -517,26 +525,8 @@ class Mach25Op(BaseArcadeGameOp):
         """最近锥已经贴到本车道时无条件闪到相邻车道（M3：查目标邻道换道窗口；两侧都有威胁选威胁最小）。"""
         if invincible:
             return 0
-        near = [h for h in raw.hazards
-                if abs(float(h.lane) - self._lane) < 0.6 and float(h.y) >= 0.55]
-        if not near:
-            return 0
-        cur_t = max(float(h.y) for h in near)
-        # 0.3.9 M21：候选邻道用「最近整数车道 ± 1」并夹在 [lo, hi]（旧版用浮点 self._lane±1：
-        # 20:30 局 20.33s 实测 -1.01 → 左候选 -2.01 < -2 被直接跳过，只剩被锥堵住的右候选 → safety 返回 0 没躲）
-        base = max(self._lo, min(self._hi, int(round(self._lane))))
-        cands: list[tuple[float, int]] = []
-        for cand in (base - 1, base + 1):
-            if cand < self._lo or cand > self._hi:
-                continue
-            cands.append((Mach25Brain.window_threat(cand, list(raw.hazards)), cand))
-        if not cands:
-            return 0
-        cands.sort()
-        wt, lane = cands[0]
-        if wt <= 0.0 or wt < cur_t:
-            return -1 if lane < base else 1
-        return 0
+        # 0.3.9 M29：候选排序加入离中心罚分（并列威胁优先回中间车道），纯逻辑在 Mach25Brain.safety_dodge_steer
+        return Mach25Brain.safety_dodge_steer(self._lane, list(raw.hazards), self._lo, self._hi)
 
     # ------------------------------------------------------------ 诊断
     def _diagnose(self, screen: Any, raw: Any, action: Any, now: float, invincible: bool) -> None:
