@@ -7,9 +7,9 @@
 
 0.3.9 M7/M8/M9/M11：
 - M7 闭环转向：`hold_dir` 按下（key_down）→ 按住期间每帧读实测 `raw.car_x` 换算车道 → 到位（±0.35 道）或超时
-  `MACH25_STEER_HOLD_MAX_S=0.30s` 松手；松手后 0.1s 内不再发；`self._lane` 只由实测 car_x 换算（不再按指令写死），
-  锚点 fallback 时保持上次实测值；`MACH25_STEER_HOLD_S=0.20` 由 M10 标定回填（2026-12-21：200ms→0.63 道「换 1 条」，
-  150ms 不稳定、300ms 已连换 2 条）。
+  `MACH25_STEER_HOLD_MAX_S=0.30s` 松手（MAX 是防过冲兜底，闭环到位优先）；松手后 0.1s 内不再发；`self._lane` 只由实测 car_x 换算（不再按指令写死），
+  锚点 fallback 时保持上次实测值；`MACH25_STEER_HOLD_S=0.20` 由 M10 标定回填（2026-12-21：200ms→0.63/0.87/0.93/0.96 道 4/4「换 1 条」；
+  150/180ms 不稳、300ms 已连换 2 条；抖动 ±0.3 道、非单调 → 精度靠 raw.car_x 闭环，时长只做最小按住与上限兜底）。
 - M8：`vision.analyze(screen, lane=self._lane)` 只传实测车道；按住后车锚没动 → 告警「按键未生效」。
 - M9：结算得分只取「本轮得分」（`extract_round_score_from_words`），不再取 max / 最高得分。
 - M3 挂账默认关闭（`mach25_enable_m3=False`）：本版只做门禁 + 结算，M1 holdout 达标前不换道。
