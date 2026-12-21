@@ -172,8 +172,8 @@ def safety_cell_blocked(state: SnakeState, direction: int,
                         extra_blocked: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None) -> bool:
     """失步兜底用的硬判定（0.3.7 C7）：下一格是 越界/墙 / SOLID / 己身 / `extra_blocked`（如 tracked body）。
 
-    与 next_cell_blocked 的差别：**尾格也不放行**（失步时身体是否可信未知，宁严勿松），
-    并且把「门控 tracked body ∪ 本帧 vision body」都算作不可进入 —— 0.3.6 撞自己就是因为
+    与 next_cell_blocked 同口径：**尾格在 len(body)>2（这一拍会腾出）时放行**（0.3.9 S22）；
+    并且可把「门控 tracked body ∪ 本帧 vision body」都算作不可进入 —— 0.3.6 撞自己就是因为
     只看 grid（vision body）时，撞上的身体格在 grid 里是 EMPTY。
     """
     if not state.player_body:
@@ -187,7 +187,14 @@ def safety_cell_blocked(state: SnakeState, direction: int,
     if extra_blocked and (nr, nc) in extra_blocked:
         return True
     cell = int(state.grid[nr][nc])
-    return cell == int(Cell.SOLID) or cell == int(Cell.PLAYER)
+    if cell == int(Cell.PLAYER):
+        # 0.3.9 S22：与 next_cell_blocked / lookahead_blocked 同口径 —— 尾巴这一拍会腾出的格放行。
+        # 12-21 19:25 局 47.36s：前方 RIGHT 是尾格 (17,23)，旧版一刀切当堵死 → 强发 UP 离开魔豆 (18,22) 旁。
+        body = state.player_body
+        if len(body) > 2 and (nr, nc) == body[-1]:
+            return False
+        return True
+    return cell == int(Cell.SOLID)
 
 
 def safety_escape_dir(state: SnakeState, cur_dir: int,
@@ -283,6 +290,79 @@ def safety_turn(state: SnakeState, candidate_dirs: list[int],
             if esc is not None:
                 return d, esc
     return None
+
+
+def safety_turn_one(state: SnakeState, direction: int,
+                    extra_blocked: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None
+                    ) -> tuple[int, int] | None:
+    """0.3.9 S22：只判「一个可信朝向」的失步保命（替代多候选任一被堵就触发）。
+
+    12-21 19:25 局两次致命误触发都是候选列表混进了眼睛误读的朝向：
+      · 45.89s 蛇实际向右 (21,21)，眼睛读成 LEFT；LEFT 前方是自己身体 → 发 UP 把蛇从魔豆 (22,21) 旁赶走；
+      · 47.36s 蛇头 (17,22) 正下方就是魔豆 (18,22)，同样被眼睛误读带偏。
+    新口径：调用方按「体颈位移方向 → 门控朝向 → 眼睛朝向」选出一个主朝向传进来；
+    主朝向前方可走就返回 None（不因别的候选被堵而转向），被堵才找一个不反向的可走方向逃命。
+    """
+    direction = int(direction)
+    if not (0 <= direction < 4):
+        return None
+    if not safety_cell_blocked(state, direction, extra_blocked):
+        return None
+    esc = safety_escape_dir(state, direction, extra_blocked)
+    if esc is None:
+        return None
+    return direction, esc
+
+
+def shift_state_one_cell(state: SnakeState, direction: int | None = None) -> SnakeState | None:
+    """0.3.9 S21：把状态沿 direction（默认 state.direction）向前推进一格，模拟「下一格到达后的盘面」。
+
+    真机 19:25 局日志逐条证明转向键天然晚一格生效（在格 X 发键，蛇先沿原方向走到 X+cur，
+    再在 X+cur 拐弯）：要吃到 (22,21) 的魔豆，必须在 (21,20) 朝右时就发 DOWN。把决策放在
+    「下一格会到达的盘面」上做（lead 一格），发出的方向正好在下一格生效 → 不再每弯多走一格绕豆转圈。
+    返回 None 表示下一格直行不可进入（已提交的这一步会撞）或参数非法，调用方退回原格按硬护栏处理。
+    """
+    body = state.player_body
+    if not body:
+        return None
+    rows, cols = state.rows, state.cols
+    hr, hc = body[0]
+    d = int(state.direction if direction is None else direction)
+    if not (0 <= d < 4):
+        return None
+    dr, dc = DIR_VEC[d]
+    nr, nc = hr + dr, hc + dc
+    if not _in_bounds(rows, cols, nr, nc):
+        return None
+    cell = int(state.grid[nr][nc])
+    if cell == int(Cell.SOLID):
+        return None
+    tail = body[-1]
+    if cell == int(Cell.PLAYER):
+        if not (len(body) > 2 and (nr, nc) == tail):
+            return None
+        eat = False
+    else:
+        eat = cell in (int(Cell.FOOD), int(Cell.POWER))
+    if len(body) <= 1:
+        new_body = [(nr, nc)]
+        eat = False
+    elif eat:
+        new_body = [(nr, nc)] + list(body)          # 吃到食物/道具：身长 +1，尾巴不动
+    else:
+        new_body = [(nr, nc)] + list(body[:-1])     # 普通一步：头前移、尾格腾出
+    grid = [row[:] for row in state.grid]
+    if not eat and len(body) > 1:
+        tr, tc = tail
+        grid[tr][tc] = int(Cell.EMPTY)
+    grid[nr][nc] = int(Cell.PLAYER)
+    return SnakeState(
+        rows=rows, cols=cols, grid=grid, player_body=new_body, direction=d,
+        invincible=bool(state.invincible), length=max(1, len(new_body)),
+        frame_id=state.frame_id, head_pos=state.head_pos, enemy_heads=list(state.enemy_heads or ()),
+        cell_dt=float(state.cell_dt or 0.0), frame_dt=float(state.frame_dt or 0.0),
+        body_reliable=bool(state.body_reliable), inv_uncertain=bool(state.inv_uncertain),
+    )
 
 
 def pick_safety_head(vision_head: tuple[int, int] | None,
@@ -634,7 +714,10 @@ class SnakeBrain:
                          and best_space >= max(length + 4, 8)
                          and self._boost_ray_clear(state, head, cur_dir, 4))
             elif self.profile == 'high_score':
+                # 0.3.9 S24：目标 ≤6 格时不再加速 —— 高速档 125ms/格 + 转向键晚一格生效，
+                # 贴着魔豆还全速只会每弯多走一格、绕着豆转圈（19:25 局 45-48s 实测 90 次加速开合助长绕圈）。
                 boost = (safe_step and not state.invincible and target is not None
+                         and base_dist is not None and base_dist > 6
                          and best_space >= max(int(2.5 * length) + 6, 12)
                          and self._boost_ray_clear(state, head, cur_dir, 5))
             elif self.profile == 'balanced':

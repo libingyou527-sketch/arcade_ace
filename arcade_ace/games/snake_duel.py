@@ -8,11 +8,22 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-# 0.3.9 D1 代码戳：模块导入时的源文件 mtime（写进开局日志；日志里时间≠最新提交 = ZZZ-OD 没重启，跑的是内存旧码）
-try:
-    SOURCE_STAMP = time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(__file__)))
-except Exception:
-    SOURCE_STAMP = '?'
+# 0.3.9 D1 代码戳：模块导入时源文件（本文件 + 决策 + 视觉）里最新的 mtime
+# （写进开局日志；日志里时间≠最新提交 = ZZZ-OD 没重启，跑的是内存旧码）
+def _source_stamp() -> str:
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        files = (os.path.abspath(__file__),
+                 os.path.join(here, 'snake_brain.py'),
+                 os.path.join(here, 'snake_tracker.py'),
+                 os.path.join(here, '..', 'vision', 'snake_vision.py'),
+                 os.path.join(here, '..', 'data', 'palette.py'))
+        return time.strftime('%m-%d %H:%M', time.localtime(max(os.path.getmtime(f) for f in files)))
+    except Exception:
+        return '?'
+
+
+SOURCE_STAMP = _source_stamp()
 
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_node import operation_node
@@ -26,8 +37,9 @@ from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, r
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
                           OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                          lookahead_blocked, next_cell_blocked, pick_safety_head, safety_turn, wall_blocked,
-                          wall_escape_dir, wall_lookahead_blocked, wall_safety_turn)
+                          lookahead_blocked, next_cell_blocked, pick_safety_head, safety_turn, safety_turn_one,
+                          shift_state_one_cell, wall_blocked, wall_escape_dir, wall_lookahead_blocked,
+                          wall_safety_turn)
 from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, _axis_dir, cell_period_sample, select_cell_dt
 
 if TYPE_CHECKING:
@@ -60,6 +72,7 @@ HOT_RESEND_S = 0.09            # 紧急/预警时，同一格内允许隔这么�
 HOT_RESEND_MAX = 3
 HOT_RESEND_GLOBAL_S = 0.30     # 两次 hot 补发之间的全局最小间隔
 VISION_SAFETY_DEDUP_S = 0.12   # 0.3.7 C7：视觉兜底同一 (头,逃命方向) 去重窗口（100~150ms，窗口外可补发）
+LEAD_PENDING_TTL_S = 1.2       # 0.3.9 S21：提前一格决策的「待生效转向」最长保留时间（超过视为已失效）
 BOOST_REON_COOLDOWN_S = 0.15   # 0.3.9 修复：加速 OFF 后至少隔这么久才允许再 ON（12-21 14:13 局 4.5s 内 J 键 ON/OFF 抖了 10+ 次）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
 CELL_SAMPLE_MAX = 5            # 0.3.7 C9：每档格周期样本窗口（最近 5 个取中位；收紧采样后窗口改短、收敛更快）
@@ -119,6 +132,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 0.3.9 S16：本格已发过的转向方向 —— 同一格内不再改主意发另一个方向
         # （12-21 17:20 局 36.16s 在 (10,13) 先 RIGHT 后 0.12s LEFT，两条命令互相打架）
         self._cmd_lock_dir: int | None = None
+        # 0.3.9 S21：提前一格（lead）决策状态。
+        # 真机 19:25 局逐条验证：在观察蛇头 H 发的转向键，实际在 H+cur 格才生效（晚一格）。
+        # _lead_pending = (生效格, 目标方向, 发出时刻, 发出时的观察格)；_lead_eff = (当前观察格, 在飞有效朝向)。
+        self._lead_pending: tuple[tuple[int, int], int, float, tuple[int, int]] | None = None
+        self._lead_eff: tuple[tuple[int, int], int] | None = None
         # 0.3.8 S4：hot 补发计数（同 (头,方向) 最多 HOT_RESEND_MAX 次，另有全局间隔）
         self._hot_resend_key: tuple[int, int, int] | None = None
         self._hot_resend_count: int = 0
@@ -239,6 +257,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._cmd_lock_cell = None
         self._cmd_lock_at = -1e9
         self._cmd_lock_dir = None
+        self._lead_pending = None
+        self._lead_eff = None
         self._hot_resend_key = None
         self._hot_resend_count = 0
         self._last_hot_resend_at = -1e9
@@ -430,7 +450,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
           3) **失步兜底**（tracker.trustworthy=False）：不做常规决策，但本帧视觉蛇头仍参与
              `_vision_safety`：候选朝向（门控朝向 / 视觉朝向 / 蛇身位移朝向）任一「下一格不可进入」
              → 立即发逃命转向。0.3.5 失步帧直接 return，整整 4.8 秒看到墙也不动；
-          4) 非 hot 转向仍遵守「phase > PHASE_SEND_MAX 不发」与「同格只发一次」。
+          4) 0.3.9 S21：门控可信帧改为「提前一格（lead）」决策 —— 把盘面推进一格后在 lead 盘面上跑
+             brain/硬护栏并立即发键（转向键晚一格生效的补偿）；`_cmd_lock_cell` 记 lead 格。
         """
         head_r, head_c = state.player_body[0]
         cur_dir = int(state.direction)
@@ -508,6 +529,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if self.tracker.stale or bool(getattr(state, 'inv_uncertain', False)):
             # 0.3.8 S4：stale（同格冻结超时）/ inv_uncertain（彩虹态时限不确定）→ 不发转向、保持当前方向，
             # 也不发反向急转（真机 22:09 局就是在这两种状态下连发 20 条补发把蛇带进死路）
+            self._lead_pending = None
+            self._lead_eff = None
             self._apply_boost(False)
             return
         # 0.3.9 S9：头龄超时（门控卡在同一格/停在旧头超 max(0.6s, 3×cell_dt)）→ 强制进寻回模式
@@ -517,33 +540,50 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if not self.tracker.trustworthy or stalled:
             # 失步帧（含 S7 拒头帧 / S9 寻回头龄超时）：不做常规转向决策，但视觉保命兜底照挂 ——
             # 0.3.9 S7 起 _vision_safety 不再因 vision_head=None 早退（依次取原始眼对头 / tracker.head）
+            self._lead_pending = None
+            self._lead_eff = None
             self._vision_safety(state, vision_head, now, raw=raw)
             return
         state = self._tracked_state(state)
-        head_r, head_c = state.player_body[0]
-        cur_dir = int(state.direction)
+        obs_r, obs_c = state.player_body[0]
+        obs_dir = int(state.direction)
+        # 0.3.9 S21：提前一格决策。19:25 局 ring 逐条实证「转向键天然晚一格生效」：
+        # 在观察蛇头 H 发 DOWN，蛇先沿原方向走到 H+cur、再从 H+cur 拐弯。所以把决策放到
+        # 「下一格会到达的盘面」上（lead = shift(state, eff_dir)），发出的方向正好在下一格生效，
+        # 不再每弯多走一格（旧版追魔豆 (22,21) 时在 (21,20) 选 RIGHT 漏过豆子 → 绕豆转圈）。
+        eff_dir = self._effective_dir((obs_r, obs_c), obs_dir, now)
+        lead_state = shift_state_one_cell(state, eff_dir)
+        if lead_state is not None:
+            plan = lead_state
+        elif eff_dir != obs_dir:
+            plan = replace(state, direction=int(eff_dir))   # lead 格不可进入时的兜底：朝向也要对齐 eff_dir
+        else:
+            plan = state
+        cur_dir = int(eff_dir)
+        head_r, head_c = plan.player_body[0]
         phase = self.tracker.phase(now)
+        turning_now = eff_dir != obs_dir
 
-        if bool(state.invincible) != self._invincible_on:
-            self._invincible_on = bool(state.invincible)
+        if bool(plan.invincible) != self._invincible_on:
+            self._invincible_on = bool(plan.invincible)
             log.info('蛇对蛇：%s彩色无敌蛇身识别（蛇头=%s 长度=%d）',
                      '进入' if self._invincible_on else '退出', _fmt_cell((head_r, head_c)),
-                     len(state.player_body))
+                     len(plan.player_body))
 
         t_dec = time.monotonic()
         # 0.3.8 S5：彩虹态 + body_reliable=False（trace 断链、不再用 _dead_reckon 拼散点）→ 只按越界/墙硬检查，
         # 不拿不可信的 grid SOLID 做紧急判定；body_reliable=True 时维持原 invincible_straight_turn。
-        wall_only = bool(state.invincible and not state.body_reliable)
+        wall_only = bool(plan.invincible and not plan.body_reliable)
         if wall_only:
             action: SnakeAction = SnakeAction(turn_to=None, boost=False, reason='invincible_wall_only')
-        elif state.invincible:
+        elif plan.invincible:
             # 0.3.7 C8：彩虹无敌态不跑完整策略（身体/颜色不可信，旧版全盘 trace 把整盘当蛇身、转向乱飞撞自己）：
             # 只做「直行」；直行下一格 越界 / SOLID / 己身（tracked body 已并入 grid 这里再显式并入）才转向。
-            extra_blocked = set(self.tracker.body or ()) | set(state.player_body)
-            turn = invincible_straight_turn(state, cur_dir, extra_blocked)
+            extra_blocked = set(self.tracker.body or ()) | set(plan.player_body)
+            turn = invincible_straight_turn(plan, cur_dir, extra_blocked)
             action = SnakeAction(turn_to=turn, boost=False, reason='invincible_straight')
         else:
-            action = self.brain.decide(state)
+            action = self.brain.decide(plan)
         dec_ms = (time.monotonic() - t_dec) * 1000.0
         self._decide_ms_ema = dec_ms if self._decide_ms_ema <= 0 else (self._decide_ms_ema * 0.85 + dec_ms * 0.15)
         self._last_action_target = getattr(action, 'target', None)
@@ -552,23 +592,24 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 硬护栏：下一格是墙/障碍/敌蛇/自己身体 → 必须换道（brain 已排除不可入格；这里再兜底一次）
         if wall_only:
             # 0.3.8 S5：身体不可信 → 只判越界/墙
-            urgent = wall_blocked(state, cur_dir)
-            warn = (not urgent) and wall_lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
+            urgent = wall_blocked(plan, cur_dir)
+            warn = (not urgent) and wall_lookahead_blocked(plan, cur_dir, CELL_WARN_AHEAD)
         else:
-            urgent = next_cell_blocked(state, cur_dir)
+            urgent = next_cell_blocked(plan, cur_dir)
             # 0.3.6 墙前 2 格预警：还没贴墙就把转向发出去，给按键生效留 1~2 格缓冲
-            warn = (not urgent) and lookahead_blocked(state, cur_dir, CELL_WARN_AHEAD)
+            warn = (not urgent) and lookahead_blocked(plan, cur_dir, CELL_WARN_AHEAD)
         hot = urgent or warn
         if hot and (desired == cur_dir or desired == OPPOSITE[cur_dir]
-                    or (not wall_only and next_cell_blocked(state, desired))):
+                    or (not wall_only and next_cell_blocked(plan, desired))):
             # 0.3.7 C7-2：彩虹无敌态禁用基于身体/格内容的转向，只按越界/墙逃命
-            esc = wall_escape_dir(state, cur_dir) if state.invincible else self._escape_dir(state, cur_dir)
+            esc = wall_escape_dir(plan, cur_dir) if plan.invincible else self._escape_dir(plan, cur_dir)
             if esc is not None:
                 desired = esc
 
-        # 要转向的这一帧立刻松开加速键（加速档 90ms/格 里转向键极难落在正确格边界）
+        # 要转向的这一帧立刻松开加速键（加速档 90ms/格 里转向键极难落在正确格边界）；
+        # 0.3.9 S21：上一格发的转向还在生效路上（eff_dir != 观测朝向）时也不加速
         was_boost = self._boost_down
-        self._apply_boost(bool(action.boost) and desired == cur_dir and not hot)
+        self._apply_boost(bool(action.boost) and desired == cur_dir and not hot and not turning_now)
         if self._boost_down != was_boost:
             self.tracker.set_speed(
                 select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down), time.monotonic())
@@ -578,9 +619,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if desired == OPPOSITE[cur_dir]:
             return  # 视觉异常时的保护：绝不反向
 
-        # 非 hot 转向：已到格末就不发（发晚了会落到下一格才生效 → 可能把蛇转进障碍）
-        if not hot and phase > PHASE_SEND_MAX:
-            return
+        # 0.3.9 S21：去掉「phase > PHASE_SEND_MAX 不发」门 —— lead 模式已提前一格，本帧发的键
+        # 是在下一格（head_r, head_c）生效；只要本帧还在观察格里，发出的键就能落到 lead 格边界。
         same_cell = self._cmd_lock_cell == (head_r, head_c)
         if same_cell:
             # 0.3.9 S16：同一格内已发过转向键 → 不再改主意发另一个方向（要换也等蛇头走到下一格）。
@@ -615,17 +655,44 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._cmd_lock_cell = (head_r, head_c)
         self._cmd_lock_at = now
         self._cmd_lock_dir = int(desired)
+        # 0.3.9 S21：记下「这键应在 (head_r, head_c) 生效」；蛇头到达该格后 eff_dir 切到 desired
+        if self._lead_eff is None or self._lead_eff[0] != (obs_r, obs_c):
+            self._lead_eff = None
+        self._lead_pending = ((head_r, head_c), int(desired), time.monotonic(), (obs_r, obs_c))
         if urgent:
             tag = '，紧急转向' + ('（补发）' if same_cell else '')
         elif warn:
             tag = '，墙前预警转向' + ('（补发）' if same_cell else '')
         else:
             tag = ''
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s）',
+        obs_tag = '' if (obs_r, obs_c) == (head_r, head_c) else f'，观察头({obs_r},{obs_c})'
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
-                 len(state.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
-                 tag)
+                 len(plan.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
+                 obs_tag, tag)
+
+    def _effective_dir(self, obs: tuple[int, int], obs_dir: int, now: float) -> int:
+        """0.3.9 S21：当前观察格的有效朝向 = 上一格观察时发出的待生效转向（若已到生效格）否则观测朝向。"""
+        eff = int(obs_dir)
+        if self._lead_pending is not None:
+            p_cell, p_dir, p_at, p_from = self._lead_pending
+            if obs == p_cell and (now - p_at) <= LEAD_PENDING_TTL_S:
+                eff = int(p_dir)
+                self._lead_eff = (obs, int(p_dir))
+                self._lead_pending = None
+            elif obs != p_from:
+                # 观察头既没停在发出格、也没落在生效格（丢帧跳格 / 被迫转向 / 重同步）→ 待生效转向作废
+                self._lead_pending = None
+            elif (now - p_at) > LEAD_PENDING_TTL_S:
+                self._lead_pending = None
+        if self._lead_eff is not None:
+            e_cell, e_dir = self._lead_eff
+            if obs == e_cell:
+                eff = int(e_dir)
+            else:
+                self._lead_eff = None
+        return eff
 
     def _vision_safety(self, state: SnakeState, vision_head: tuple[int, int] | None, now: float,
                        raw: SnakeRawFrame | None = None) -> None:
@@ -635,6 +702,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
         vision_head 全是 None → 兜底整段哑火 → 一条键都没发就撞了）。候选头依次取：
         `vision_head` → 被拒前原始眼对头（`raw.head_cell`）→ `tracker.head`；
         候选朝向 = 门控朝向（tracker.dir）/ 视觉朝向（state.direction）/ 蛇身位移朝向（body[0]-body[1]）。
+        0.3.9 S22：只取「一个最可信朝向」判定前方是否不可进入（头-颈位移方向 > 门控朝向，眼向不再参与），
+        用 `safety_turn_one`；不再「任一候选被堵就触发」。
         - 触发条件（C7-1）必须含**身体**：越界 / 墙 / SOLID / 下一格 ∈ `tracked body ∪ vision body`
           （0.3.6 只看 grid，撞自己时身体格在 grid 里是 EMPTY → 不出手）；
         - 彩虹无敌态（C7-2）：**不能无条件 return，也不能拿失真的身体转向** → 只保留越界/墙硬检查
@@ -659,29 +728,30 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if not state.player_body or state.player_body[0] != head:
             rest = [c for c in state.player_body if c != head]
             sstate = replace(state, player_body=[head] + rest)
-        cands: list[int] = []
-
-        def _add(d: int | None) -> None:
-            if d is not None and 0 <= int(d) < 4 and int(d) not in cands:
-                cands.append(int(d))
-
-        _add(int(state.direction))          # 本帧视觉朝向（眼睛给的）最可信，放第一个
+        # 0.3.9 S22：只取「一个最可信朝向」判前方是否不可进入，不再多候选任一被堵就触发。
+        # 19:25 局两次致命误触发：45.89 眼向误读 LEFT（实际向右）→ 判 LEFT 被堵发 UP 离开魔豆 (22,21)；
+        # 47.36 眼向误读 RIGHT（实际 DOWN）→ 判 (17,23) 尾格被堵发 UP 进死路。
+        # 新优先级：① 蛇身头-颈位移方向（body[0]-body[1] 曼哈顿=1 才采信，几何最硬）② 门控朝向 ③ 眼向最后。
         body = sstate.player_body
+        primary: int | None = None
         if len(body) >= 2:
             dr = body[0][0] - body[1][0]
             dc = body[0][1] - body[1][1]
-            if dr or dc:
-                _add(_axis_dir(dr, dc))
-        _add(self.tracker.dir)              # 门控朝向放最后：失步时可能滞后于真实朝向
-        if not cands:
-            return
+            if abs(dr) + abs(dc) == 1 and (dr or dc):
+                primary = _axis_dir(dr, dc)
+        if primary is None:
+            primary = int(self.tracker.dir)
         if state.invincible:
-            res = wall_safety_turn(sstate, cands, head)
+            if wall_blocked(sstate, primary, head):
+                esc = wall_escape_dir(sstate, primary, head)
+                res = (primary, esc) if esc is not None else None
+            else:
+                res = None
         else:
             # 0.3.9 修复3：不再并入 tracker.body —— 走到这一支说明门控本来就失步，tracker.body 是旧蛇身，
             # 早已腾空的格子会被当成「前方不可进入」→ 假急转（14:44 局 10.69s 在 (15,19) 被旧身格
             # (15,18) 坑成 LEFT 不可进入，发了假 UP 钻进死胡同送命）。本帧视觉蛇身已在 sstate.grid 标 PLAYER。
-            res = safety_turn(sstate, cands)
+            res = safety_turn_one(sstate, primary)
         if res is None:
             return
         blocked_dir, esc = res

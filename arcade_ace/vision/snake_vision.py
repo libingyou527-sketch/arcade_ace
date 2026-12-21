@@ -730,11 +730,10 @@ class SnakeVision:
             player_cells = set(player_cells_all)
             if not player_cells:
                 return None
-            endpoints = [p for p in player_cells if self._neighbor_count(p, player_cells) <= 1]
-            pool = endpoints if endpoints else list(player_cells)
             if prev_head is None:
                 return None  # 无历史可参考时，必须由眼睛确认蛇头，避免把尾巴当蛇头反向撞死
-            head = min(pool, key=lambda p: abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]))
+            # 0.3.9 S23：盲帧不再只信「邻居数≤1 的端点」——自贴 U 形时真头有 2 个邻居、唯一端点是尾巴
+            head = self._guess_blind_head(player_cells, prev_state)
 
         # 无敌态判定带迟滞：彩虹身体会在橙色/SOLID/金绿之间循环，逐帧判定会疯狂抖动
         if inv_evidence:
@@ -796,6 +795,8 @@ class SnakeVision:
             if direction is None:
                 direction = int(prev_state.direction) if prev_state is not None else 0
 
+        # 0.3.9 S23：盲帧猜头（raw.head_cell=None）标记 —— 身体串联首步改按「离上帧蛇头最近」选邻格
+        blind = raw.head_cell is None
         # 蛇身顺序：从蛇头沿相邻蛇身格串下去（优先历史/直行，避免相邻自贴时走岔）
         body: list[tuple[int, int]] = [head]
         visited: set[tuple[int, int]] = {head}
@@ -830,10 +831,16 @@ class SnakeVision:
                 if prev_body_cell in candidates:
                     pick = prev_body_cell
             if pick is None and len(candidates) > 1 and prev is None:
-                # 蛇头第一步必须沿「头-颈」方向走
-                dr, dc = DIR_VEC[int(direction)]
-                neck = (cur[0] - dr, cur[1] - dc)
-                pick = neck if neck in candidates else candidates[0]
+                if blind and prev_head is not None:
+                    # 0.3.9 S23：盲帧首步（头-颈）优先取离上帧蛇头最近的邻格（即真颈所在），
+                    # 不再依赖可能来自误判方向的反向 neck 格
+                    pick = min(candidates,
+                               key=lambda q: abs(q[0] - prev_head[0]) + abs(q[1] - prev_head[1]))
+                else:
+                    # 蛇头第一步必须沿「头-颈」方向走
+                    dr, dc = DIR_VEC[int(direction)]
+                    neck = (cur[0] - dr, cur[1] - dc)
+                    pick = neck if neck in candidates else candidates[0]
             elif pick is None and len(candidates) > 1 and prev is not None:
                 straight = (cur[0] - prev[0], cur[1] - prev[1])
                 pick = candidates[0]
@@ -918,6 +925,66 @@ class SnakeVision:
             if (pos[0] + dr, pos[1] + dc) in cells:
                 cnt += 1
         return cnt
+
+    @staticmethod
+    def _trace_chain_len(start: tuple[int, int], cells: set[tuple[int, int]],
+                         prev_head: tuple[int, int], budget: int = 4000) -> int:
+        """0.3.9 S23：从候选格在相邻橙格图上找「最长简单链」长度（盲帧猜头用）。
+
+        旧贪心在自贴分叉处会贪进死胡同（尾链反而更长）；蛇身格通常 ≤ 几十且分叉少，
+        这里用带预算的 DFS 求最长简单路径，超预算退化为当前最优，绝不卡主循环。
+        """
+        cell_list = cells
+        total = len(cell_list)
+        best = 1
+        stack: list[tuple[tuple[int, int], frozenset[tuple[int, int]], int]] = [
+            (start, frozenset((start,)), 1)]
+        visits = 0
+        while stack:
+            cur, visited, length = stack.pop()
+            if length > best:
+                best = length
+                if best >= total:
+                    return best
+            visits += 1
+            if visits > budget:
+                return best
+            cands: list[tuple[int, int]] = []
+            for dr, dc in DIR_VEC:
+                nb = (cur[0] + dr, cur[1] + dc)
+                if nb in cell_list and nb not in visited:
+                    cands.append(nb)
+            if len(cands) > 1:
+                cands.sort(key=lambda q: (abs(q[0] - prev_head[0]) + abs(q[1] - prev_head[1]),
+                                          -q[0], -q[1]), reverse=True)
+            for nb in cands:
+                stack.append((nb, visited | {nb}, length + 1))
+        return best
+
+    def _guess_blind_head(self, player_cells: set[tuple[int, int]],
+                          prev_state: SnakeState) -> tuple[int, int]:
+        """0.3.9 S23：盲帧猜头 —— 在离上帧蛇头 ≤ SNAKE_BLIND_HEAD_MAX_STEP 格的橙格中，
+        选「能串出最长蛇身链」的候选（并列取离上帧蛇头最近）。
+
+        19:25 局 47.31s：橙蛇自贴成 U 形，真头 (17,22) 有 2 个邻格、不是端点；旧版「邻居数≤1 端点」
+        只能选到尾巴 (21,20) → 整条蛇反向、body 变成乱序散点、`_dead_reckon` 拼出垃圾。
+        """
+        prev_head = prev_state.player_body[0]
+        max_step = int(getattr(palette, 'SNAKE_BLIND_HEAD_MAX_STEP', 3))
+        near = [p for p in player_cells
+                if abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1]) <= max_step]
+        pool = near if near else list(player_cells)
+        best: tuple[int, int] | None = None
+        best_key: tuple[int, int] | None = None
+        for p in pool:
+            chain_len = self._trace_chain_len(p, player_cells, prev_head)
+            dist = abs(p[0] - prev_head[0]) + abs(p[1] - prev_head[1])
+            key = (-chain_len, dist)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = p
+        assert best is not None
+        return best
 
 
 def _round_half_up(v: float) -> int:

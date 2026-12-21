@@ -69,12 +69,19 @@ class TestCarAnchorPxBounds(unittest.TestCase):
 class TestMach25SteerConstants(unittest.TestCase):
 
     def test_hold_constants(self) -> None:
-        # 0.3.9 M7/M10/M12（2026-12-21）：按满 0.20s 即松手、兜底 0.24s、到位容差 0.35 道、松手冷却 0.45s
+        # 0.3.9 M7/M10/M19（2026-12-21 定稿）：最小按住 0.20s、闭环到位即松、兜底上限 0.30s、到位容差 0.35 道、松手冷却 0.45s
         self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.20)
-        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.24)
+        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.30)
         self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.35)
         self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.45)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)
+        # 0.3.9 M18：贴边保护只拦最外侧车道外半区
+        self.assertAlmostEqual(palette.MACH25_STEER_EDGE_MARGIN, 0.45)
+
+    def test_m17_cone_color_and_fill_constants(self) -> None:
+        self.assertAlmostEqual(palette.MACH25_CONE_MIN_FILL, 0.35)
+        # 第二段紫色 S 下限 110→150（假锥=怀表边缘 S 中位 128–157 被排除，真锥 S 中位 202–219 保留）
+        self.assertEqual(palette.MACH25_CONE_HSV[1][0][1], 150)
 
 
 W, H = 1920, 1080
@@ -109,6 +116,25 @@ class TestMach25ConeTuning(unittest.TestCase):
         hsv[500:515, 900:990] = (169, 200, 150)     # aspect 15/90=0.17 过扁 → 不是锥
         v = Mach25Vision()
         self.assertEqual(v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60), [])
+
+    def test_m17_low_s_purple_edge_filtered(self) -> None:
+        # 19:26 局附图假锥（蓝色怀表左下边缘）：H≈165 S≈130–157 → 第二段 S 下限 150 后不再命中
+        hsv = _hsv()
+        hsv[500:540, 1000:1020] = (165, 130, 140)
+        v = Mach25Vision()
+        self.assertEqual(v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60), [])
+
+    def test_m17_low_fill_fragment_filtered(self) -> None:
+        # 斜线/边框碎片：外接框 20×40、面积仅 40px（fill 0.05 < 0.35）→ 不是锥；同外框实心锥保留
+        hsv = _hsv()
+        for i in range(40):
+            hsv[500 + i, 1000 + (i % 20)] = (158, 210, 150)
+        v = Mach25Vision()
+        self.assertEqual(v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 20), [])
+        hsv2 = _hsv()
+        hsv2[500:540, 1000:1020] = (158, 210, 150)
+        out = v._detect_hazards(hsv2, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(out), 1)
 
 
 class TestMach25ItemFilter(unittest.TestCase):

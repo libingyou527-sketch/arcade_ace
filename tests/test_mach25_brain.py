@@ -189,47 +189,50 @@ class TestMach25SteerArrived(unittest.TestCase):
 
 
 class TestSteerReleaseReason(unittest.TestCase):
-    """0.3.9 M12：按满 HOLD_S=0.20 即松手（12-21 17:06 局等「到位」吃满 0.30s→0.33s→连换 2 条撞墙）。"""
+    """0.3.9 M19 定稿口径：闭环到位优先，hold_s=0.20 最小按住、max_s=0.30 上限兜底。"""
 
     def test_not_yet_keeps_holding(self) -> None:
-        self.assertIsNone(steer_release_reason(0.10, 0.20, 0.24, False))
-        self.assertIsNone(steer_release_reason(0.19, 0.20, 0.24, True))   # 没到最小按住，到位也不松
+        self.assertIsNone(steer_release_reason(0.10, 0.20, 0.30, False))
+        self.assertIsNone(steer_release_reason(0.19, 0.20, 0.30, True))   # 没到最小按住，到位也不松
 
-    def test_release_at_hold_s_even_if_not_arrived(self) -> None:
-        # 关键回归：车锚还没读到到位（如只读到 -0.50 道）也必须在 0.20s 松手，不能等 MAX
-        self.assertEqual(steer_release_reason(0.20, 0.20, 0.24, False), '按时')
-        self.assertEqual(steer_release_reason(0.22, 0.20, 0.24, False), '按时')
+    def test_after_hold_s_keeps_holding_until_arrived(self) -> None:
+        # 19:26 局 250km/h 实测：按满 0.20s 只横移 0.3–0.6 道，未到位必须继续按（旧版按满即松 → 停在道间）
+        self.assertIsNone(steer_release_reason(0.20, 0.20, 0.30, False))
+        self.assertIsNone(steer_release_reason(0.25, 0.20, 0.30, False))
 
     def test_release_marked_arrived_when_reached(self) -> None:
-        self.assertEqual(steer_release_reason(0.20, 0.20, 0.24, True), '到位')
+        self.assertEqual(steer_release_reason(0.20, 0.20, 0.30, True), '到位')
+        self.assertEqual(steer_release_reason(0.29, 0.20, 0.30, True), '到位')
 
     def test_max_only_as_fallback(self) -> None:
-        self.assertEqual(steer_release_reason(0.24, 0.25, 0.24, False), '超时')   # hold_s 被配大时的兜底
-        self.assertEqual(steer_release_reason(0.25, 0.20, 0.24, False), '按时')   # 正常 config 下先命中 hold_s
+        self.assertEqual(steer_release_reason(0.30, 0.20, 0.30, False), '超时')   # 防过冲兜底上限
+        self.assertEqual(steer_release_reason(0.35, 0.20, 0.30, False), '超时')
 
 
 class TestSteerEdgeBlocked(unittest.TestCase):
-    """0.3.9 M13 贴边保护（12-21 17:21 局：按住被 OCR 拖成 0.38s → -0.02→1.29→惯性 2.00 顶死右墙）。"""
+    """0.3.9 M18 贴边保护重写：只有车已进入最外侧车道外半区才禁止继续往外打（margin=0.45）。"""
 
     def test_right_from_center_allowed(self) -> None:
-        self.assertFalse(steer_edge_blocked(0.0, +1, -2, 2, 0.05))
+        self.assertFalse(steer_edge_blocked(0.0, +1, -2, 2, 0.45))
 
-    def test_right_would_cross_right_edge_blocked(self) -> None:
-        self.assertTrue(steer_edge_blocked(1.2, +1, -2, 2, 0.05))   # 1.2+1=2.2 > 2.05
-        self.assertTrue(steer_edge_blocked(2.0, +1, -2, 2, 0.05))   # 已顶到外沿还往外打
-        self.assertFalse(steer_edge_blocked(1.0, +1, -2, 2, 0.05))  # 1.0+1=2.0 恰好贴到外沿，允许
+    def test_right_in_outer_half_blocked(self) -> None:
+        self.assertFalse(steer_edge_blocked(1.54, +1, -2, 2, 0.45))   # 1.54 < 2−0.45=1.55 还没进外半区
+        self.assertTrue(steer_edge_blocked(1.55, +1, -2, 2, 0.45))    # 恰好进入外半区
+        self.assertTrue(steer_edge_blocked(2.0, +1, -2, 2, 0.45))     # 已顶到外沿还往外打
 
-    def test_left_would_cross_left_edge_blocked(self) -> None:
-        self.assertTrue(steer_edge_blocked(-1.2, -1, -2, 2, 0.05))
-        self.assertTrue(steer_edge_blocked(-2.0, -1, -2, 2, 0.05))
-        self.assertFalse(steer_edge_blocked(-1.0, -1, -2, 2, 0.05))
+    def test_left_in_outer_half_blocked(self) -> None:
+        # 19:26 局 48.914s：实测 -1.20 旧公式判贴边锁死唯一逃生左打；新版 −1.20 还没到左外半区，必须放行
+        self.assertFalse(steer_edge_blocked(-1.2, -1, -2, 2, 0.45))
+        self.assertFalse(steer_edge_blocked(-1.54, -1, -2, 2, 0.45))
+        self.assertTrue(steer_edge_blocked(-1.55, -1, -2, 2, 0.45))
+        self.assertTrue(steer_edge_blocked(-2.0, -1, -2, 2, 0.45))
 
     def test_inward_steer_never_blocked(self) -> None:
-        self.assertFalse(steer_edge_blocked(2.0, -1, -2, 2, 0.05))   # 顶右墙 → 往左（内）永远放行
-        self.assertFalse(steer_edge_blocked(-2.0, +1, -2, 2, 0.05))
+        self.assertFalse(steer_edge_blocked(2.0, -1, -2, 2, 0.45))   # 顶右墙 → 往左（内）永远放行
+        self.assertFalse(steer_edge_blocked(-2.0, +1, -2, 2, 0.45))
 
     def test_zero_steer_not_blocked(self) -> None:
-        self.assertFalse(steer_edge_blocked(2.0, 0, -2, 2, 0.05))
+        self.assertFalse(steer_edge_blocked(2.0, 0, -2, 2, 0.45))
 
 
 class TestOcrDeferForSteer(unittest.TestCase):

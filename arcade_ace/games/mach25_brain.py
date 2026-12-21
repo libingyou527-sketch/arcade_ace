@@ -51,34 +51,35 @@ def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -
 
 
 def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool) -> str | None:
-    """0.3.9 M12：按住方向键何时松手（纯函数，便于单测）。
+    """0.3.9 M19（定稿口径：闭环到位优先，hold_s 最小按住、max_s 上限兜底）：按住方向键何时松手。
 
-    实机 12-21 17:06 局（mach25_enable_m3=true 第一次真发键）：0 道→按 left，车锚读数在按住期间远滞后于车身
-    （松手时只读到 -0.50 道，松手后惯性继续滑到 -1.97≈-2.1 道贴左墙），「单向到位（目标−0.35 道）」在按住期间
-    等不到 → 吃满 MAX=0.30s（实际按住 0.33s）→ 连换 2 条（与标定 300ms→1.83–2.17 道一致）→ 撞左墙、车速 482→249、
-    随后 8s 右打不动、GAME OVER。标定定稿：按 200ms 4/4「换 1 条」→ 按够 hold_s 即松手，靠松手后惯性滑到位；
-    max_s 只做异常兜底（默认 hold_s < max_s，正常永远先命中 hold_s）。
-
-    返回：'到位'（已过单向到位点）/ '按时'（按够 hold_s）/ '超时'（兜底）/ None（继续按）。
+    12-21 19:26 局实测 250km/h 下按满 0.20s 只横移 0.3–0.6 道（M10 的 200ms≈0.93 道是 470km/h 标定），
+    旧版「按满 hold_s 即松」让车停在 -1.21 / +0.56 等道间位置，躲不开同一车道上的锥。
+    新口径（用户定稿，2026-12-21 已接受 0.20 / MAX=0.30）：
+      - held >= max_s            → '超时'（防过冲兜底，强制松手）；
+      - held >= hold_s 且 arrived → '到位'（实测车锚闭环到达「目标−tol」即松手，过冲优先）；
+      - 其余                      → None（继续按住，等闭环到位）。
+    抖动 ±0.3 道且非单调，所以不靠时长开环，精度交给 raw.car_x 闭环。
     """
-    if held >= float(hold_s):
-        return '到位' if arrived else '按时'
     if held >= float(max_s):
         return '超时'
+    if held >= float(hold_s) and arrived:
+        return '到位'
     return None
 
 
 def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float) -> bool:
-    """0.3.9 M13 贴边保护：这一步打过去预计会越过车道外沿（+容差）→ 不允许发键。
+    """0.3.9 M18 贴边保护（重写）：只有车已进入最外侧车道外半区，才禁止继续往外打。
 
-    12-21 17:21 局：实测车道 -0.02 按 right 0.20s 本应换 1 条到 ~1.0，但主循环被 OCR 阻塞把按住拖到 0.38s
-    → 松手时 1.29、惯性继续滑到 2.00 顶死右墙（随后 left 4 次车锚 0.654 纹丝不动，4s 后 GAME OVER）。
-    按住时长已交给独立定时器保证（M13）；这里再兜一层：lane ± 1 超出 [lo, hi] 一个容差之外就不发。
+    19:26 局 48.914s：实测车道 -1.20（道间位置，最左车道中心 -2.0）被旧公式
+    lane-1 < lo-margin（-2.2 < -2.05）判成贴边禁止左打 → 唯一能躲开 -1.1 尖锥的方向被锁死。
+    新口径只看「当前位置是否已到外沿半区」：右打 → lane ≥ hi − margin 才拦；
+    左打 → lane ≤ lo + margin 才拦（margin 默认 0.45 ≈ 半个车道宽）；向内打永远放行。
     """
     if steer > 0:
-        return float(lane) + 1.0 > float(hi) + float(margin)
+        return float(lane) >= float(hi) - float(margin)
     if steer < 0:
-        return float(lane) - 1.0 < float(lo) - float(margin)
+        return float(lane) <= float(lo) + float(margin)
     return False
 
 

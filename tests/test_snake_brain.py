@@ -6,8 +6,8 @@ import unittest
 
 from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
                                           lookahead_blocked, next_cell_blocked, pick_safety_head,
-                                          safety_cell_blocked, safety_turn, wall_blocked, wall_lookahead_blocked,
-                                          wall_safety_turn)
+                                          safety_cell_blocked, safety_turn, safety_turn_one, shift_state_one_cell,
+                                          wall_blocked, wall_lookahead_blocked, wall_safety_turn)
 
 
 def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
@@ -450,6 +450,93 @@ class TestLateTurnTrapGuard(unittest.TestCase):
         # 直行本身不安全（straight_space < length）时返回 0：必须允许本格转向
         self.assertEqual(brain._late_turn_trap_penalty(flat, rows, cols, nbrs, head, int(Dir.DOWN),
                                                        int(Dir.LEFT), state.length, tail_idx, tail, 3), 0.0)
+
+
+class TestSnakeS21ShiftAndS22Safety(unittest.TestCase):
+    """0.3.9 S21 提前一格决策 + S22 视觉兜底只判首个可信朝向（19:25 局 3500 分绕豆转圈/自堵）。"""
+
+    def test_shift_moves_head_and_frees_tail(self) -> None:
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT)
+        nxt = shift_state_one_cell(state, int(Dir.RIGHT))
+        self.assertIsNotNone(nxt)
+        assert nxt is not None
+        self.assertEqual(nxt.player_body, [(5, 6), (5, 5), (5, 4)])
+        self.assertEqual(nxt.direction, int(Dir.RIGHT))
+        self.assertEqual(nxt.grid[5][6], int(Cell.PLAYER))
+        self.assertEqual(nxt.grid[5][3], int(Cell.EMPTY))
+        self.assertEqual(state.player_body[0], (5, 5))          # 原状态不被修改
+
+    def test_shift_grows_when_food_and_keeps_tail(self) -> None:
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT,
+                           extra={(5, 6): int(Cell.FOOD)})
+        nxt = shift_state_one_cell(state)
+        assert nxt is not None
+        self.assertEqual(nxt.player_body, [(5, 6), (5, 5), (5, 4), (5, 3)])
+        self.assertEqual(nxt.length, 4)
+        self.assertEqual(nxt.grid[5][3], int(Cell.PLAYER))
+
+    def test_shift_none_on_wall_solid_or_non_tail_body(self) -> None:
+        self.assertIsNone(shift_state_one_cell(make_state(10, 10, [(5, 9), (5, 8)], Dir.RIGHT)))
+        self.assertIsNone(shift_state_one_cell(make_state(10, 10, [(5, 5), (5, 4)], Dir.RIGHT,
+                                                         extra={(5, 6): int(Cell.SOLID)})))
+        loop = make_state(10, 10, [(5, 5), (5, 6), (6, 6), (6, 5)], Dir.RIGHT)
+        self.assertIsNone(shift_state_one_cell(loop))           # 下一格是颈（非尾）→ 不可进入
+
+    def test_shift_allows_tail_cell(self) -> None:
+        # 头 (5,5) 朝 DOWN，下一格 (6,5) 正好是尾格 → 这一拍尾会腾出，可进入
+        state = make_state(10, 10, [(5, 5), (5, 4), (6, 4), (6, 5)], Dir.DOWN)
+        nxt = shift_state_one_cell(state)
+        assert nxt is not None
+        self.assertEqual(nxt.player_body, [(6, 5), (5, 5), (5, 4), (6, 4)])
+
+    def test_lead_state_turns_into_food_next_cell(self) -> None:
+        # 19:25 局核心场景：观察头 (21,20) 朝右、魔豆在 (22,21)。
+        # 不 lead 时 brain 在 (21,20) 只看平路；lead 到 (21,21) 后魔豆正下方一格 → 必须选 DOWN。
+        extra = {(22, 21): int(Cell.FOOD), (22, 20): int(Cell.SOLID),
+                 (21, 22): int(Cell.SOLID), (22, 22): int(Cell.SOLID)}
+        # 魔豆正下方/下方一格留空：吃豆后仍有活路，brain 必须为吃豆在 (21,21) 选 DOWN
+        state = make_state(25, 29, [(21, 20), (20, 20), (19, 20), (18, 20)], Dir.RIGHT, extra=extra)
+        lead = shift_state_one_cell(state, int(Dir.RIGHT))
+        assert lead is not None
+        self.assertEqual(lead.player_body[0], (21, 21))
+        action = SnakeBrain('balanced').decide(lead)
+        self.assertEqual(action.turn_to, int(Dir.DOWN))
+
+    def test_safety_turn_one_only_checks_primary_direction(self) -> None:
+        # 眼睛误读 UP 被堵，但主朝向 RIGHT 前方是空的 → 不得触发保命转向（旧 safety_turn 多候选任一被堵就发）
+        state = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT,
+                           extra={(4, 5): int(Cell.SOLID)})
+        self.assertIsNone(safety_turn_one(state, int(Dir.RIGHT)))
+        # 主朝向 RIGHT 前方 SOLID → 触发，返回 (RIGHT, 逃命方向)，逃命方向是能走的侧向
+        blocked = make_state(10, 10, [(5, 5), (5, 4), (5, 3)], Dir.RIGHT,
+                             extra={(5, 6): int(Cell.SOLID)})
+        res = safety_turn_one(blocked, int(Dir.RIGHT))
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res[0], int(Dir.RIGHT))
+        self.assertIn(res[1], (int(Dir.UP), int(Dir.DOWN)))
+
+    def test_safety_cell_blocked_allows_tail_like_next_cell_blocked(self) -> None:
+        # 2×2 占满：头 (0,0) 朝 DOWN，下一格 (1,0) 是尾格（len>2 会腾出）→ 不再当堵死（19:25 局 47.36 根因）
+        state = make_state(2, 2, [(0, 0), (0, 1), (1, 1), (1, 0)], Dir.DOWN)
+        self.assertFalse(safety_cell_blocked(state, int(Dir.DOWN)))
+        # 非尾的己身仍算堵：头 (5,5) 朝 LEFT，下一格 (5,4) 是颈（不是尾格）
+        state2 = make_state(10, 10, [(5, 5), (5, 4), (4, 4), (4, 5)], Dir.LEFT)
+        self.assertTrue(safety_cell_blocked(state2, int(Dir.LEFT)))
+
+    def test_high_score_boost_stops_near_target(self) -> None:
+        # S24：目标 ≤6 格不加速（避免高速档贴着魔豆每弯多走一格绕圈）；远处照常加速
+        near = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT,
+                          extra={(10, 11): int(Cell.FOOD)})    # 距离 6
+        far = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT,
+                         extra={(10, 12): int(Cell.FOOD)})     # 距离 7
+        for st in (near, far):
+            st.frame_dt, st.cell_dt = 0.057, 0.19
+        brain = SnakeBrain('high_score')
+        self.assertFalse(brain.decide(near).boost)
+        brain2 = SnakeBrain('high_score')
+        self.assertFalse(brain2.decide(far).boost)             # 第 1 帧确认
+        self.assertTrue(brain2.decide(far).boost)              # 第 2 帧开启
 
 
 if __name__ == '__main__':

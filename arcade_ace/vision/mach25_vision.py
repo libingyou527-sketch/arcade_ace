@@ -254,8 +254,13 @@ class Mach25Vision:
         car_half, car_y = palette.MACH25_CAR_ZONE[1], palette.MACH25_CAR_ZONE[2]
         max_area = float(palette.MACH25_CONE_MAX_AREA) * float(h * w) / _REF_AREA
         off_max = float(getattr(palette, 'MACH25_LANE_OFFSET_MAX', 2.8))
+        min_fill = float(getattr(palette, 'MACH25_CONE_MIN_FILL', 0.0))
         for b in blobs:
             if b.area > max_area:
+                continue
+            # 0.3.9 M17：填充率过滤（面积 / 外接矩形）。19:26 局用户附图实测真紫锥 fill 0.45–0.56，
+            # 假锥（近处蓝色怀表左下边缘、车底紫噪）fill 仅 0.05–0.17（被 M15 拓宽的紫色上段收进来）
+            if b.w > 0 and b.h > 0 and b.area < min_fill * float(b.w) * float(b.h):
                 continue
             x_ratio = b.cx / float(w)
             y_ratio = min(0.99, (b.bottom + oy) / float(h))  # 用锥底（更靠近车）

@@ -314,5 +314,26 @@ class TestSnakeSpikeAndItems(unittest.TestCase):
         self.assertEqual(SnakeVision._item_blob_cells(mask, self._board(), palette.SNAKE_FOOD_MIN_FRACTION), set())
 
 
+class TestSnakeS23BlindHeadGuess(unittest.TestCase):
+    """0.3.9 S23：盲帧（raw.head_cell=None）猜头 —— 取能串出最长蛇身链的候选，不再只信端点（会选到尾巴）。"""
+
+    def test_blind_head_prefers_longest_chain_over_only_endpoint_tail(self) -> None:
+        # 19:25 局 47.31s 结构复刻：橙蛇自贴，真头 (5,5) 有 2 邻格（不是端点），唯一端点是尾巴 (7,5)
+        body_cells = {(5, 5), (5, 6), (5, 7), (6, 7), (6, 6), (6, 5), (7, 5)}
+        prev = SnakeState(rows=ROWS, cols=COLS, grid=[[0] * COLS for _ in range(ROWS)],
+                          player_body=[(5, 4), (5, 3), (5, 2)], direction=1)
+        v = SnakeVision()
+        guess = v._guess_blind_head(set(body_cells), prev)
+        self.assertEqual(guess, (5, 5))
+        # 旧逻辑端点集合里只有尾巴 (7,5)（真头有 2 邻格，不是端点）→ 旧版会选尾巴把整条蛇反向
+        endpoints = [p for p in body_cells if v._neighbor_count(p, body_cells) <= 1]
+        self.assertEqual(endpoints, [(7, 5)])
+        # 最长简单链：真头与尾巴都能串满整条 7 格（并列），再由「离上帧蛇头最近」决胜：真头距 (5,4) 为 1，尾巴为 3
+        self.assertEqual(v._trace_chain_len((5, 5), set(body_cells), (5, 4)), 7)
+        self.assertEqual(v._trace_chain_len((7, 5), set(body_cells), (5, 4)), 7)
+        self.assertEqual(v._neighbor_count((5, 5), body_cells), 2)
+        self.assertEqual(v._neighbor_count((7, 5), body_cells), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
