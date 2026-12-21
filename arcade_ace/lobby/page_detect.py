@@ -69,6 +69,15 @@ class PageInfo:
     reason: str = ''
 
 
+def is_page_change(before: PageInfo, after: PageInfo) -> bool:
+    """0.3.9 修复：点击后是否已经切到「不同页面 / 不同游戏」。
+
+    用 (page, game_id) 组合判定：点「选择」后从轮播页→准备页、点「下一个游戏」后
+    轮播页换了一款游戏都算变化；只是重复读到同一页（过渡动画/加载中的中间帧）不算。
+    """
+    return (after.page, after.game_id) != (before.page, before.game_id)
+
+
 def is_locked_vehicle_texts(texts: list[str] | tuple[str, ...]) -> bool:
     """选车界面文字是否表明当前车辆未解锁。
 

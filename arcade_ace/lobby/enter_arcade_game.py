@@ -44,6 +44,7 @@ from .page_detect import (
     PageInfo,
     classify_arcade_page,
     is_locked_vehicle_texts,
+    is_page_change,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +65,14 @@ _VEHICLE_LOCKED: dict[str, bool] = {}
 _MACH25_CONFIRM_WAIT_S = 7.0
 _MACH25_PROBE_TOTAL_S = 25.0
 _MACH25_PROBE_MAX_VEHICLES = 5
+
+# 0.3.9 修复（12-21 14:11 真机局）：慢机/加载慢时点击后 1s 内还停在旧页面（过渡帧），旧代码固定
+# sleep 1.1/1.5s 后把这帧当成新页面 → 重复点「选择」/把已开始的加载判失败/连点轮播乱转。改为
+# 「点一下 → 轮询等到 (page, game_id) 真的变化再动作」，超时才重试；导航总时限放宽到能等一次加载。
+NAV_CLICK_CHANGE_TIMEOUT_S = 6.0    # 点击「单人模式/街机模式/选择/开始游戏」后等页面变化的上限
+NAV_ROTATE_CHANGE_TIMEOUT_S = 3.5   # 点「下一个游戏」后等轮播换游戏的上限
+NAV_POLL_S = 0.35                   # 轮询间隔
+NAV_DEADLINE_S = 42.0               # 单次导航总时限（旧 26s 时噬魂犬3 刚好卡在加载中判超时）
 
 
 class EnterArcadeGameOperation(ZOperation):
@@ -125,7 +134,7 @@ class EnterArcadeGameOperation(ZOperation):
     @node_from(from_name='前往电玩店')
     @operation_node(name='识别页面并导航', node_max_retry_times=const.LOBBY_MAX_RETRY)
     def navigate(self) -> OperationRoundResult:
-        deadline = time.time() + 26.0
+        deadline = time.time() + NAV_DEADLINE_S
         rotate_tries = 0
         esc_tries = 0
         unknown_tries = 0
@@ -149,7 +158,7 @@ class EnterArcadeGameOperation(ZOperation):
                     time.sleep(0.5)
                     continue
                 log.info('导航：电玩店入口 → 点击「单人模式」')
-                time.sleep(1.6)
+                self._wait_page_change(info, NAV_CLICK_CHANGE_TIMEOUT_S)
                 continue
 
             if info.page == PAGE_MODE_LIST:
@@ -161,9 +170,10 @@ class EnterArcadeGameOperation(ZOperation):
                 if hit is not None:
                     self._click(hit[1], hit[2])
                     log.info('导航：模式列表 → 点击「%s」', hit[0])
+                    self._wait_page_change(info, NAV_CLICK_CHANGE_TIMEOUT_S)
                 else:
                     log.warning('导航：模式列表页未识别到街机模式，等待重试')
-                time.sleep(1.8)
+                    time.sleep(0.5)
                 continue
 
             if info.page == PAGE_GAME_SELECT:
@@ -178,7 +188,9 @@ class EnterArcadeGameOperation(ZOperation):
                             return self.round_fail('未找到选择按钮区域定义')
                         self._click(area.center.x, area.center.y)
                     log.info('导航：游戏选择页 → 已选中「%s」，点击「选择」', self.target_name)
-                    time.sleep(1.1)
+                    if self._wait_page_change(info, NAV_CLICK_CHANGE_TIMEOUT_S) is None:
+                        log.warning('导航：点击「选择」后 %.1fs 内页面未变化（可能在加载），重新识别后再试',
+                                    NAV_CLICK_CHANGE_TIMEOUT_S)
                     continue
 
                 rotate_tries += 1
@@ -190,7 +202,9 @@ class EnterArcadeGameOperation(ZOperation):
                 self._click(next_area.center.x, next_area.center.y)
                 log.info('导航：游戏选择页 → 当前「%s」，点下一个游戏（第 %d 次）',
                          info.game_name or '未知', rotate_tries)
-                time.sleep(0.95)
+                if self._wait_page_change(info, NAV_ROTATE_CHANGE_TIMEOUT_S) is None:
+                    log.warning('导航：点下一个游戏后 %.1fs 内轮播未变化，重新识别后再试',
+                                NAV_ROTATE_CHANGE_TIMEOUT_S)
                 continue
 
             if info.page == PAGE_GAME_DETAIL:
@@ -245,7 +259,7 @@ class EnterArcadeGameOperation(ZOperation):
                 if self._click_dialog_confirm(screen):
                     time.sleep(0.8)
                     continue
-                if unknown_tries > 12:
+                if unknown_tries > 20:
                     return self.round_fail('页面识别持续未知，无法到达目标游戏')
                 time.sleep(0.45)
                 continue
@@ -503,14 +517,32 @@ class EnterArcadeGameOperation(ZOperation):
                 return False
             self._click(area.center.x, area.center.y)
         log.info('导航：准备页「%s」 → 点击开始游戏', self.target_name)
-        time.sleep(1.5)
+        # 0.3.9 修复：点击后轮询等页面变化（真机 14:12 局加载 >1.5s，旧固定 sleep 把已开始的对局误判失败）
+        changed = self._wait_page_change(info, NAV_CLICK_CHANGE_TIMEOUT_S)
+        if changed is None:
+            log.warning('导航：点击开始后 %.1fs 页面仍为准备页（游戏=%s，车辆锁定=%s）',
+                        NAV_CLICK_CHANGE_TIMEOUT_S, info.game_name or '-', info.locked_vehicle)
+            return False
+        if changed.page == PAGE_GAME_SELECT:
+            log.warning('导航：点击开始后回到了游戏选择页，重新导航')
+            return False
+        if changed.page == PAGE_GAME_DETAIL and changed.game_id != info.game_id:
+            log.warning('导航：点击开始后准备页变成了「%s」，重新导航', changed.game_name or '-')
+            return False
+        return True
 
-        after = self._detect_page(self.screenshot())
-        if after.page != PAGE_GAME_DETAIL:
-            return True
-        log.warning('导航：点击开始后页面仍为准备页（游戏=%s，车辆锁定=%s）',
-                    after.game_name or '-', after.locked_vehicle)
-        return False
+    def _wait_page_change(self, before: PageInfo, timeout: float) -> PageInfo | None:
+        """点击后轮询页面识别：直到 (page, game_id) 与点击前不同（加载中的未知页也算变化）或超时。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(NAV_POLL_S)
+            screen = self.screenshot()
+            if screen is None:
+                continue
+            info = self._detect_page(screen)
+            if is_page_change(before, info):
+                return info
+        return None
 
     # ------------------------------------------------------------ 工具
     def _click_by_keywords(self, screen: Any, keywords: tuple[str, ...],

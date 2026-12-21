@@ -12,6 +12,7 @@ from arcade_ace.lobby.page_detect import (
     PAGE_UNKNOWN,
     classify_arcade_page,
     is_locked_vehicle_texts,
+    is_page_change,
 )
 
 
@@ -72,6 +73,17 @@ class TestPageDetect(unittest.TestCase):
     def test_unknown_page(self) -> None:
         info = classify_arcade_page(['大世界', '地图', '任务'])
         self.assertEqual(info.page, PAGE_UNKNOWN)
+
+    def test_is_page_change(self) -> None:
+        """0.3.9 修复：点击后轮询页面变化——同页不算变，换页/换游戏/进加载(未知)算变。"""
+        sel_snake = classify_arcade_page(['蛇对蛇', '选择'], game_name_text='蛇对蛇', bottom_button_text='选择')
+        sel_hounds = classify_arcade_page(['噬魂犬3', '选择'], game_name_text='噬魂犬3', bottom_button_text='选择')
+        detail = classify_arcade_page(['蛇对蛇', '开始游戏'], game_name_text='蛇对蛇', bottom_button_text='开始游戏')
+        unknown = classify_arcade_page(['大世界', '地图'])
+        self.assertFalse(is_page_change(sel_snake, sel_snake))
+        self.assertTrue(is_page_change(sel_snake, sel_hounds))
+        self.assertTrue(is_page_change(sel_snake, detail))
+        self.assertTrue(is_page_change(detail, unknown))
 
 
 if __name__ == '__main__':
