@@ -9,7 +9,7 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, steer_arrived,
-                                            steer_release_reason)
+                                            steer_edge_blocked, steer_release_reason)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -206,6 +206,30 @@ class TestSteerReleaseReason(unittest.TestCase):
     def test_max_only_as_fallback(self) -> None:
         self.assertEqual(steer_release_reason(0.24, 0.25, 0.24, False), '超时')   # hold_s 被配大时的兜底
         self.assertEqual(steer_release_reason(0.25, 0.20, 0.24, False), '按时')   # 正常 config 下先命中 hold_s
+
+
+class TestSteerEdgeBlocked(unittest.TestCase):
+    """0.3.9 M13 贴边保护（12-21 17:21 局：按住被 OCR 拖成 0.38s → -0.02→1.29→惯性 2.00 顶死右墙）。"""
+
+    def test_right_from_center_allowed(self) -> None:
+        self.assertFalse(steer_edge_blocked(0.0, +1, -2, 2, 0.05))
+
+    def test_right_would_cross_right_edge_blocked(self) -> None:
+        self.assertTrue(steer_edge_blocked(1.2, +1, -2, 2, 0.05))   # 1.2+1=2.2 > 2.05
+        self.assertTrue(steer_edge_blocked(2.0, +1, -2, 2, 0.05))   # 已顶到外沿还往外打
+        self.assertFalse(steer_edge_blocked(1.0, +1, -2, 2, 0.05))  # 1.0+1=2.0 恰好贴到外沿，允许
+
+    def test_left_would_cross_left_edge_blocked(self) -> None:
+        self.assertTrue(steer_edge_blocked(-1.2, -1, -2, 2, 0.05))
+        self.assertTrue(steer_edge_blocked(-2.0, -1, -2, 2, 0.05))
+        self.assertFalse(steer_edge_blocked(-1.0, -1, -2, 2, 0.05))
+
+    def test_inward_steer_never_blocked(self) -> None:
+        self.assertFalse(steer_edge_blocked(2.0, -1, -2, 2, 0.05))   # 顶右墙 → 往左（内）永远放行
+        self.assertFalse(steer_edge_blocked(-2.0, +1, -2, 2, 0.05))
+
+    def test_zero_steer_not_blocked(self) -> None:
+        self.assertFalse(steer_edge_blocked(2.0, 0, -2, 2, 0.05))
 
 
 if __name__ == '__main__':

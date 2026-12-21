@@ -109,6 +109,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._urgent_turns: int = 0
         self._cmd_lock_cell: tuple[int, int] | None = None     # 本格已发过转向键（同格只发一次）
         self._cmd_lock_at: float = -1e9                        # 本格最近一次发键时刻（紧急补发用）
+        # 0.3.9 S16：本格已发过的转向方向 —— 同一格内不再改主意发另一个方向
+        # （12-21 17:20 局 36.16s 在 (10,13) 先 RIGHT 后 0.12s LEFT，两条命令互相打架）
+        self._cmd_lock_dir: int | None = None
         # 0.3.8 S4：hot 补发计数（同 (头,方向) 最多 HOT_RESEND_MAX 次，另有全局间隔）
         self._hot_resend_key: tuple[int, int, int] | None = None
         self._hot_resend_count: int = 0
@@ -226,6 +229,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 相位/同步/加速诊断计数清零（每局独立统计）
         self._cmd_lock_cell = None
         self._cmd_lock_at = -1e9
+        self._cmd_lock_dir = None
         self._hot_resend_key = None
         self._hot_resend_count = 0
         self._last_hot_resend_at = -1e9
@@ -300,6 +304,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._last_frame_synced = False
             self._cmd_lock_cell = None
             self._cmd_lock_at = -1e9
+            self._cmd_lock_dir = None
         self._state_frames += 1
         self._prev_state = state
 
@@ -452,7 +457,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
             labels = getattr(raw, 'labels', None) if raw is not None else None
             reason: str | None = None
             if labels and 0 <= vr < len(labels) and 0 <= vc < len(labels[vr]):
-                reason = head_reject_reason(labels, vr, vc, bool(state.invincible))
+                # 0.3.9 S15：把上次门控蛇头一起传进去 —— SOLID 格白眼离上次头太远（>2 格）一律按假头拒
+                reason = head_reject_reason(labels, vr, vc, bool(state.invincible),
+                                            prev_head=self.tracker.head)
             elif 0 <= vr < state.rows and 0 <= vc < state.cols:
                 vcell = state.grid[vr][vc]
                 if vcell == CELL_FOOD:
@@ -563,6 +570,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return
         same_cell = self._cmd_lock_cell == (head_r, head_c)
         if same_cell:
+            # 0.3.9 S16：同一格内已发过转向键 → 不再改主意发另一个方向（要换也等蛇头走到下一格）。
+            # 旧版只按 (头,方向) 计补发次数：desired 一变就重置计数、立刻发出去 → 同格 RIGHT→LEFT 互相打架。
+            if self._cmd_lock_dir is not None and int(desired) != int(self._cmd_lock_dir):
+                return
             # 同格已发过：普通转向等蛇头离开这一格；hot 时允许隔 HOT_RESEND_S 补发，
             # 但 0.3.8 S4 加了上限：同 (头,方向) ≤ HOT_RESEND_MAX 次 + 全局 ≥ HOT_RESEND_GLOBAL_S 间隔
             if not hot or (now - self._cmd_lock_at) < HOT_RESEND_S:
@@ -590,6 +601,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._send_direction(desired, head_r, head_c, now)
         self._cmd_lock_cell = (head_r, head_c)
         self._cmd_lock_at = now
+        self._cmd_lock_dir = int(desired)
         if urgent:
             tag = '，紧急转向' + ('（补发）' if same_cell else '')
         elif warn:
@@ -672,6 +684,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._send_direction(esc, hr, hc, now)
         self._cmd_lock_cell = (hr, hc)
         self._cmd_lock_at = time.monotonic()
+        self._cmd_lock_dir = int(esc)
         log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，视觉兜底[源头=%s]：门控失步但前方%s%s不可进入）',
                  now - self._play_started_at, hr, hc,
                  DIR_NAMES[blocked_dir].upper(), DIR_NAMES[esc].upper(),

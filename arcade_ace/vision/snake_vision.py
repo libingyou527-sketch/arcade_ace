@@ -252,10 +252,15 @@ class SnakeVision:
         food_mask = in_hsv_range(hsv_crop, palette.SNAKE_FOOD_HSV[0])
         power_mask = in_hsv_range(hsv_crop, palette.SNAKE_POWER_HSV[0])
         enemy_mask = in_hsv_range(hsv_crop, palette.SNAKE_ENEMY_HSV[0])
+        # 0.3.9 S15：金豆/道具的高亮光晕、描边高光（低饱和高亮）不算「被占据」——旧版每颗金豆正下方
+        # 多出一个假 SOLID 墙（12-21 17:20 局实测格 (2,23) 非棋盘 0.261 中 0.236 是光晕），蛇在空地里
+        # 往金豆走会不断触发 紧急转向/墙前预警 → 看起来就是「空地里疯狂转向」
+        glow_mask = cv2.inRange(hsv_crop, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
         eye_lo = palette.SNAKE_EYE_RGB_LO
         eye_mask = cv2.inRange(rgb_crop, eye_lo, (255, 255, 255))
 
-        ii_board = cv2.integral(board_mask)
+        # 「背景」= 棋盘底色 ∪ 高亮光晕；占用占比只用剩下真正有颜色的像素算
+        ii_board = cv2.integral(cv2.bitwise_or(board_mask, glow_mask))
         ii_player = cv2.integral(player_mask)
         ii_food = cv2.integral(food_mask)
         ii_power = cv2.integral(power_mask)
@@ -434,6 +439,12 @@ class SnakeVision:
                     ed = _direction_from_neck(labels, row, col, allowed_e, None, include_solid=True)
                     self._record_enemy_eye_head(row, col, ed)
                     continue
+                if (include_solid and not allow_solid and prev_cell is not None
+                        and abs(row - prev_cell[0]) + abs(col - prev_cell[1])
+                        > palette.SNAKE_SOLID_HEAD_MAX_STEP):
+                    # 0.3.9 S15：SOLID 格上的白眼离上次蛇头太远（蛇每步只走 1 格）→ 金豆/障碍高光，
+                    # 例：12-21 17:20 局 37.05s 把 4~5 格外的金豆高光 (11,13) 当成蛇头（脖子是邻格橙身绕过了 S11）
+                    continue
                 body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
                 if resync:
                     if body_nbrs < 1:
@@ -499,6 +510,11 @@ class SnakeVision:
                 # 0.3.9 S11：单眼落在纯 SOLID 格上（不与橙色身体相邻）→ 敌蛇，不进玩家头候选
                 ed = _direction_from_neck(labels, row, col, (0, 1, 2, 3), None, include_solid=True)
                 self._record_enemy_eye_head(row, col, ed)
+                continue
+            if (include_solid and not allow_solid and prev_cell is not None
+                    and abs(row - prev_cell[0]) + abs(col - prev_cell[1])
+                    > palette.SNAKE_SOLID_HEAD_MAX_STEP):
+                # 0.3.9 S15：同 _detect_head_by_eyes —— SOLID 格白眼离上次蛇头太远 = 金豆/障碍高光
                 continue
             body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
             if include_solid:
@@ -855,13 +871,16 @@ def _player_neighbor_count(labels: list[list[str]], r: int, c: int) -> int:
 
 
 def head_reject_reason(labels: list[list[str]] | None, row: int, col: int,
-                       invincible: bool) -> str | None:
+                       invincible: bool, prev_head: tuple[int, int] | None = None) -> str | None:
     """0.3.9 修复（S12）：蛇头格是否应被「假蛇头过滤」拒掉，返回 'food'/'power'/'solid' 或 None。
 
     旧逻辑：蛇头格标 SOLID 且非无敌 → 一律拒（当成敌蛇头）。真机 12-21 14:13 局蛇头刚滑进
     过渡帧/彩色边缘格时该格临时被标 SOLID，真头被拒 → 门控失步 → 视觉兜底拿错位蛇头乱发键。
     新口径与 vision 的 allow_solid 一致：SOLID 格四邻还有 PLAYER 橙身（蛇头接着自己的身体）→
     视为真头过渡帧，不拒；只有孤立的纯 SOLID 格（敌蛇白眼+紫身）才拒。
+
+    0.3.9 S15：即使四邻有橙身，若该 SOLID 格离上次蛇头 > SNAKE_SOLID_HEAD_MAX_STEP（蛇每步只走 1 格）
+    → 仍按 'solid' 拒（例：12-21 17:20 局 37.05s 的 (11,13) 金豆高光，脖子 (10,13) 是橙身绕过了 S11）。
     """
     if not labels or not (0 <= row < len(labels)) or not (0 <= col < len(labels[row])):
         return None
@@ -870,8 +889,13 @@ def head_reject_reason(labels: list[list[str]] | None, row: int, col: int,
         return 'food'
     if lab == 'POWER':
         return 'power'
-    if lab == 'SOLID' and not invincible and _player_neighbor_count(labels, row, col) == 0:
-        return 'solid'
+    if lab == 'SOLID' and not invincible:
+        if _player_neighbor_count(labels, row, col) == 0:
+            return 'solid'
+        if prev_head is not None and (
+                abs(row - prev_head[0]) + abs(col - prev_head[1])
+                > palette.SNAKE_SOLID_HEAD_MAX_STEP):
+            return 'solid'
     return None
 
 

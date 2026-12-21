@@ -14,10 +14,20 @@
 - M8：`vision.analyze(screen, lane=self._lane)` 只传实测车道；按住后车锚没动 → 告警「按键未生效」。
 - M9：结算得分只取「本轮得分」（`extract_round_score_from_words`），不再取 max / 最高得分。
 - M3 换道决策默认关闭（`mach25_enable_m3=False`）：配置打开即启用换道（2026-12-21 起 M1 离线指标只作视觉层诊断参考、不再是门禁；M3 去留由实机验证决定）；默认关时只做门禁 + 结算。
+
+0.3.9 M13（12-21 17:21 局：M3 开、2694 分 12.0s）：
+- 实机日志：`松开 right（到位，按住 0.38s，实测车道 -0.02→1.29）` → 惯性滑到 2.00 顶死右墙 → 之后 left 4 次
+  「告警 按键未生效（车锚 x 0.654 未动）」→ GAME OVER。根因：按住 0.20s 的松手只在主循环每帧 `_poll_steer`
+  里检查，而主循环会被 HUD/结算 OCR 阻塞 0.1~0.2s → 0.20s 被拖成 0.38s → 160~180ms ≈ 1.5 条车道。
+- 改为 **独立 `threading.Timer` 定时松手**（到 `MACH25_STEER_HOLD_S` 立刻 `release_dir`，主循环下一帧补日志）；
+  `_poll_steer` 的按满/超时分支保留作兜底，两路都用 `_steer_token` 代次号防重复松手。
+- 贴边保护：`steer_edge_blocked(lane, steer, lo, hi, margin)`（mach25_brain）—— 再往外打预计越过车道外沿
+  就不发键（17:21 局 2.00 顶墙后 left 无响应、17:06 局贴左墙后 right 6 次无响应，都是先冲过外沿才失控）。
 """
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -34,7 +44,8 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import Mach25Action, Mach25Brain, Mach25State, steer_arrived, steer_release_reason
+from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, steer_arrived,
+                           steer_edge_blocked, steer_release_reason)
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -89,6 +100,12 @@ class Mach25Op(BaseArcadeGameOp):
         self._steer_dir: int = 0                   # 当前转向符号：+1 右 / -1 左（M7 单向到位判定用）
         self._steer_start_car_x: float = 0.0
         self._steer_warned: bool = False
+        # 0.3.9 M13：独立定时松手（主循环被 OCR 阻塞时也能按满 hold_s 就松手）+ 代次号防重复松手
+        self._steer_lock = threading.RLock()
+        self._steer_token: int = 0
+        self._steer_timer: threading.Timer | None = None
+        self._timer_released: tuple[str, float, int] | None = None   # 定时器已松手待主线程补日志 (方向, 按住秒, 符号)
+        self._last_edge_skip_at: float = -1e9
         self._anchor_fallback_frames: int = 0
         self._res_checked: bool = False
 
@@ -406,13 +423,23 @@ class Mach25Op(BaseArcadeGameOp):
         self._lane = measured
 
     def _poll_steer(self, raw: Any) -> None:
-        """0.3.9 M7/M12：按住方向键期间每帧读实测车道 —— 按满 `MACH25_STEER_HOLD_S`（0.20s）即松手。
+        """0.3.9 M7/M12/M13：按住方向键期间每帧读实测车道 —— 按满 `MACH25_STEER_HOLD_S`（0.20s）即松手。
 
         实机教训（12-21 17:06 局，M3 第一次真发键）：车锚读数在按住期间远滞后于车身（松手时只读到 -0.50 道，
         松手后惯性继续滑到 -1.97≈-2.1 道贴左墙），「单向到位（目标−0.35 道）」在按住期间等不到 → 吃满
         `HOLD_MAX_S=0.30`（实际 0.33s）→ 连换 2 条撞墙。故改为：按够定稿 0.20s 就松手（200ms 4/4「换 1 条」，
         松手后惯性刚好滑到位）；`到位` 只作为松手原因标注（`steer_release_reason`）；`HOLD_MAX_S=0.24` 仅异常兜底。
+
+        0.3.9 M13（12-21 17:21 局）：主循环会被 HUD/结算 OCR 阻塞 0.1~0.2s，只在这里查按住时长会把 0.20s 拖到
+        0.38s（实测 -0.02→1.29→惯性 2.00 顶墙）→ 松手改由 `_timer_release` 定时器保证；本函数先补定时器松手日志。
         """
+        pending = self._timer_released
+        if pending is not None:
+            with self._steer_lock:
+                self._timer_released = None
+            direction, held, steer_dir = pending
+            self._log_steer_release(direction, held, steer_dir, raw)
+            return
         if self._steering is None:
             return
         hold_s = float(palette.MACH25_STEER_HOLD_S)
@@ -431,52 +458,101 @@ class Mach25Op(BaseArcadeGameOp):
             self._release_steer(why, raw)
 
     def _release_steer(self, why: str, raw: Any) -> None:
-        direction = self._steering
-        if direction is None:
-            return
-        try:
-            self.release_dir(direction)
-        except Exception:
-            log.error('25马赫：松开方向键失败', exc_info=True)
-        self._steering = None
-        self._steer_dir = 0
-        self._steer_released_mono = time.monotonic()
-        held = self._steer_released_mono - self._steer_started_mono
-        moved = self._lane - self._steer_start_lane
+        """主循环兜底松手（按满 hold_s / 超时）；正常路径由 M13 定时器 `_timer_release` 先松手。"""
+        with self._steer_lock:
+            direction = self._steering
+            if direction is None:
+                return
+            steer_dir = self._steer_dir
+            self._steer_token += 1          # 作废可能还在排队的定时器
+            try:
+                self.release_dir(direction)
+            except Exception:
+                log.error('25马赫：松开方向键失败', exc_info=True)
+            self._steering = None
+            self._steer_dir = 0
+            self._steer_released_mono = time.monotonic()
+            held = self._steer_released_mono - self._steer_started_mono
+        self._log_steer_release(direction, held, steer_dir, raw, why=why)
+
+    def _timer_release(self, token: int) -> None:
+        """0.3.9 M13：独立定时器到 `HOLD_S` 立即松手（不受主循环 OCR/取帧阻塞影响）；日志留主线程下帧补。"""
+        with self._steer_lock:
+            if token != self._steer_token or self._steering is None:
+                return
+            direction = self._steering
+            steer_dir = self._steer_dir
+            try:
+                self.release_dir(direction)
+            except Exception:
+                log.error('25马赫：定时松开方向键失败', exc_info=True)
+            now_mono = time.monotonic()
+            self._steering = None
+            self._steer_dir = 0
+            self._steer_released_mono = now_mono
+            self._timer_released = (direction, now_mono - self._steer_started_mono, steer_dir)
+
+    def _log_steer_release(self, direction: str, held: float, steer_dir: int, raw: Any,
+                           why: str | None = None) -> None:
+        if why is None:
+            anchor_ok = bool(getattr(raw, 'anchor_ok', False))
+            arrived = anchor_ok and steer_arrived(self._lane, self._steer_target_lane, steer_dir,
+                                                  float(palette.MACH25_STEER_ARRIVE_TOL))
+            why = steer_release_reason(held, float(palette.MACH25_STEER_HOLD_S),
+                                       float(palette.MACH25_STEER_HOLD_MAX_S), arrived) or '按时'
         log.info('25马赫：松开 %s（%s，按住 %.2fs，实测车道 %.2f→%.2f，车锚 x %.3f→%.3f）',
                  direction, why, held, self._steer_start_lane, self._lane,
                  self._steer_start_car_x, float(raw.car_x))
+        moved = self._lane - self._steer_start_lane
         if not self._steer_warned and abs(moved) < 0.05:
             log.warning('25马赫：告警 按键未生效（按住 %s %.2fs 后实测车道仍 %.2f，车锚 x %.3f→%.3f 未动）',
                         direction, held, self._lane, self._steer_start_car_x, float(raw.car_x))
 
     def _apply_steer(self, steer: int, raw: Any) -> None:
-        """0.3.9 M7：发起一次闭环保持 —— hold_dir 按下，不在这里按指令改 self._lane。"""
-        if steer == 0 or self._steering is not None:
+        """0.3.9 M7/M13：发起一次闭环保持 —— hold_dir 按下 + 独立定时器到 HOLD_S 松手；不按指令改 self._lane。"""
+        if steer == 0:
             return
         if not self._race_ready:
             return  # 门禁没过：绝不发方向键（会变成在选车界面切车）
         if not self._m3_enabled:
             return  # M3 关闭：不发方向键（brain 已返回 keep，这里再兜一道）
-        mono = time.monotonic()
-        if mono - self._steer_released_mono < float(palette.MACH25_STEER_COOLDOWN_S):
-            return  # 松手后 0.1s 内不再发
-        if abs(self._lane) > self._hi + 1e-6:
-            log.warning('25马赫：实测车道越界（%.2f），按边界钳制', self._lane)
-            self._lane = clamp(self._lane, float(self._lo), float(self._hi))
-        target = clamp(self._lane + steer, float(self._lo), float(self._hi))
-        if abs(target - self._lane) < 1e-6:
-            return
-        direction = 'left' if steer < 0 else 'right'
-        if not self.hold_dir(direction):
-            return
-        self._steering = direction
-        self._steer_started_mono = mono
-        self._steer_start_lane = self._lane
-        self._steer_target_lane = target
-        self._steer_dir = 1 if steer > 0 else -1
-        self._steer_start_car_x = float(raw.car_x)
-        self._steer_warned = False
+        with self._steer_lock:
+            if self._steering is not None:
+                return
+            mono = time.monotonic()
+            if mono - self._steer_released_mono < float(palette.MACH25_STEER_COOLDOWN_S):
+                return  # 松手后冷却期内（等惯性滑停）不再发
+            if abs(self._lane) > self._hi + 1e-6:
+                log.warning('25马赫：实测车道越界（%.2f），按边界钳制', self._lane)
+                self._lane = clamp(self._lane, float(self._lo), float(self._hi))
+            if steer_edge_blocked(self._lane, int(steer), self._lo, self._hi,
+                                  float(palette.MACH25_STEER_EDGE_MARGIN)):
+                # 0.3.9 M13 贴边保护：再往外打预计越过车道外沿 → 不发键（日志限频，防每帧刷屏）
+                if mono - self._last_edge_skip_at >= 0.5:
+                    self._last_edge_skip_at = mono
+                    log.info('25马赫：跳过 %s（贴边保护：实测车道 %.2f，外沿 %d，不再往外打）',
+                             'right' if steer > 0 else 'left', self._lane,
+                             self._hi if steer > 0 else self._lo)
+                return
+            target = clamp(self._lane + steer, float(self._lo), float(self._hi))
+            if abs(target - self._lane) < 1e-6:
+                return
+            direction = 'left' if steer < 0 else 'right'
+            if not self.hold_dir(direction):
+                return
+            self._steering = direction
+            self._steer_started_mono = mono
+            self._steer_start_lane = self._lane
+            self._steer_target_lane = target
+            self._steer_dir = 1 if steer > 0 else -1
+            self._steer_start_car_x = float(raw.car_x)
+            self._steer_warned = False
+            self._steer_token += 1
+            token = self._steer_token
+            timer = threading.Timer(float(palette.MACH25_STEER_HOLD_S), self._timer_release, args=(token,))
+            timer.daemon = True
+            self._steer_timer = timer
+            timer.start()
         log.info('25马赫：按下 %s（目标车道 %.2f，实测车道 %.2f，车锚 x=%.3f）',
                  direction, target, self._lane, float(raw.car_x))
 

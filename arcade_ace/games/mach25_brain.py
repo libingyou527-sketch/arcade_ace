@@ -68,6 +68,20 @@ def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool
     return None
 
 
+def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float) -> bool:
+    """0.3.9 M13 贴边保护：这一步打过去预计会越过车道外沿（+容差）→ 不允许发键。
+
+    12-21 17:21 局：实测车道 -0.02 按 right 0.20s 本应换 1 条到 ~1.0，但主循环被 OCR 阻塞把按住拖到 0.38s
+    → 松手时 1.29、惯性继续滑到 2.00 顶死右墙（随后 left 4 次车锚 0.654 纹丝不动，4s 后 GAME OVER）。
+    按住时长已交给独立定时器保证（M13）；这里再兜一层：lane ± 1 超出 [lo, hi] 一个容差之外就不发。
+    """
+    if steer > 0:
+        return float(lane) + 1.0 > float(hi) + float(margin)
+    if steer < 0:
+        return float(lane) - 1.0 < float(lo) - float(margin)
+    return False
+
+
 @dataclass
 class Hazard:
     """尖锥/路障。lane 为浮点车道坐标（0=中央，负左正右），y 为归一化屏幕 y（越大越靠近车）。"""
