@@ -65,7 +65,7 @@ python -B -m unittest discover -s tests -t .
 │   ├── core/                   # 输入驱动、帧读取、节流
 │   └── data/                   # 游戏元数据、阈值、商店优先级、成就图鉴
 ├── docs/                       # 设计方案、高端策略、成就路线、校准指南
-├── tools/                      # 手动标定专用、非运行依赖（calibrate_mach25_steer.py：25马赫换道长按时长，只读车锚、不改阈值；arcade_ace 运行时不 import，打包不需要）
+├── tools/                      # 非运行依赖（arcade_ace 运行时不 import，打包/上机不需要）：calibrate_mach25_steer.py（手动标定专用：25马赫换道长按时长，只读车锚、不改阈值）；eval_mach25_m1.py（M1 验收专用：单实例+假时钟0.5s/帧+实测车锚闭环+绝对车道确定性重跑，holdout 带锥帧 <30 退出码 3、不得用于 M1 达标判定）
 └── tests/                      # 纯算法与结构单元测试
 ```
 

@@ -201,6 +201,7 @@ MACH25_INV_SPEED_TOL = 12
 #   train 锥落整数道 tol0.30=0.643 / tol0.35=0.735（98 锥），holdout 0.719 / 0.812（32 锥）；相对偏移 train 0.602/0.704、holdout 0.656/0.781
 # 历史初测（0.3.8 口径：每帧新建实例、lane=0、相对偏移，跨帧状态不生效）：train 0.654/0.760、holdout 0.769/0.846（52 锥）
 # 作废：0.3.9 首测 holdout 0.679/0.786 系回放用真墙钟致静止过滤误丢锥（不可复现），勿引用；全部口径说明见 docs/校准指南.md §5。未达 90–95%
+# （holdout 13 帧带锥/32 锥 <30 帧门槛 → 达标判定暂缓；验收脚本 tools/eval_mach25_m1.py，M1 验收专用、非运行依赖）
 MACH25_LANE_PITCH_K = 0.15
 MACH25_LANE_PITCH_YH = 0.295
 MACH25_LANE_PITCH_MIN = 0.020
