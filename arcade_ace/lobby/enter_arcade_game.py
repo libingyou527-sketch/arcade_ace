@@ -517,19 +517,33 @@ class EnterArcadeGameOperation(ZOperation):
                 return False
             self._click(area.center.x, area.center.y)
         log.info('导航：准备页「%s」 → 点击开始游戏', self.target_name)
-        # 0.3.9 修复：点击后轮询等页面变化（真机 14:12 局加载 >1.5s，旧固定 sleep 把已开始的对局误判失败）
-        changed = self._wait_page_change(info, NAV_CLICK_CHANGE_TIMEOUT_S)
-        if changed is None:
-            log.warning('导航：点击开始后 %.1fs 页面仍为准备页（游戏=%s，车辆锁定=%s）',
-                        NAV_CLICK_CHANGE_TIMEOUT_S, info.game_name or '-', info.locked_vehicle)
-            return False
-        if changed.page == PAGE_GAME_SELECT:
-            log.warning('导航：点击开始后回到了游戏选择页，重新导航')
-            return False
-        if changed.page == PAGE_GAME_DETAIL and changed.game_id != info.game_id:
-            log.warning('导航：点击开始后准备页变成了「%s」，重新导航', changed.game_name or '-')
-            return False
-        return True
+        # 0.3.9 修复2（12-21 14:41 真机局）：点击开始后的 1~2 秒游戏在切场景/加载，OCR 会把准备页
+        # 读成「准备页但游戏名读不到（-）」「游戏选择页」等过渡帧——首版修复据此判失败/回轮播，
+        # 蛇对蛇直接进不去。现在只要「连续 2 次不再是同游戏准备页」就算已开始（未知页=加载中同样算）；
+        # 只有轮询到超时仍然稳定是「同游戏准备页」才判点击未生效（返回 False 重试）。
+        deadline = time.time() + NAV_CLICK_CHANGE_TIMEOUT_S
+        left_detail = 0
+        last: PageInfo | None = None
+        while time.time() < deadline:
+            time.sleep(NAV_POLL_S)
+            screen = self.screenshot()
+            if screen is None:
+                continue
+            last = self._detect_page(screen)
+            if last.page == PAGE_GAME_DETAIL and last.game_id == info.game_id:
+                left_detail = 0
+                continue
+            left_detail += 1
+            if left_detail >= 2:
+                log.info('导航：点击开始后已离开准备页（%s 游戏=%s），判定已开始',
+                         PAGE_NAMES.get(last.page, last.page), last.game_name or '-')
+                return True
+        if left_detail >= 1 and last is not None:
+            log.info('导航：点击开始后已离开准备页（%s），判定已开始', PAGE_NAMES.get(last.page, last.page))
+            return True
+        log.warning('导航：点击开始后 %.1fs 页面仍为准备页（游戏=%s，车辆锁定=%s）',
+                    NAV_CLICK_CHANGE_TIMEOUT_S, info.game_name or '-', info.locked_vehicle)
+        return False
 
     def _wait_page_change(self, before: PageInfo, timeout: float) -> PageInfo | None:
         """点击后轮询页面识别：直到 (page, game_id) 与点击前不同（加载中的未知页也算变化）或超时。"""
