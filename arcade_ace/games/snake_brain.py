@@ -277,6 +277,30 @@ def safety_turn(state: SnakeState, candidate_dirs: list[int],
     return None
 
 
+def pick_safety_head(vision_head: tuple[int, int] | None,
+                     body_head: tuple[int, int] | None,
+                     tracker_head: tuple[int, int] | None,
+                     stalled: bool) -> tuple[tuple[int, int] | None, str]:
+    """失步保命兜底「用哪个蛇头做判定」（0.3.9 修复3：12-21 14:44 局空地里疯狂换方向）。
+
+    - 本帧眼睛确认到的蛇头（vision_head = raw.head_cell 过假头过滤后）优先 → 'vision'；
+    - 盲帧（本帧眼睛没给出头）不立刻反应：失步时门控头/视觉状态头都滞后 1~3 格，拿它们判
+      「前方不可进入」几乎必然误报（头已前移，它「前方」那格其实是自己的身子）→ 一路发作就是
+      每帧乱转；盲帧返回 (None, '') 让蛇保持当前朝向，等下一帧眼睛回来再判；
+    - 只有门控头龄真正超时（stalled：> max(STALL_MIN_S, 3×cell_dt) 没换格）才退回本帧视觉状态头
+      → 'state'，再不行用门控头 → 'tracker'。
+    """
+    if vision_head is not None:
+        return (int(vision_head[0]), int(vision_head[1])), 'vision'
+    if not stalled:
+        return None, ''
+    if body_head is not None:
+        return (int(body_head[0]), int(body_head[1])), 'state'
+    if tracker_head is not None:
+        return (int(tracker_head[0]), int(tracker_head[1])), 'tracker'
+    return None, ''
+
+
 class SnakeBrain:
     """基于「可达空间 + 道具寻路 + 危险邻接 + 贴边环游」的贪吃蛇策略。"""
 

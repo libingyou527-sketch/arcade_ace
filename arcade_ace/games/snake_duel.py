@@ -19,8 +19,8 @@ from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, r
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
                           OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                          lookahead_blocked, next_cell_blocked, safety_turn, wall_blocked, wall_escape_dir,
-                          wall_lookahead_blocked, wall_safety_turn)
+                          lookahead_blocked, next_cell_blocked, pick_safety_head, safety_turn, wall_blocked,
+                          wall_escape_dir, wall_lookahead_blocked, wall_safety_turn)
 from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, _axis_dir, cell_period_sample, select_cell_dt
 
 if TYPE_CHECKING:
@@ -617,14 +617,13 @@ class SnakeDuelOp(BaseArcadeGameOp):
         - 去重（C7-3）：同一 (头, 逃命方向) 去重窗口 VISION_SAFETY_DEDUP_S（120ms），窗口外允许补发
           （该转向被后续命令覆盖后还能再发，不会卡死）。
         """
-        head = vision_head
-        head_src = 'vision'
-        if head is None and raw is not None and raw.head_cell is not None:
-            head = (int(raw.head_cell[0]), int(raw.head_cell[1]))
-            head_src = 'raw'
-        if head is None and self.tracker.head is not None:
-            head = (int(self.tracker.head[0]), int(self.tracker.head[1]))
-            head_src = 'tracker'
+        # 0.3.9 修复3（12-21 14:44 局「空地里疯狂换方向」）：兜底判定只认「本帧眼睛确认到的蛇头」；
+        # 盲帧（raw.head_cell=None）不拿失步时滞后的门控头/猜的橙色端点乱转 —— 头已前移 1~3 格，
+        # 滞后格子「前方」其实是自己的身子 → 几乎每帧误报 → 一路假急转（该局 2s 内 13 条命令 6 条兜底）。
+        # 盲帧仅在门控头龄真的超时（stalled）才退回本帧视觉状态头兜底。判定口径见 pick_safety_head。
+        body_head = state.player_body[0] if state.player_body else None
+        head, head_src = pick_safety_head(vision_head, body_head, self.tracker.head,
+                                          bool(self.tracker.stalled(now)))
         if head is None:
             return
         hr, hc = head
@@ -641,21 +640,23 @@ class SnakeDuelOp(BaseArcadeGameOp):
             if d is not None and 0 <= int(d) < 4 and int(d) not in cands:
                 cands.append(int(d))
 
-        _add(self.tracker.dir)
-        _add(int(state.direction))
+        _add(int(state.direction))          # 本帧视觉朝向（眼睛给的）最可信，放第一个
         body = sstate.player_body
         if len(body) >= 2:
             dr = body[0][0] - body[1][0]
             dc = body[0][1] - body[1][1]
             if dr or dc:
                 _add(_axis_dir(dr, dc))
+        _add(self.tracker.dir)              # 门控朝向放最后：失步时可能滞后于真实朝向
         if not cands:
             return
         if state.invincible:
             res = wall_safety_turn(sstate, cands, head)
         else:
-            blocked_cells = set(self.tracker.body or ()) | set(sstate.player_body)
-            res = safety_turn(sstate, cands, blocked_cells)
+            # 0.3.9 修复3：不再并入 tracker.body —— 走到这一支说明门控本来就失步，tracker.body 是旧蛇身，
+            # 早已腾空的格子会被当成「前方不可进入」→ 假急转（14:44 局 10.69s 在 (15,19) 被旧身格
+            # (15,18) 坑成 LEFT 不可进入，发了假 UP 钻进死胡同送命）。本帧视觉蛇身已在 sstate.grid 标 PLAYER。
+            res = safety_turn(sstate, cands)
         if res is None:
             return
         blocked_dir, esc = res

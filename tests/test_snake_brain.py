@@ -5,8 +5,9 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                                          lookahead_blocked, next_cell_blocked, safety_cell_blocked, safety_turn,
-                                          wall_blocked, wall_lookahead_blocked, wall_safety_turn)
+                                          lookahead_blocked, next_cell_blocked, pick_safety_head,
+                                          safety_cell_blocked, safety_turn, wall_blocked, wall_lookahead_blocked,
+                                          wall_safety_turn)
 
 
 def make_state(rows: int, cols: int, body: list[tuple[int, int]], direction: int,
@@ -331,6 +332,28 @@ class TestSnakeBrain(unittest.TestCase):
         # 默认 body_reliable=True / inv_uncertain=False
         self.assertTrue(solid.body_reliable)
         self.assertFalse(solid.inv_uncertain)
+
+
+class TestPickSafetyHead(unittest.TestCase):
+    """0.3.9 修复3：失步兜底蛇头选择（盲帧不再拿滞后的门控头乱转）。"""
+
+    def test_vision_head_wins(self) -> None:
+        # 本帧眼睛确认到头：优先用它，不管 stalled
+        head, src = pick_safety_head((5, 6), (4, 6), (3, 6), stalled=False)
+        self.assertEqual(head, (5, 6))
+        self.assertEqual(src, 'vision')
+        head2, src2 = pick_safety_head((5, 6), None, None, stalled=True)
+        self.assertEqual((head2, src2), ((5, 6), 'vision'))
+
+    def test_blind_frame_not_stalled_returns_none(self) -> None:
+        # 盲帧（眼睛没给头）且门控头龄没过阈值 → 不出手（保持当前朝向）
+        self.assertEqual(pick_safety_head(None, (4, 6), (3, 6), stalled=False), (None, ''))
+
+    def test_blind_frame_stalled_falls_back(self) -> None:
+        # 头龄真的超时：先用本帧视觉状态头，没有才用门控头
+        self.assertEqual(pick_safety_head(None, (4, 6), (3, 6), stalled=True), ((4, 6), 'state'))
+        self.assertEqual(pick_safety_head(None, None, (3, 6), stalled=True), ((3, 6), 'tracker'))
+        self.assertEqual(pick_safety_head(None, None, None, stalled=True), (None, ''))
 
 
 if __name__ == '__main__':
