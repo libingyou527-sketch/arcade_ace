@@ -65,7 +65,7 @@ python -B -m unittest discover -s tests -t .
 │   ├── core/                   # 输入驱动、帧读取、节流
 │   └── data/                   # 游戏元数据、阈值、商店优先级、成就图鉴
 ├── docs/                       # 设计方案、高端策略、成就路线、校准指南
-├── tools/                      # 非运行依赖（arcade_ace 运行时不 import，打包/上机不需要）：calibrate_mach25_steer.py（手动标定专用：25马赫换道长按时长，只读车锚、不改阈值）；eval_mach25_m1.py（M1 视觉层诊断专用、非门禁：单实例+假时钟 `--dt`（=抽帧间隔）+实测车锚闭环+绝对车道，只评视觉层不依赖 M3；默认 tail=最后≥30帧带锥作 holdout；诊断参照（方案 A）=holdout 带锥数≥200 才判定（带锥帧≥30 仅出参考数字下限，不足 exit 3；<200 锥 exit 4 不判定）、tol0.30 点估计≥0.90 且 Wilson 下界≥0.85；分桶诊断只读；假时钟 patch 仅脚本内）
+├── tools/                      # 非运行依赖（arcade_ace 运行时不 import，打包/上机不需要）：calibrate_mach25_steer.py（手动标定专用：25马赫换道长按时长，只读车锚、不改阈值）；eval_mach25_m1.py（M1 视觉层诊断专用、非门禁：单实例+假时钟 `--dt`（=抽帧间隔）+实测车锚闭环+绝对车道，只评视觉层不依赖 M3；默认 tail=最后≥30帧带锥作 holdout；诊断参照（方案 A）=holdout 带锥数≥200 才判定（带锥帧≥30 仅出参考数字下限，不足 exit 3；<200 锥 exit 4 不判定）、tol0.30 点估计≥0.90 且 Wilson 下界≥0.85；分桶诊断只读；假时钟 patch 仅脚本内）; compare_simple.py（极简对照实验专用、非运行依赖：蛇 10 类合成场景 + 噬魂犬全部 ring 稳定帧重放，比对 `snake_simple.py`/`hounds_simple.py` 与现役 brain）
 └── tests/                      # 纯算法与结构单元测试
 ```
 
