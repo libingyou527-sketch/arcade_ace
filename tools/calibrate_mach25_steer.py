@@ -32,6 +32,8 @@
 只要**绝区零已打开（建议无边框窗口/窗口化；独占全屏下 GDI 截图可能是黑屏）、人已在 25 马赫比赛直道**即可；
 不要和 ZZZ-OD 的自动任务同时跑（会抢键盘）。脚本每次发键前都会把游戏窗口切到前台（在终端按回车后前台是终端，
 不切会打空），所以**回车之后不要再去点终端窗口**。
+**权限**：绝区零是管理员进程（High 完整性），普通权限的终端发键会被 Windows UIPI 拦截（SendInput 返回成功但游戏收不到）。
+脚本默认在非管理员时自动弹 UAC 重开自己（新开「管理员: cmd」窗口跑同一条命令）；`--no-elevate` 可关闭。
 
 可选参数：`--hold-ms 300,600,1000,1500,2000 --trials 3 --settle 0.8 --left-key a --right-key d`。
 跑完把打印出来的表格整段贴回给助手，由助手定最终 `MACH25_STEER_HOLD_S` 并写进 docs/校准指南.md。
@@ -109,6 +111,35 @@ _INPUT_KEYBOARD = 1
 #   keybd_event    = 旧 API（第一轮用的就是这个，实测未被游戏接收）
 #   postmessage    = PostMessage WM_KEYDOWN/WM_KEYUP 到游戏窗口（不依赖系统键态，最后兜底）
 _INJECT_METHODS = ('sendinput_scan', 'sendinput_vk', 'keybd_event', 'postmessage')
+
+
+# ============================================================ 权限（UIPI）：游戏是管理员进程 → 脚本也必须提权
+def _is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _win_quote(s: str) -> str:
+    if not s or any(ch in s for ch in ' \t"'):
+        return '"' + s.replace('"', '\\"') + '"'
+    return s
+
+
+def _relaunch_elevated() -> bool:
+    """用 UAC 提权重开自己（新窗口 cmd /k 保持不关，便于复制输出）。返回是否成功发起。"""
+    try:
+        exe = os.path.abspath(sys.executable)
+        script = os.path.abspath(__file__)
+        cmd = f'"{exe}" "{script}"'
+        for a in sys.argv[1:]:
+            cmd += ' ' + _win_quote(a)
+        params = f'/k ""{cmd}""'
+        rc = ctypes.windll.shell32.ShellExecuteW(None, 'runas', 'cmd.exe', params, None, 1)
+        return int(rc) > 32
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _find_game_hwnd() -> int | None:
@@ -579,7 +610,23 @@ def main() -> int:
     ap.add_argument('--max-retry', type=int, default=3, help='单次采样作废后的最大重测次数')
     ap.add_argument('--backend', choices=('auto', 'standalone', 'zzz_od'), default='auto',
                     help='auto=能 import zzz_od 就用它，否则独立后端（默认）')
+    ap.add_argument('--no-elevate', action='store_true',
+                    help='不自动请求管理员权限（默认：非管理员时弹 UAC 以管理员重开，否则对管理员权限的游戏发键会被 UIPI 拦截）')
     args = ap.parse_args()
+
+    if os.name == 'nt' and not args.no_elevate:
+        if _is_admin():
+            print('[标定] 当前权限：管理员 ✓', flush=True)
+        else:
+            print('[标定] 当前终端不是管理员权限；绝区零以管理员身份运行，普通权限进程往它注入按键会被 '
+                  'Windows(UIPI) 拦截（SendInput/keybd_event 返回成功但游戏收不到）→ 正在请求以管理员身份重开…',
+                  flush=True)
+            if _relaunch_elevated():
+                print('[标定] 已弹出 UAC 提权窗口：请点“是”，在新开的「管理员: cmd」窗口里继续（它会自动跑同一条命令）；'
+                      '本窗口可关闭。', flush=True)
+                return 0
+            print('[标定] 提权失败/被拒绝 → 继续用当前权限跑（发键可能仍无效）。'
+                  '也可手动：开始菜单搜 cmd → 右键「以管理员身份运行」→ 再跑同一条命令', flush=True)
 
     _ensure_zzz_src(args.zzz_src)
     try:
