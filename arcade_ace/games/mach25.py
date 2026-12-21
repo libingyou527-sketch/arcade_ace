@@ -6,11 +6,11 @@
 - 结算：中心面板 ROI 每 0.8s OCR，连续 2 次命中 END_WORDS 才结束；`time_left ≤ 0` 也走结束；240s 兜底保留。
 
 0.3.9 M7/M8/M9/M11：
-- M7 闭环转向：`hold_dir` 按下（key_down）→ 按住期间每帧读实测 `raw.car_x` 换算车道 → M7 单向到位（沿转向方向
-  ≥ 目标−0.35 道即到位、过冲也松手；仅本帧 `anchor_ok=True` 时采信）或超时 `MACH25_STEER_HOLD_MAX_S=0.30s` 松手
-  （MAX 是防过冲兜底，闭环到位优先）；松手后 0.1s 内不再发；`self._lane` 只由实测 car_x 换算（不再按指令写死），
-  锚点 fallback 时保持上次实测值；`MACH25_STEER_HOLD_S=0.20` 由 M10 标定回填（2026-12-21：200ms→0.63/0.87/0.93/0.96 道 4/4「换 1 条」；
-  150/180ms 不稳、300ms 已连换 2 条；抖动 ±0.3 道、非单调 → 精度靠 raw.car_x 闭环，时长只做最小按住与上限兜底）。
+- M7/M12 转向：`hold_dir` 按下（key_down）→ 按满 `MACH25_STEER_HOLD_S=0.20s` 即松手（2026-12-21 17:06 实机：闭环
+  「到位」在按住期间读不到〔车松手后还惯性滑 ~0.5 道〕，等到位会吃满 MAX=0.30s→实际 0.33s→连换 2 条撞左墙；
+  标定 200ms 4/4「换 1 条」→ 按够 0.20s 松手靠惯性滑到位，`MACH25_STEER_HOLD_MAX_S=0.24` 只做异常兜底）；
+  松手后 `MACH25_STEER_COOLDOWN_S=0.45s` 内不再发（等惯性滑停再下一次，0.10→0.45）；`self._lane` 只由实测 car_x
+  换算（锚点 fallback 时保持上次实测值）；`steer_arrived` 仅作松手原因（'到位'/'按时'）标注。
 - M8：`vision.analyze(screen, lane=self._lane)` 只传实测车道；按住后车锚没动 → 告警「按键未生效」。
 - M9：结算得分只取「本轮得分」（`extract_round_score_from_words`），不再取 max / 最高得分。
 - M3 换道决策默认关闭（`mach25_enable_m3=False`）：配置打开即启用换道（2026-12-21 起 M1 离线指标只作视觉层诊断参考、不再是门禁；M3 去留由实机验证决定）；默认关时只做门禁 + 结算。
@@ -34,7 +34,7 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import Mach25Action, Mach25Brain, Mach25State, steer_arrived
+from .mach25_brain import Mach25Action, Mach25Brain, Mach25State, steer_arrived, steer_release_reason
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -406,29 +406,29 @@ class Mach25Op(BaseArcadeGameOp):
         self._lane = measured
 
     def _poll_steer(self, raw: Any) -> None:
-        """0.3.9 M7：按住方向键期间每帧读实测车道 —— M7 单向到位或超时 → 松手。
+        """0.3.9 M7/M12：按住方向键期间每帧读实测车道 —— 按满 `MACH25_STEER_HOLD_S`（0.20s）即松手。
 
-        到位 = 沿转向方向已到「目标 − MACH25_STEER_ARRIVE_TOL（0.35）道」（`steer_arrived`；过冲也松手，
-        不再因为 |差| > tol 一直按到上限越冲越远）；**仅本帧 `anchor_ok=True` 时采信**（无焰帧沿用旧车道，
-        不提前松手，只等 `MACH25_STEER_HOLD_MAX_S` 超时兜底）。
+        实机教训（12-21 17:06 局，M3 第一次真发键）：车锚读数在按住期间远滞后于车身（松手时只读到 -0.50 道，
+        松手后惯性继续滑到 -1.97≈-2.1 道贴左墙），「单向到位（目标−0.35 道）」在按住期间等不到 → 吃满
+        `HOLD_MAX_S=0.30`（实际 0.33s）→ 连换 2 条撞墙。故改为：按够定稿 0.20s 就松手（200ms 4/4「换 1 条」，
+        松手后惯性刚好滑到位）；`到位` 只作为松手原因标注（`steer_release_reason`）；`HOLD_MAX_S=0.24` 仅异常兜底。
         """
         if self._steering is None:
             return
         hold_s = float(palette.MACH25_STEER_HOLD_S)
         max_s = float(palette.MACH25_STEER_HOLD_MAX_S)
         held = time.monotonic() - self._steer_started_mono
-        # M8：按住已经超过 0.2s 但车锚 x 几乎没动 → 告警「按键未生效」（每轮只报一次）
-        if (not self._steer_warned) and held >= 0.2 and abs(self._lane - self._steer_start_lane) < 0.05:
+        # M8：按住已到 hold_s 但车锚 x 几乎没动 → 告警「按键未生效」（每轮只报一次）
+        if (not self._steer_warned) and held >= hold_s and abs(self._lane - self._steer_start_lane) < 0.05:
             self._steer_warned = True
             log.warning('25马赫：告警 按键未生效（按住 %s 已 %.2fs，车锚 x %.3f→%.3f 未动，实测车道仍 %.2f）',
                         self._steering, held, self._steer_start_car_x, float(raw.car_x), self._lane)
         anchor_ok = bool(getattr(raw, 'anchor_ok', False))
-        if (held >= hold_s and anchor_ok
-                and steer_arrived(self._lane, self._steer_target_lane, self._steer_dir,
-                                  float(palette.MACH25_STEER_ARRIVE_TOL))):
-            self._release_steer('到位', raw)
-        elif held >= max_s:
-            self._release_steer('超时', raw)
+        arrived = anchor_ok and steer_arrived(self._lane, self._steer_target_lane, self._steer_dir,
+                                              float(palette.MACH25_STEER_ARRIVE_TOL))
+        why = steer_release_reason(held, hold_s, max_s, arrived)
+        if why is not None:
+            self._release_steer(why, raw)
 
     def _release_steer(self, why: str, raw: Any) -> None:
         direction = self._steering

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.mach25_brain import Hazard, Mach25Brain, Mach25State, TrackItem, _Event, steer_arrived
+from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, steer_arrived,
+                                            steer_release_reason)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -185,6 +186,26 @@ class TestMach25SteerArrived(unittest.TestCase):
     def test_zero_direction_falls_back_to_abs(self) -> None:
         self.assertTrue(steer_arrived(0.80, 1.0, 0, 0.35))
         self.assertFalse(steer_arrived(0.50, 1.0, 0, 0.35))
+
+
+class TestSteerReleaseReason(unittest.TestCase):
+    """0.3.9 M12：按满 HOLD_S=0.20 即松手（12-21 17:06 局等「到位」吃满 0.30s→0.33s→连换 2 条撞墙）。"""
+
+    def test_not_yet_keeps_holding(self) -> None:
+        self.assertIsNone(steer_release_reason(0.10, 0.20, 0.24, False))
+        self.assertIsNone(steer_release_reason(0.19, 0.20, 0.24, True))   # 没到最小按住，到位也不松
+
+    def test_release_at_hold_s_even_if_not_arrived(self) -> None:
+        # 关键回归：车锚还没读到到位（如只读到 -0.50 道）也必须在 0.20s 松手，不能等 MAX
+        self.assertEqual(steer_release_reason(0.20, 0.20, 0.24, False), '按时')
+        self.assertEqual(steer_release_reason(0.22, 0.20, 0.24, False), '按时')
+
+    def test_release_marked_arrived_when_reached(self) -> None:
+        self.assertEqual(steer_release_reason(0.20, 0.20, 0.24, True), '到位')
+
+    def test_max_only_as_fallback(self) -> None:
+        self.assertEqual(steer_release_reason(0.24, 0.25, 0.24, False), '超时')   # hold_s 被配大时的兜底
+        self.assertEqual(steer_release_reason(0.25, 0.20, 0.24, False), '按时')   # 正常 config 下先命中 hold_s
 
 
 if __name__ == '__main__':

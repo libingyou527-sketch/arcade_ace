@@ -50,6 +50,24 @@ def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -
     return abs(lane - target_lane) <= tol
 
 
+def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool) -> str | None:
+    """0.3.9 M12：按住方向键何时松手（纯函数，便于单测）。
+
+    实机 12-21 17:06 局（mach25_enable_m3=true 第一次真发键）：0 道→按 left，车锚读数在按住期间远滞后于车身
+    （松手时只读到 -0.50 道，松手后惯性继续滑到 -1.97≈-2.1 道贴左墙），「单向到位（目标−0.35 道）」在按住期间
+    等不到 → 吃满 MAX=0.30s（实际按住 0.33s）→ 连换 2 条（与标定 300ms→1.83–2.17 道一致）→ 撞左墙、车速 482→249、
+    随后 8s 右打不动、GAME OVER。标定定稿：按 200ms 4/4「换 1 条」→ 按够 hold_s 即松手，靠松手后惯性滑到位；
+    max_s 只做异常兜底（默认 hold_s < max_s，正常永远先命中 hold_s）。
+
+    返回：'到位'（已过单向到位点）/ '按时'（按够 hold_s）/ '超时'（兜底）/ None（继续按）。
+    """
+    if held >= float(hold_s):
+        return '到位' if arrived else '按时'
+    if held >= float(max_s):
+        return '超时'
+    return None
+
+
 @dataclass
 class Hazard:
     """尖锥/路障。lane 为浮点车道坐标（0=中央，负左正右），y 为归一化屏幕 y（越大越靠近车）。"""

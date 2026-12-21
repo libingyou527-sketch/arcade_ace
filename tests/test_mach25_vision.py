@@ -64,10 +64,11 @@ class TestCarAnchorPxBounds(unittest.TestCase):
 class TestMach25SteerConstants(unittest.TestCase):
 
     def test_hold_constants(self) -> None:
-        # 0.3.9 M7 + M10 标定（2026-12-21）：最短按住 0.20s、最长 0.30s、到位容差 0.35 道
+        # 0.3.9 M7/M10/M12（2026-12-21）：按满 0.20s 即松手、兜底 0.24s、到位容差 0.35 道、松手冷却 0.45s
         self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.20)
-        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.30)
+        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.24)
         self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.35)
+        self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.45)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)
 
 
