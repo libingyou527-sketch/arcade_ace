@@ -62,10 +62,39 @@ class TestSnakeVisionEnemyEyes(unittest.TestCase):
         labels[10][10] = 'SOLID'
         labels[11][10] = 'SOLID'
         v = SnakeVision()
-        obs = v._detect_head_by_eyes(None, _board(), labels, None, eyes=_eyes_at(10, 10), allow_solid=True)
+        obs = v._detect_head_by_eyes(None, _board(), labels, None, eyes=_eyes_at(10, 10),
+                                     allow_solid=True, rainbow_hint=True)
         self.assertIsNotNone(obs)
         self.assertEqual((obs.row, obs.col), (10, 10))
         self.assertEqual(v._enemy_eye_heads, [])
+
+    def test_s34_allow_solid_heuristic_does_not_accept_solid_enemy_body(self) -> None:
+        # 12-22 13:09 局：player_count<=1 + 敌蛇 SOLID 多格 → 旧 allow_solid=True 把敌蛇身体上的
+        # 眼对当玩家头（raw [2,9] 与 solid_near 同含 [2,9]）。S34：非彩虹态纯 SOLID 一律归敌蛇。
+        labels = _empty_labels()
+        labels[2][9] = 'SOLID'
+        labels[2][10] = 'SOLID'
+        labels[2][11] = 'SOLID'
+        labels[3][10] = 'SOLID'
+        v = SnakeVision()
+        obs = v._detect_head_by_eyes(None, _board(), labels, None, eyes=_eyes_at(2, 10),
+                                     allow_solid=True, rainbow_hint=False)
+        self.assertIsNone(obs)
+        self.assertTrue(any((r, c) == (2, 10) for r, c, _ in v._enemy_eye_heads))
+
+    def test_s34_solid_candidate_only_uses_player_neck(self) -> None:
+        # 头格 SOLID 紧邻 PLAYER 橙身才算过渡帧；脖子方向只数 PLAYER，不把旁边 SOLID 敌蛇身算进来
+        labels = _empty_labels()
+        labels[10][10] = 'SOLID'
+        labels[11][10] = 'PLAYER'
+        labels[10][11] = 'SOLID'
+        labels[9][10] = 'SOLID'
+        v = SnakeVision()
+        obs = v._detect_head_by_eyes(None, _board(), labels, None, eyes=_eyes_at(10, 10),
+                                     allow_solid=True, rainbow_hint=False)
+        self.assertIsNotNone(obs)
+        self.assertEqual((obs.row, obs.col), (10, 10))
+        self.assertEqual(obs.direction, 0)
 
     def test_orange_player_head_unchanged(self) -> None:
         # 普通橙色蛇头（PLAYER + 唯一脖子 PLAYER）照常识别

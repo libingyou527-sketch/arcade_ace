@@ -89,14 +89,43 @@ class TestMach25AnchorTilt(unittest.TestCase):
         self.assertAlmostEqual(v._car_x, 0.500, places=6)
 
 
+class TestMach25M37HazardCarry(unittest.TestCase):
+
+    def test_single_frame_dropout_is_carried(self) -> None:
+        import time as _time
+        from arcade_ace.games.mach25_brain import Hazard
+        v = Mach25Vision()
+        v._hazard_carry = [(Hazard(lane=1.0, y=0.60), _time.monotonic())]
+        out = v._carry_missed_hazards([])
+        self.assertEqual(len(out), 1)
+        self.assertAlmostEqual(out[0].lane, 1.0)
+        # 连续第二帧仍丢检：续期不超过 carry_s，仍应保持
+        out2 = v._carry_missed_hazards([])
+        self.assertEqual(len(out2), 1)
+
+    def test_matched_or_stale_or_near_car_is_not_carried(self) -> None:
+        import time as _time
+        from arcade_ace.games.mach25_brain import Hazard
+        v = Mach25Vision()
+        v._hazard_carry = [(Hazard(lane=1.0, y=0.60), _time.monotonic())]
+        self.assertEqual(v._carry_missed_hazards([Hazard(lane=1.05, y=0.62)]),
+                         [Hazard(lane=1.05, y=0.62)])
+        v._hazard_carry = [(Hazard(lane=1.0, y=0.60), _time.monotonic() - 0.5)]
+        self.assertEqual(v._carry_missed_hazards([]), [])
+        v._hazard_carry = [(Hazard(lane=1.0, y=0.89), _time.monotonic())]
+        self.assertEqual(v._carry_missed_hazards([]), [])
+
+
 class TestMach25SteerConstants(unittest.TestCase):
 
     def test_hold_constants(self) -> None:
-        # 0.3.9 M7/M10/M19（2026-12-21 定稿）：最小按住 0.20s、闭环到位即松、兜底上限 0.30s、到位容差 0.35 道、松手冷却 0.45s
-        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.20)
+        # 0.3.10 M35（按 99 次真机转向日志重标）：最小按住 0.12s、预测松手 tau=0.16s、容差 0.25 道、冷却 0.30s
+        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.12)
         self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.30)
-        self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.35)
-        self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.45)
+        self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.25)
+        self.assertAlmostEqual(palette.MACH25_STEER_COAST_TAU_S, 0.16)
+        self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.30)
+        self.assertAlmostEqual(palette.MACH25_STEER_REVERSE_LOCK_S, 0.22)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)
         # 0.3.9 M18：贴边保护只拦最外侧车道外半区
         self.assertAlmostEqual(palette.MACH25_STEER_EDGE_MARGIN, 0.45)

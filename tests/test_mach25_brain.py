@@ -9,7 +9,8 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, ocr_defer_for_steer,
-                                            steer_arrived, steer_edge_blocked, steer_release_reason)
+                                            steer_arrived, steer_arrived_predictive, steer_edge_blocked,
+                                            steer_release_reason, steer_step_target)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -316,6 +317,32 @@ class TestMach25M31CorridorSafety(unittest.TestCase):
         self.assertFalse(Mach25Brain.switch_path_safe(0.30, 1.0, [Hazard(lane=0.30, y=0.50)]))
         # 走廊中间穿锥
         self.assertFalse(Mach25Brain.switch_path_safe(-0.62, -2.0, [Hazard(lane=-1.06, y=0.50)]))
+
+
+class TestMach25S35PredictiveRelease(unittest.TestCase):
+
+    def test_high_velocity_releases_early(self) -> None:
+        # 右转目标 1.0，当前 0.55 但横向速度 +3 道/s → 预测停点 0.55+3*0.16=1.03 已到位 → 提前松手
+        self.assertTrue(steer_arrived_predictive(0.55, 3.0, 1.0, 1, 0.25, 0.16))
+        self.assertFalse(steer_arrived(0.55, 1.0, 1, 0.25))
+
+    def test_opposite_velocity_does_not_release_early(self) -> None:
+        # 右转但车还在往左滑（v=-3）：预测停点更靠左，不能提前松；等真实 lane 到位或反向惯性被刹住
+        self.assertFalse(steer_arrived_predictive(0.70, -3.0, 1.0, 1, 0.25, 0.16))
+        # 左转同理：正速度（往右滑）不帮倒忙
+        self.assertFalse(steer_arrived_predictive(-0.70, 3.0, -1.0, -1, 0.25, 0.16))
+        self.assertTrue(steer_arrived_predictive(-1.0, 0.0, -1.0, -1, 0.25, 0.16))
+
+
+class TestMach25M34StepTarget(unittest.TestCase):
+
+    def test_over_edge_recover_does_not_skip_nearest_lane(self) -> None:
+        # true lane 2.4 越界向内 steer=-1，动作 target=2：不能按 round(2.4)-1=1 跨过 2 道
+        self.assertEqual(steer_step_target(2.4, -1, 2.0, -2.0, 2.0), 2.0)
+        self.assertEqual(steer_step_target(-2.4, 1, -2.0, -2.0, 2.0), -2.0)
+        # 普通相邻换道：lane 0.49 target=1 → 1；远目标 safety target=2 仍只做相邻 1 道
+        self.assertEqual(steer_step_target(0.49, 1, 1.0, -2.0, 2.0), 1.0)
+        self.assertEqual(steer_step_target(0.0, 1, 2.0, -2.0, 2.0), 1.0)
 
 
 if __name__ == '__main__':

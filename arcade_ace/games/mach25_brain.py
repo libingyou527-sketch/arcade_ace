@@ -60,6 +60,45 @@ def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -
     return abs(lane - target_lane) <= tol
 
 
+def steer_arrived_predictive(lane: float, lane_vel: float, target_lane: float, direction: int,
+                             tol: float, coast_tau: float) -> bool:
+    """0.3.10 M35：把横向惯性算进松手判定。
+
+    12-22 13:12 局 ring 实证：松手后车还继续横移 0.27s（0.49→0.66 松手后滑到 1.40；另一段
+    1.91 松手后滑到 0.13，跨 1.8 道）。只看当前 lane 会在高速时松太晚 → 过冲/跨道。
+    预测停点 = lane + lane_vel × coast_tau；沿转向方向预测停点进入「目标 ± tol」即松手。
+    lane_vel 方向与目标相反时预测停点更远，会继续按住（用于反向惯性刹车），不会提前松。
+    """
+    lane = float(lane)
+    target = float(target_lane)
+    tau = max(0.0, float(coast_tau))
+    vel = float(lane_vel)
+    # 只让「沿转向方向」的速度分量参与提前松手；反向速度仍通过 raw lane 的滞后自然延长按住
+    if direction > 0:
+        eff = lane + max(0.0, vel) * tau
+    elif direction < 0:
+        eff = lane + min(0.0, vel) * tau
+    else:
+        eff = lane
+    return steer_arrived(eff, target, direction, tol)
+
+
+def steer_step_target(lane: float, steer: int, target_lane: float | None, lo: float, hi: float) -> float:
+    """0.3.10 M34：本次按住要到位判定的相邻整数车道。
+
+    默认 round(lane)+steer 再 clamp；若动作自带 target_lane 且比默认目标离当前车更近（典型：惯性滑到
+    true lane 2.4/2.8 越界后 edge_recover 要回 2 道，默认 round(2.4)-1=1 会跨过正确车道 2），则采用 target_lane。
+    远目标（如 safety 在 0 道给 +1、target=2）仍只按相邻一格决策，不拉到 2 道。
+    """
+    lane_f = float(lane)
+    raw = min(max(float(round(lane_f)) + float(int(steer)), float(lo)), float(hi))
+    if target_lane is not None:
+        tl = min(max(float(target_lane), float(lo)), float(hi))
+        if abs(tl - lane_f) < abs(raw - lane_f) - 1e-9:
+            return tl
+    return raw
+
+
 def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool) -> str | None:
     """0.3.9 M19（定稿口径：闭环到位优先，hold_s 最小按住、max_s 上限兜底）：按住方向键何时松手。
 

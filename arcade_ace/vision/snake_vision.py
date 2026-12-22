@@ -584,17 +584,19 @@ class SnakeVision:
                                and player_count <= 1 and solid_count >= 2))
         self._enemy_eye_heads = []
         obs = self._detect_head_by_eyes(rgb_crop, board, labels, prev_state, eyes=eyes, move_only=move_only,
-                                        allow_solid=allow_solid)
+                                        allow_solid=allow_solid, rainbow_hint=rainbow_hint)
         if obs is None:
             obs = self._detect_head_by_single_eye(rgb_crop, board, labels, prev_state, eyes=eyes,
-                                                  move_only=move_only, allow_solid=allow_solid)
+                                                  move_only=move_only, allow_solid=allow_solid,
+                                                  rainbow_hint=rainbow_hint)
         resync = False
         if obs is None and prev_state is not None:
             # 0.3.8 S2：连续 HEAD_RESYNC_AFTER 帧无任何正常候选 → 允许一次重同步候选（单独计分）
             self._head_miss_streak += 1
             if self._head_miss_streak >= HEAD_RESYNC_AFTER:
                 obs = self._detect_head_by_eyes(rgb_crop, board, labels, prev_state, eyes=eyes,
-                                                move_only=False, resync=True, allow_solid=allow_solid)
+                                                move_only=False, resync=True, allow_solid=allow_solid,
+                                                rainbow_hint=rainbow_hint)
                 if obs is not None:
                     resync = True
                     self.head_resyncs += 1
@@ -694,7 +696,7 @@ class SnakeVision:
                              prev_state: SnakeState | None,
                              eyes: list[tuple[float, float, int]] | None = None,
                              move_only: bool = False, resync: bool = False,
-                             allow_solid: bool = True) -> _HeadObs | None:
+                             allow_solid: bool = True, rainbow_hint: bool = False) -> _HeadObs | None:
         if eyes is None:
             eyes = self._eye_blobs(rgb, board)
         if len(eyes) < 2:
@@ -737,18 +739,22 @@ class SnakeVision:
                     continue
                 head_label = labels[row][col]
                 include_solid = head_label == 'SOLID'
-                if include_solid and not allow_solid and _player_neighbor_count(labels, row, col) == 0:
-                    # 0.3.9 S11：纯 SOLID 格（不与橙色身体相邻）上的眼对 = 敌蛇头 → 归敌蛇列表，不当玩家头候选
-                    allowed_e = (0, 2) if ux > uy else (1, 3)
-                    ed = _direction_from_neck(labels, row, col, allowed_e, None, include_solid=True)
-                    self._record_enemy_eye_head(row, col, ed)
-                    continue
-                if (include_solid and not allow_solid and prev_cell is not None
-                        and abs(row - prev_cell[0]) + abs(col - prev_cell[1])
-                        > palette.SNAKE_SOLID_HEAD_MAX_STEP):
-                    # 0.3.9 S15：SOLID 格上的白眼离上次蛇头太远（蛇每步只走 1 格）→ 金豆/障碍高光，
-                    # 例：12-21 17:20 局 37.05s 把 4~5 格外的金豆高光 (11,13) 当成蛇头（脖子是邻格橙身绕过了 S11）
-                    continue
+                if include_solid and not (rainbow_hint and allow_solid):
+                    # 0.3.9 S11/S12 + 0.3.10 S34：只有「非彩虹态下纯 SOLID 格（四邻没有 PLAYER 橙身）」才归敌蛇；
+                    # 头格 SOLID 但脖子是 PLAYER 的过渡帧仍可当玩家头。但后续 body_nbrs/方向只准数 PLAYER，
+                    # 绝不再把 SOLID 敌蛇身体当脖子（12-22 13:09 局 allow_solid=True 时 raw [2,9] 与
+                    # solid_near 同含 [2,9]，假头冻结半秒后撞墙）。
+                    if _player_neighbor_count(labels, row, col) == 0:
+                        allowed_e = (0, 2) if ux > uy else (1, 3)
+                        ed = _direction_from_neck(labels, row, col, allowed_e, None, include_solid=True)
+                        self._record_enemy_eye_head(row, col, ed)
+                        continue
+                    if prev_cell is not None and (
+                            abs(row - prev_cell[0]) + abs(col - prev_cell[1])
+                            > palette.SNAKE_SOLID_HEAD_MAX_STEP):
+                        # 0.3.9 S15：SOLID 格上的白眼离上次蛇头太远（蛇每步只走 1 格）→ 金豆/障碍高光
+                        continue
+                    include_solid = False  # 后续 body_nbrs / direction 只数 PLAYER，不数 SOLID 敌蛇身
                 body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
                 if resync:
                     if body_nbrs < 1:
@@ -786,7 +792,8 @@ class SnakeVision:
                                    prev_state: SnakeState | None,
                                    eyes: list[tuple[float, float, int]] | None = None,
                                    move_only: bool = False,
-                                   allow_solid: bool = True) -> _HeadObs | None:
+                                   allow_solid: bool = True,
+                                   rainbow_hint: bool = False) -> _HeadObs | None:
         """一帧只识别到一只眼睛（另一只被描边/特效遮挡）时的兜底。"""
         if eyes is None:
             eyes = self._eye_blobs(rgb, board)
@@ -810,16 +817,18 @@ class SnakeVision:
                 continue
             head_label = labels[row][col]
             include_solid = head_label == 'SOLID'
-            if include_solid and not allow_solid and _player_neighbor_count(labels, row, col) == 0:
-                # 0.3.9 S11：单眼落在纯 SOLID 格上（不与橙色身体相邻）→ 敌蛇，不进玩家头候选
-                ed = _direction_from_neck(labels, row, col, (0, 1, 2, 3), None, include_solid=True)
-                self._record_enemy_eye_head(row, col, ed)
-                continue
-            if (include_solid and not allow_solid and prev_cell is not None
-                    and abs(row - prev_cell[0]) + abs(col - prev_cell[1])
-                    > palette.SNAKE_SOLID_HEAD_MAX_STEP):
-                # 0.3.9 S15：同 _detect_head_by_eyes —— SOLID 格白眼离上次蛇头太远 = 金豆/障碍高光
-                continue
+            if include_solid and not (rainbow_hint and allow_solid):
+                # 0.3.9 S11/S12 + 0.3.10 S34：单眼同双眼——纯 SOLID 归敌蛇；紧邻 PLAYER 橙身的过渡帧
+                # 可当玩家头，但后续只认 PLAYER 脖子。
+                if _player_neighbor_count(labels, row, col) == 0:
+                    ed = _direction_from_neck(labels, row, col, (0, 1, 2, 3), None, include_solid=True)
+                    self._record_enemy_eye_head(row, col, ed)
+                    continue
+                if prev_cell is not None and (
+                        abs(row - prev_cell[0]) + abs(col - prev_cell[1])
+                        > palette.SNAKE_SOLID_HEAD_MAX_STEP):
+                    continue
+                include_solid = False
             body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
             if include_solid:
                 if body_nbrs < 1:

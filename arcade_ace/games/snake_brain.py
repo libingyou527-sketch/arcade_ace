@@ -149,37 +149,6 @@ def next_cell_blocked(state: SnakeState, direction: int) -> bool:
     return False
 
 
-def observed_turn_unsafe(state: SnakeState, direction: int) -> bool:
-    """0.3.10 S33：转向键若在「当前观察格」就生效，沿 direction 是否立即危险。
-
-    S21 lead 决策默认转向在下一格生效，但真机日志（12-19 80.72s）显示相位早时按键会在当前格立刻拐弯：
-    lead 盘面看 RIGHT 安全，实机从观察头右转却撞上自己身体；同理 1 格即死的刺球/墙死角也不能拐。
-    只用于「直行当前安全」的帧：不安全就取消转向、保持直行，等走到下一格再重新决策。
-    """
-    if not state.player_body:
-        return False
-    if next_cell_blocked(state, direction):
-        return True
-    rows, cols = state.rows, state.cols
-    body = state.player_body
-    hr, hc = body[0]
-    dr, dc = DIR_VEC[int(direction)]
-    tr, tc = hr + dr, hc + dc
-    cell = int(state.grid[tr][tc])
-    if cell in (int(Cell.FOOD), int(Cell.POWER)):
-        return False
-    nr, nc = tr + dr, tc + dc
-    if not (0 <= nr < rows and 0 <= nc < cols):
-        return True
-    nxt = int(state.grid[nr][nc])
-    if nxt == int(Cell.SOLID):
-        return True
-    if nxt == int(Cell.PLAYER):
-        if not (len(body) > 2 and (nr, nc) == body[-1]):
-            return True
-    return False
-
-
 def lookahead_blocked(state: SnakeState, direction: int, steps: int = 2) -> bool:
     """沿 direction 前方 1..steps 格内是否会出现「不可进入」格（出界 / 障碍 / 自己身体，尾格除外）。
 
@@ -728,9 +697,15 @@ class SnakeBrain:
                 dr2, dc2 = nr + DIR_VEC[d][0], nc + DIR_VEC[d][1]
                 next_is_body = (_in_bounds(rows, cols, dr2, dc2)
                                 and flat[dr2 * cols + dc2] == int(Cell.PLAYER))
-                # S33：非食物一格死胡同从软罚 -60 提到 -600（=一票否决级），
-                # 12-19 80.72s 在 (21,12) 因直行 -60、左侧死路 -60 同分误选 LEFT 撞进刺球死角。
-                score -= 3.0 if (eat and next_is_body) else 600.0
+                # S33：非食物一格死胡同从软罚 -60 提到 -600（=一票否决级）。
+                # S34：贴墙/悬空的金豆/道具如果「到格后还有侧向出口」(open_exits>=1)，吃它并不会立刻死
+                # （12-22 13:09 局 (1,8) 朝上吃贴顶墙 POWER (0,8)，旧口径 run=1 且 next 出界→-600，
+                # 目标又被该 POWER 拉住 → 在顶墙附近绕圈 10s 后被敌蛇逼死）。只有吃后无出口的墙角
+                # 或下一格是己身（吃后尾不腾）才保持重罚。
+                if eat and (next_is_body or (cell == int(Cell.POWER) and open_exits >= 1)):
+                    score -= 3.0
+                else:
+                    score -= 600.0
             elif run == 2:
                 # 0.3.9 S28：拐进去只剩 1 格可直行就撞墙/障碍（21:13 局 11.77s 追 (12,27) 贴右边墙角，
                 # 下一格就到边界/刺球撞死）——旧罚 -0.5 被吃豆/目标分轻松压过；重罚 -12 让它在有别的路时
@@ -740,7 +715,12 @@ class SnakeBrain:
             #      12-19 21:11 局：蛇沿第 0 行一路吃金钻，每格都只扣了 1.8，brain 一直选直行 →
             #      贴到最后一格才急转，按键晚到 1 格就撞右墙。这里直接一票否决式扣分。
             if d == cur_dir and lookahead_blocked(state, d, 2):
-                score -= 60.0
+                # S34：贴墙升级道具（如顶墙 POWER (0,8)）再直行 1 格是墙、但吃后左右有出口时，
+                # 不按「2 格内撞墙」-60 罚——否则 (1,8) 朝上永远被 -60 逼着绕开魔豆转圈；
+                # 只有普通 FOOD 仍保留 S25 的贴墙死亡陷阱口径。
+                wall_power_entry = (eat and cell == int(Cell.POWER) and run <= 1 and open_exits >= 1)
+                if not wall_power_entry:
+                    score -= 60.0
 
             # 2.9) 0.3.9 S18：晚一格转向陷阱 —— 直行安全时，若「直行 1 格后再转」会拐进 space < 身长的口袋，
             #      扣重分（等价于直接进死口袋），逼它先直行、下一格再重新决策（真机 17:44 局自陷 3×3 死环）

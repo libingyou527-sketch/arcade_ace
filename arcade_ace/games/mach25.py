@@ -104,8 +104,8 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, ocr_defer_for_steer, steer_arrived,
-                           steer_edge_blocked, steer_release_reason)
+from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, ocr_defer_for_steer,
+                           steer_arrived_predictive, steer_edge_blocked, steer_release_reason, steer_step_target)
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -152,7 +152,12 @@ class Mach25Op(BaseArcadeGameOp):
         self._lo: int = lo
         self._hi: int = hi
         # 0.3.9 M7：self._lane = 由实测车锚 car_x 换算的车道号（不再按指令写死）
+        # 0.3.10 M34：不再钳到 [-2,2]（真机惯性把车带到 true lane 2.8 时被记成 2.0，后续换道距离/到位判据全错）
         self._lane: float = 0.0 if lo <= 0 <= hi else float(lo)
+        # 0.3.10 M35：横向速度估计（车道/秒，EMA），用于预测松手停点
+        self._lane_vel: float = 0.0
+        self._lane_sample_lane: float | None = None
+        self._lane_sample_mono: float = 0.0
         # 0.3.9 M7 闭环转向状态：按下(hold_dir) → 每帧读 car_x → 到位/超时 → 松开；松手 0.1s 内不再发
         self._steering: str | None = None          # 当前按住的方向（'left' / 'right'）
         self._steer_started_mono: float = 0.0
@@ -305,6 +310,11 @@ class Mach25Op(BaseArcadeGameOp):
             # 保命优先：动态规划有时会为了后续收益留在原车道，但锥已经贴脸时先躲再说
             target = clamp(round(self._lane) + safety, float(self._lo), float(self._hi))
             action = Mach25Action(safety, 'safety_dodge', int(target))
+        elif self._lane > self._hi + 0.05 or self._lane < self._lo - 0.05:
+            # 0.3.10 M34：实测车已滑出合法车道外（惯性过冲）→ 主动回收到最近合法车道
+            recover_target = self._hi if self._lane > self._hi else self._lo
+            recover_dir = -1 if self._lane > self._hi else 1
+            action = Mach25Action(recover_dir, 'edge_recover', int(recover_target))
         elif action.steer != 0:
             # 0.3.9 M31：主动换道（brain 的 switch/dodge/为道具变道）安全闸：
             # ① 车必须已停稳在车道中心附近（避免惯性滑行中叠按跨 2~3 道）；② 横移走廊与目标车道
@@ -313,9 +323,9 @@ class Mach25Op(BaseArcadeGameOp):
                 action = Mach25Action(0, 'hold_unsafe_switch', action.target_lane)
         # 0.3.9 M21：急闪（safety_dodge / 当前车道有贴脸锥）允许覆盖松手冷却 —— 20:30 局 20.33s 与
         # 21.22~21.30s 两次贴脸锥都因 0.45s 冷却期被 `_apply_steer` 直接 return 掉，车没躲成。
-        urgent = bool(safety != 0) or (
+        urgent = bool(safety != 0) or action.reason == 'edge_recover' or (
             action.steer != 0
-            and Mach25Brain.threat_at(int(round(self._lane)), raw.hazards) >= 0.55)
+            and Mach25Brain.threat_at(int(round(clamp(self._lane, self._lo, self._hi))), raw.hazards) >= 0.55)
         self._poll_steer(raw)                 # 先看正在按住的方向是否到位/超时 → 松手
         self._apply_steer(action.steer, raw, target_lane=action.target_lane, urgent=urgent)
         self._diagnose(screen, raw, action, now, invincible)
@@ -481,6 +491,9 @@ class Mach25Op(BaseArcadeGameOp):
         if self._time_left is not None or self._speed_kmh is not None:
             self._race_ready = True
             self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
+            self._lane_vel = 0.0
+            self._lane_sample_lane = self._lane
+            self._lane_sample_mono = 0.0
             self._static_since = 0.0
             self._race_ready_at = now
             self._last_anchor_ok = False
@@ -500,6 +513,9 @@ class Mach25Op(BaseArcadeGameOp):
             if probe.ok and len(probe.hazards) >= 1:
                 self._race_ready = True
                 self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
+                self._lane_vel = 0.0
+                self._lane_sample_lane = self._lane
+                self._lane_sample_mono = 0.0
                 self._static_since = 0.0
                 self._race_ready_at = now
                 self._last_anchor_ok = False
@@ -559,10 +575,11 @@ class Mach25Op(BaseArcadeGameOp):
         """0.3.9 M31：主动换道闸门——车已停稳 + 横移走廊与目标车道近处无锥。"""
         if self._steering is not None:
             return False
-        # 车必须接近整数车道中心（惯性滑行中 / 道间位置不接新换道；紧急闪避走 _safety_steer 不受此限）
-        if abs(self._lane - round(self._lane)) > 0.32:
-            return False
         lo, hi = float(self._lo), float(self._hi)
+        # 0.3.10 M34：最近合法整数车道判停稳（true lane 2.8 时 round=3 非法，不能当作停稳在 3 道）
+        nearest = clamp(float(round(self._lane)), lo, hi)
+        if abs(self._lane - nearest) > 0.32:
+            return False
         target = (float(action.target_lane) if action.target_lane is not None
                   else round(self._lane) + float(action.steer))
         target = clamp(target, lo, hi)
@@ -623,7 +640,9 @@ class Mach25Op(BaseArcadeGameOp):
             rec = {
                 't': round(now - self._race_ready_at, 3) if self._race_ready_at > 0 else round(self.elapsed(), 3),
                 'lane': round(self._lane, 3),
+                'v': round(self._lane_vel, 2),
                 'car_x': round(float(raw.car_x), 3),
+                'car_y': round(float(getattr(raw, 'car_y', 0.0)), 3),
                 'anchor_ok': bool(getattr(raw, 'anchor_ok', False)),
                 'inv': bool(invincible),
                 'speed': self._speed_kmh,
@@ -696,9 +715,23 @@ class Mach25Op(BaseArcadeGameOp):
             self._anchor_fallback_frames += 1
             return
         self._anchor_fallback_frames = 0
-        measured = clamp(lane_from_car_x(float(raw.car_x), float(getattr(raw, 'car_y', 0.0)) or None),
-                          float(self._lo), float(self._hi))
-        self._lane = measured
+        raw_measured = lane_from_car_x(float(raw.car_x), float(getattr(raw, 'car_y', 0.0)) or None)
+        guard = float(getattr(palette, 'MACH25_LANE_ANCHOR_GUARD', 3.2))
+        measured = clamp(raw_measured, -guard, guard)
+        now_mono = time.monotonic()
+        with self._steer_lock:
+            prev_lane = self._lane_sample_lane
+            prev_mono = self._lane_sample_mono
+            if prev_lane is not None and prev_mono > 0:
+                dt = now_mono - prev_mono
+                if 0.03 <= dt <= 0.35:
+                    raw_v = clamp((measured - prev_lane) / dt, -12.0, 12.0)
+                    self._lane_vel = 0.5 * raw_v + 0.5 * self._lane_vel
+                elif dt > 0.35:
+                    self._lane_vel = 0.0
+            self._lane = measured
+            self._lane_sample_lane = measured
+            self._lane_sample_mono = now_mono
 
     def _poll_steer(self, raw: Any) -> None:
         """0.3.9 M19：闭环松手（按满 0.20s 起看实测车锚，到位即松；MAX=0.30s 兜底超时）。
@@ -722,8 +755,9 @@ class Mach25Op(BaseArcadeGameOp):
         max_s = float(palette.MACH25_STEER_HOLD_MAX_S)
         held = time.monotonic() - self._steer_started_mono
         anchor_ok = bool(getattr(raw, 'anchor_ok', False))
-        arrived = anchor_ok and steer_arrived(self._lane, self._steer_target_lane, self._steer_dir,
-                                              float(palette.MACH25_STEER_ARRIVE_TOL))
+        arrived = anchor_ok and steer_arrived_predictive(
+            self._lane, self._lane_vel, self._steer_target_lane, self._steer_dir,
+            float(palette.MACH25_STEER_ARRIVE_TOL), float(palette.MACH25_STEER_COAST_TAU_S))
         why = steer_release_reason(held, hold_s, max_s, arrived)
         if why is not None:
             self._release_steer(why, raw)
@@ -764,8 +798,10 @@ class Mach25Op(BaseArcadeGameOp):
                 target = self._steer_target_lane
                 steer_dir = self._steer_dir
                 lane = self._lane
+                lane_vel = self._lane_vel
                 anchor_ok = self._last_anchor_ok
-            arrived = bool(anchor_ok) and steer_arrived(lane, target, steer_dir, tol)
+            arrived = bool(anchor_ok) and steer_arrived_predictive(
+                lane, lane_vel, target, steer_dir, tol, float(palette.MACH25_STEER_COAST_TAU_S))
             why = steer_release_reason(held, hold_s, max_s, arrived)
             if why is not None:
                 with self._steer_lock:
@@ -792,8 +828,9 @@ class Mach25Op(BaseArcadeGameOp):
                            why: str | None = None) -> None:
         if why is None:
             anchor_ok = bool(getattr(raw, 'anchor_ok', False))
-            arrived = anchor_ok and steer_arrived(self._lane, self._steer_target_lane, steer_dir,
-                                                  float(palette.MACH25_STEER_ARRIVE_TOL))
+            arrived = anchor_ok and steer_arrived_predictive(
+                self._lane, self._lane_vel, self._steer_target_lane, steer_dir,
+                float(palette.MACH25_STEER_ARRIVE_TOL), float(palette.MACH25_STEER_COAST_TAU_S))
             why = steer_release_reason(held, float(palette.MACH25_STEER_HOLD_S),
                                        float(palette.MACH25_STEER_HOLD_MAX_S), arrived) or '到位'
         log.info('25马赫：松开 %s（%s，按住 %.2fs，实测车道 %.2f→%.2f，车锚 x %.3f→%.3f）',
@@ -835,9 +872,6 @@ class Mach25Op(BaseArcadeGameOp):
                 return  # 0.3.9 M27：松手后留 80ms 空档再按（急闪也一样）—— 同方向 2ms 重按会被游戏丢键
             if (not urgent) and since_release < float(palette.MACH25_STEER_COOLDOWN_S):
                 return  # 松手后冷却期内（等惯性滑停）不再发；急闪（urgent）在空档过后例外
-            if abs(self._lane) > self._hi + 1e-6:
-                log.warning('25马赫：实测车道越界（%.2f），按边界钳制', self._lane)
-                self._lane = clamp(self._lane, float(self._lo), float(self._hi))
             if steer_edge_blocked(self._lane, int(steer), self._lo, self._hi,
                                   float(palette.MACH25_STEER_EDGE_MARGIN)):
                 # 0.3.9 M18 贴边保护：车已进入最外侧车道外半区才禁止继续往外打（向内永远放行）
@@ -848,9 +882,10 @@ class Mach25Op(BaseArcadeGameOp):
                              self._hi if steer > 0 else self._lo,
                              float(palette.MACH25_STEER_EDGE_MARGIN))
                 return
-            # 0.3.9 M22：到位判据一律针对相邻整数车道（base + steer）；远目标只给方向，不拿来做到位闭环
-            base = clamp(float(round(self._lane)), float(self._lo), float(self._hi))
-            target = clamp(base + float(int(steer)), float(self._lo), float(self._hi))
+            # 0.3.9 M22：到位判据一律针对相邻整数车道；远目标只给方向，不拿来做到位闭环。
+            # 0.3.10 M34：先 round(lane)+steer 再 clamp 合法范围（true lane 2.8 向左右移 1 格 → 目标 2，
+            # 旧代码先 clamp(round=3→2) 再 -1 → 目标 1，会跨过正确车道 2）。
+            target = steer_step_target(self._lane, int(steer), target_lane, float(self._lo), float(self._hi))
             if abs(target - self._lane) < 1e-6:
                 return
             direction = 'left' if steer < 0 else 'right'

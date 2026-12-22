@@ -556,5 +556,86 @@ class TestHoundsH12SafeSpartanEscape(unittest.TestCase):
         self.assertEqual(brain._spartan_hits, 5)
 
 
+class TestHoundsH13ScrollResetAndRiskCommit(unittest.TestCase):
+
+    def test_scroll_resets_stale_spartan_combo(self) -> None:
+        # Depth42→45 滚屏：旧盘 (5,3) 斯巴达刚打满 5 下；新盘同屏坐标 (5,3) 又是新斯巴达。
+        # H13：diff>=4 时清 _spartan_pos/_spartan_hits/_exhausted 等，不能把新斯巴达当已挖空。
+        old_rows = [
+            'RRRRRRR',
+            'RRRRRRR',
+            'RRRRRRR',
+            'RRRRRRR',
+            'RRRDRRR',
+            'RRRSRRR',
+            'RRRRRRR',
+            'RRRRRRR',
+            'RRRRRRR',
+        ]
+        new_rows = [
+            'PPP.PPP',
+            'PPP.PPP',
+            'PPP.PPP',
+            'PPP.PPP',
+            'PPPD...',
+            'PPPS...',
+            'PPPPPPP',
+            'PPPPPPP',
+            'PPPPPPP',
+        ]
+        brain = HoundsBrain('safe')
+        st_old = make_state(old_rows, dog=(4, 3), energy=60.0)
+        brain.decide(st_old)
+        brain._spartan_pos = (5, 3)
+        brain._spartan_hits = SPARTAN_HITS_TO_BREAK
+        st_new = make_state(new_rows, dog=(4, 3), energy=60.0)
+        act = brain.decide(st_new)
+        self.assertIsNone(brain._spartan_pos)
+        self.assertNotIn((5, 3), brain._exhausted)
+        self.assertEqual(act.kind, 'dig_down')
+
+    def test_depth116_strict_deadlock_enters_risk_commit_and_digs(self) -> None:
+        # 12-22 13:11:35 Depth116 原盘：严格安全 reach 只有起点；H13 放宽悬块下方后应 move_left 进 (4,4)，
+        # commit 抑制 escape_overhead 后下一帧 dig_left 挖 (4,3) W，而不是 wait(stuck_wait) 到能量耗尽。
+        rows = [
+            'PRHW...',
+            'PHHHP..',
+            'PRHRP..',
+            'PRSRR..',
+            'WPRW.D.',
+            'OHHHHHH',
+            'PRRWPWW',
+            'RRPHHWP',
+            'WRHHHHP',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 5), energy=57.83)
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'move_left')
+        self.assertEqual(brain._commit_pos, (4, 4))
+        st2 = make_state(rows, dog=(4, 4), energy=57.0)
+        act2 = brain.decide(st2)
+        self.assertEqual(act2.kind, 'dig_left')
+        self.assertNotEqual(act2.reason, 'dodge_drop')
+
+    def test_gap2_overhead_does_not_trigger_immediate_escape(self) -> None:
+        # 统一 gap 语义：头顶隔 2 格可落块只计罚分，不触发 dodge_drop 弹回（Depth45 乒乓根因）
+        rows = [
+            '...R...',
+            '...R...',
+            '...R...',
+            '.......',
+            '.......',
+            '...D...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(5, 3), energy=60.0)
+        act = brain.decide(st)
+        self.assertNotEqual(act.reason, 'dodge_drop')
+
+
 if __name__ == '__main__':
     unittest.main()

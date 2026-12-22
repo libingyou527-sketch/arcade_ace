@@ -67,6 +67,9 @@ OVERHEAD_PENALTY_TIGHT = 140.0
 OVERHEAD_PENALTY_GAP1 = 90.0
 OVERHEAD_PENALTY_SUSPENDED = 55.0
 WHITE_NEIGHBOR_PENALTY = 25.0
+# 0.3.10 H13：严格安全寻路完全无路时的风险兜底（只在无安全路时启用；进入悬块下方后短时提交，
+# 避免 H11 的 escape_overhead 下一帧立刻把人踢回原格 → 左右乒乓到死）
+RISK_COMMIT_S = 0.9
 
 
 def is_soft(cell: int) -> bool:
@@ -168,6 +171,9 @@ class HoundsBrain:
         self._last_jump_at: float = -1e9
         # 0.3.9 H11：屏幕坐标缓存随滚动失效（旧版 _exhausted 永久拉黑同一屏幕格 → 滚屏后新块被当成已挖空）
         self._last_grid_sig: tuple[tuple[int, ...], ...] | None = None
+        # 0.3.10 H13：风险路径提交（只对「已在提交格且未过期」时抑制头顶 escape）
+        self._commit_pos: tuple[int, int] | None = None
+        self._commit_until: float = 0.0
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -192,14 +198,21 @@ class HoundsBrain:
         self._sync_tracking(state, r, c)
         self._expire_move_blocks()
 
-        # 1) 当前格头顶有可落块：先逃（横移到安全列 → 向下闪 → 跳）
+        # 1) 当前格头顶紧贴/隔 1 格有可落块：先逃（横移到安全列 → 向下闪 → 跳）。
+        # H13：gap≥2 的悬块不触发 immediate escape（只由 _cell_penalty 计 55 分 → 与 _walk_in_safe 对齐，
+        # 12-22 13:10 Depth45 在 (4,4) 头顶隔 2 格白块被 dodge_drop 弹回 (4,3) 无限乒乓）
         threat = self._overhead_threat(state, r, c)
-        if threat is not None:
-            escape = self._escape_overhead(state, r, c, threat)
-            if escape is not None:
-                if escape.kind != 'wait':
-                    self._remember_lateral(escape)
-                return escape
+        if threat is not None and threat[0] <= 1:
+            if not self._commit_active(r, c):
+                escape = self._escape_overhead(state, r, c, threat)
+                if escape is not None:
+                    if escape.kind != 'wait':
+                        self._remember_lateral(escape)
+                    return escape
+        elif self._commit_pos == (r, c):
+            # 已到安全格（无头顶威胁），提交自然结束
+            self._commit_pos = None
+            self._commit_until = 0.0
 
         # 2) 斯巴达 5 连击：一旦开打就连续打满；不稳定帧同样不能空拍
         combo = self._spartan_combo_action(state, r, c)
@@ -240,11 +253,22 @@ class HoundsBrain:
                 self._prev_dir = 0
                 return HoundsAction('dig_down', 'energy_dig')
 
-        # 5) 统一带权寻路：最深可达行 → 第一步
+        # 5) 统一带权寻路：最深可达行 → 第一步（严格安全路径永远优先）
         step = self._plan_next_step(state)
         if step is not None:
             self._remember_lateral(step)
             return step
+
+        # 5b) H13：严格无路 → 放宽「悬块下方」限制做风险兜底（仍保留高额 _cell_penalty、仍禁 HARD/刺球），
+        # 先进悬块下方并提交 ~0.9s，避免下一帧被 escape_overhead 踢回来回乒乓（Depth116 死锁：唯一通路
+        # 要沿 row4 穿过悬块下方/挖左侧软块去石榴）。
+        for relaxed_call in (lambda: self._plan_to_pomegranate(state, relaxed=True),
+                             lambda: self._plan_next_step(state, relaxed=True)):
+            step = relaxed_call()
+            if step is not None:
+                self._remember_lateral(step)
+                self._note_risk_commit(state, r, c, step)
+                return step
 
         # 6) 兜底：低能量先试着挖开挡路块继续向下探索 / 抬头吸头顶可挖块 / 限频跳
         return self._fallback_action(state, r, c)
@@ -264,6 +288,28 @@ class HoundsBrain:
         """0.3.9 H11：空格要踏进去前，正上方不能紧贴/隔 1 格有可落块（否则躲避逻辑会立刻把人踢回来）。"""
         threat = self._overhead_threat(state, r, c)
         return threat is None or threat[0] >= 2
+
+    def _commit_active(self, r: int, c: int) -> bool:
+        return self._commit_pos == (r, c) and time.monotonic() < self._commit_until
+
+    def _note_risk_commit(self, state: HoundsState, r: int, c: int, action: HoundsAction) -> None:
+        """H13：走风险兜底时，若目标/当前格头顶有 gap<=1 可落块，短时提交，允许在悬块下完成移动/挖掘。"""
+        rows, cols = state.rows, state.cols
+        tr, tc = r, c
+        if action.kind == 'move_left':
+            tc = c - 1
+        elif action.kind == 'move_right':
+            tc = c + 1
+        elif action.kind == 'drop':
+            tr = r + 1
+        if not (0 <= tr < rows and 0 <= tc < cols):
+            return
+        # 若新位置或当前格有紧贴/隔1悬块，提交新位置；不动（挖掘）则提交当前格
+        danger_target = self._walk_in_safe(state, tr, tc) is False
+        danger_here = self._walk_in_safe(state, r, c) is False
+        if danger_target or (action.kind.startswith('dig') and danger_here):
+            self._commit_pos = (tr, tc) if action.kind in ('move_left', 'move_right', 'drop') else (r, c)
+            self._commit_until = time.monotonic() + RISK_COMMIT_S
 
     def _maybe_reset_scroll_caches(self, state: HoundsState) -> None:
         """0.3.9 H11：盘面明显滚动（多格同时变化）后，旧屏坐标上的拉黑全部作废。"""
@@ -286,6 +332,15 @@ class HoundsBrain:
             self._blocked_layers.clear()
             self._invincible.clear()
             self._move_block_until.clear()
+            # 0.3.10 H13：旧盘坐标上的斯巴达连击/百层/普通挖掘记账也必须清。
+            # 12-22 13:10 Depth42→45 滚屏后新盘 (5,3) 又是斯巴达，但 _spartan_pos 仍是 (5,3)+hits=5，
+            # 两帧后被加进 _exhausted 当成已挖空 → 唯一向下路被堵，左右乒乓 37s 掉命。
+            self._reset_spartan()
+            self._reset_layer()
+            self._dig_pos = None
+            self._dig_hits = 0
+            self._commit_pos = None
+            self._commit_until = 0.0
 
     def _gap_above(self, grid: list[list[int]], r: int, c: int) -> tuple[int, int]:
         """狗/目标格 (r,c) 与正上方最近实体块之间的空格数；上方全空返回 (-1, EMPTY)。
@@ -436,7 +491,8 @@ class HoundsBrain:
             return 1.0
         return 0.0
 
-    def _edges(self, state: HoundsState, r: int, c: int) -> list[tuple[int, int, str, float]]:
+    def _edges(self, state: HoundsState, r: int, c: int,
+               relaxed: bool = False) -> list[tuple[int, int, str, float]]:
         rows, cols, grid = state.rows, state.cols, state.grid
         out: list[tuple[int, int, str, float]] = []
         for step, move_name, dig_name in ((-1, 'move_left', 'dig_left'), (1, 'move_right', 'dig_right')):
@@ -447,7 +503,7 @@ class HoundsBrain:
             if is_spike(cell):
                 continue
             if is_walkable(cell):
-                if not self._walk_in_safe(state, r, nc):
+                if not relaxed and not self._walk_in_safe(state, r, nc):
                     continue
                 if self._edge_blocked((r, c), move_name):
                     continue
@@ -465,7 +521,7 @@ class HoundsBrain:
             if is_spike(cell):
                 return out
             if is_walkable(cell):
-                if self._walk_in_safe(state, r + 1, c):
+                if relaxed or self._walk_in_safe(state, r + 1, c):
                     out.append((r + 1, c, 'drop', 1.0 + self._cell_penalty(state, r + 1, c)))
             else:
                 cost = self._dig_cost(state, (r + 1, c), cell)
@@ -473,7 +529,7 @@ class HoundsBrain:
                     out.append((r + 1, c, 'dig_down', cost + self._cell_penalty(state, r + 1, c)))
         return out
 
-    def _reach_map(self, state: HoundsState) -> dict[tuple[int, int], tuple[float, str]]:
+    def _reach_map(self, state: HoundsState, relaxed: bool = False) -> dict[tuple[int, int], tuple[float, str]]:
         """Dijkstra（格子 ≤63）：{(r,c): (最小代价, 从起点到这里的第一个动作)}。"""
         start = state.dog_pos
         if start is None:
@@ -485,7 +541,7 @@ class HoundsBrain:
             cur = best.get((r, c))
             if cur is not None and dist > cur[0] + 1e-9:
                 continue
-            for nr, nc, act, cost in self._edges(state, r, c):
+            for nr, nc, act, cost in self._edges(state, r, c, relaxed=relaxed):
                 nd = dist + cost
                 old = best.get((nr, nc))
                 if old is None or nd < old[0] - 1e-9:
@@ -495,11 +551,11 @@ class HoundsBrain:
         return best
 
     # ------------------------------------------------------------ 主规划
-    def _plan_next_step(self, state: HoundsState) -> HoundsAction | None:
+    def _plan_next_step(self, state: HoundsState, relaxed: bool = False) -> HoundsAction | None:
         sy, sx = state.dog_pos  # type: ignore[misc]
         cols = state.cols
         center = (cols - 1) / 2.0
-        reach = self._reach_map(state)
+        reach = self._reach_map(state, relaxed=relaxed)
         best_deep: tuple[float, str] | None = None
         best_same: tuple[float, str] | None = None
         for (r, c), (cost, first) in reach.items():
@@ -618,15 +674,15 @@ class HoundsBrain:
             return HoundsAction('dig_up', 'spike_escape_up')
         return HoundsAction('jump', 'spike_escape_jump')
 
-    def _plan_to_pomegranate(self, state: HoundsState) -> HoundsAction | None:
-        reach = self._reach_map(state)
+    def _plan_to_pomegranate(self, state: HoundsState, relaxed: bool = False) -> HoundsAction | None:
+        reach = self._reach_map(state, relaxed=relaxed)
         best: tuple[float, str] | None = None
         for (r, c), (cost, first) in reach.items():
             if not first or (r, c) == state.dog_pos:
                 continue
             if int(state.grid[r][c]) == int(HoundCell.POMEGRANATE):
                 # 0.3.9 H11：石榴正上方紧贴/隔 1 格有可落块 → 不钻进去（旧版走过去又被 dodge_drop 踢回，左右死循环）
-                if not self._walk_in_safe(state, r, c):
+                if not relaxed and not self._walk_in_safe(state, r, c):
                     continue
                 if best is None or cost < best[0]:
                     best = (cost, first)

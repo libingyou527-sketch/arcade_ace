@@ -90,6 +90,8 @@ class Mach25Vision:
         self._car_y: float = float(palette.MACH25_CAR_ROW_Y)
         self._car_cand: float | None = None
         self._car_cand_n: int = 0
+        # 0.3.10 M37：上一帧锥列表（单帧丢检保持，桥接 1 帧漏检；新局 reset 清空）
+        self._hazard_carry: list[tuple[Hazard, float]] = []
 
     @property
     def car_x(self) -> float:
@@ -109,6 +111,7 @@ class Mach25Vision:
         self._car_y = float(palette.MACH25_CAR_ROW_Y)
         self._car_cand = None
         self._car_cand_n = 0
+        self._hazard_carry = []
 
     def analyze(self, rgb: MatLike, lane: float = 0.0) -> Mach25RawFrame:
         """解析一帧。
@@ -139,6 +142,7 @@ class Mach25Vision:
         hsv = to_hsv(rgb[oy:oy_end])
 
         hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
+        hazards = self._carry_missed_hazards(hazards)
         items = self._detect_items(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
         return Mach25RawFrame(hazards, items, self._frame_counter, True,
                               car_x=self._car_x, car_y=self._car_y, purple_screen=False, anchor_ok=anchor_ok)
@@ -278,6 +282,33 @@ class Mach25Vision:
         sub = morph_close(sub, close_ksize)
         sub = morph_open(sub, 3)
         return [replace(b, x=b.x + x0, y=b.y + y0) for b in find_blobs(sub, min_area=min_area)]
+
+    def _carry_missed_hazards(self, current: list[Hazard]) -> list[Hazard]:
+        """0.3.10 M37：单帧丢检保持。
+
+        12-22 13:12 局 ring t8.82 有 2 锥、t8.89 锥列表整帧清空、t8.96 三锥复现且已贴到 y=.78/.60/.45
+        —— 1 帧漏检把闪避决策推迟 ~0.08s，随后三车道同时贴脸。这里把上一帧匹配不上的锥最多保留
+        MACH25_HAZARD_CARRY_S（默认 100ms），不镜像/不预测，只补洞；临近车头 y≥0.88 或已过去的旧锥不再保留。
+        """
+        now = time.monotonic()
+        prev = getattr(self, '_hazard_carry', [])
+        carry_s = float(getattr(palette, 'MACH25_HAZARD_CARRY_S', 0.10))
+        out = list(current)
+        carried: list[tuple[Hazard, float]] = []
+        for h, seen_at in prev:
+            if now - seen_at > carry_s or float(h.y) >= 0.88:
+                continue
+            matched = any(abs(float(h.lane) - float(c.lane)) < 0.40 and abs(float(h.y) - float(c.y)) < 0.10
+                          for c in current)
+            if matched:
+                continue
+            # 不与本帧新锥构成重复
+            if any(abs(float(h.lane) - float(c.lane)) < 0.30 and abs(float(h.y) - float(c.y)) < 0.04 for c in out):
+                continue
+            out.append(h)
+            carried.append((h, seen_at))  # 保留原始 seen_at：最多续到 carry_s，不会无限续命
+        self._hazard_carry = [(h, now) for h in current] + carried
+        return out
 
     # ------------------------------------------------------------ 尖锥
     def _detect_hazards(self, hsv: MatLike, h: int, w: int, y_top: int, y_bottom: int,

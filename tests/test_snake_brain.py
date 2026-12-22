@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                                          lookahead_blocked, next_cell_blocked, observed_turn_unsafe, pick_safety_head,
+                                          lookahead_blocked, next_cell_blocked, pick_safety_head,
                                           safety_cell_blocked, safety_turn, safety_turn_one, shift_state_one_cell,
                                           wall_blocked, wall_lookahead_blocked, wall_safety_turn)
 
@@ -607,19 +607,16 @@ class TestSnakeS31Shadow(unittest.TestCase):
         self.assertEqual(area, 8)
 
 
-class TestSnakeS33ObservedTurnAndDeadEnd(unittest.TestCase):
+class TestSnakeS34WallEntryAndDeadEnd(unittest.TestCase):
 
-    def test_observed_turn_into_own_body_is_unsafe(self) -> None:
-        st = make_state(9, 9, [(4, 4), (4, 5), (4, 6)], int(Dir.UP))
-        self.assertTrue(observed_turn_unsafe(st, int(Dir.RIGHT)))
-        self.assertFalse(observed_turn_unsafe(st, int(Dir.LEFT)))
-
-    def test_observed_turn_into_one_cell_dead_end_is_unsafe_unless_food(self) -> None:
-        st = make_state(9, 9, [(4, 4), (5, 4), (6, 4)], int(Dir.UP),
-                        extra={(4, 2): int(Cell.SOLID)})
-        self.assertTrue(observed_turn_unsafe(st, int(Dir.LEFT)))
-        food_st = replace_state_cell(st, (4, 3), int(Cell.FOOD))
-        self.assertFalse(observed_turn_unsafe(food_st, int(Dir.LEFT)))
+    def test_wall_power_with_side_exit_is_not_vetoed(self) -> None:
+        # 12-22 13:09 局：蛇在 (1,8) 朝上，贴顶墙 POWER 在 (0,8)，左右都有出口。
+        # 旧 S33 对 run<=1 且“吃+下一格非己身”一律 -600 → 放弃吃贴墙 POWER 绕圈；
+        # S34 允许“吃后还有侧向出口”的贴墙/悬空食物，只重罚无出口墙角。
+        st = make_state(11, 11, [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)], int(Dir.UP),
+                        extra={(0, 5): int(Cell.POWER)})
+        act = SnakeBrain(profile='high_score').decide(st)
+        self.assertIn(act.turn_to, (None, int(Dir.UP)))
 
     def test_brain_does_not_choose_one_cell_spike_dead_end_over_open_up(self) -> None:
         st = make_state(9, 9, [(4, 4), (5, 4), (6, 4), (6, 5)], int(Dir.UP),

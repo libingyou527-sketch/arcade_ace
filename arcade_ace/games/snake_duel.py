@@ -37,7 +37,7 @@ from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, r
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
                           OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                          lookahead_blocked, next_cell_blocked, observed_turn_unsafe, pick_safety_head, safety_turn, safety_turn_one,
+                          lookahead_blocked, next_cell_blocked, pick_safety_head, safety_turn, safety_turn_one,
                           shift_state_one_cell, wall_blocked, wall_escape_dir, wall_lookahead_blocked,
                           wall_safety_turn)
 from .snake_tracker import PHASE_SEND_MAX, SnakeTracker, _axis_dir, cell_period_sample, select_cell_dt
@@ -696,16 +696,6 @@ class SnakeDuelOp(BaseArcadeGameOp):
             esc = wall_escape_dir(plan, cur_dir) if plan.invincible else self._escape_dir(plan, cur_dir)
             if esc is not None:
                 desired = esc
-
-        # 0.3.9 S33：转向键可能在观察格立即生效（相位早时），发键前在观察态复查一次：
-        # 直行安全 → 若转向后会立刻撞身/撞障碍或进入 1 格死胡同，就先保持直行，到下一格再转。
-        if (not wall_only and desired != cur_dir and desired != OPPOSITE[cur_dir]
-                and not next_cell_blocked(state, cur_dir)
-                and observed_turn_unsafe(state, desired)):
-            log.debug('蛇对蛇：观察态转向不安全，暂缓转向 观察头%s %s→保持%s（计划头(%d,%d)）',
-                      _fmt_cell((obs_r, obs_c)), DIR_NAMES[cur_dir].upper(), DIR_NAMES[cur_dir].upper(),
-                      head_r, head_c)
-            desired = cur_dir
 
         # 要转向的这一帧立刻松开加速键（加速档 90ms/格 里转向键极难落在正确格边界）；
         # 0.3.9 S21：上一格发的转向还在生效路上（eff_dir != 观测朝向）时也不加速
