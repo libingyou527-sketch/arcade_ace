@@ -108,8 +108,9 @@ from .mach25_brain import (PLAN_LANE_HALF, PLAN_HARD_VETO_S, ROAD_CENTER_MAX, RO
                            ROAD_LANE_MIN, Hazard, Mach25Action,
                            Mach25Brain, Mach25State,
                            anchor_lost_expired, estimate_cone_ttc_from_track, fit_cone_shape,
-                           fuse_cone_observation, fit_lane_velocity, hazard_effective_y, hazard_ttc, lateral_control_steer,
-                           ocr_defer_for_steer, steer_arrived_predictive,
+                           fuse_cone_observation, fit_lane_velocity, fit_lane_velocity_adaptive,
+                           hazard_effective_y, hazard_ttc, lateral_control_steer,
+                           ocr_defer_for_steer, steer_arrived_predictive, steer_progress_ready,
                            steer_edge_blocked, steer_motion_against, steer_release_reason, steer_should_extend,
                            steer_step_target, steer_wall_overshoot, tap_hold_bounds)
 from .score_parse import extract_round_score_from_words
@@ -166,6 +167,9 @@ class Mach25Op(BaseArcadeGameOp):
         self._lane: float = 0.0 if lo <= 0 <= hi else float(lo)
         # 0.3.10 M35：横向速度估计（车道/秒，EMA），用于预测松手停点
         self._lane_vel: float = 0.0
+        # 0.3.20 M57：短窗/最新段速度诊断（v_fast 单帧差分、v_slow 旧 LS、v_used 实际用于控制）
+        self._lane_vel_fast: float = 0.0
+        self._lane_vel_slow: float = 0.0
         self._lane_sample_lane: float | None = None
         self._lane_sample_mono: float = 0.0
         # 0.3.19 M51：最近 8 帧 (mono,lane) 最小二乘拟合横向速度（抗单帧车锚抖动）
@@ -594,6 +598,8 @@ class Mach25Op(BaseArcadeGameOp):
             self._race_ready = True
             self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
             self._lane_vel = 0.0
+            self._lane_vel_fast = 0.0
+            self._lane_vel_slow = 0.0
             self._lane_sample_lane = self._lane
             self._lane_sample_mono = 0.0
             self._static_since = 0.0
@@ -616,6 +622,8 @@ class Mach25Op(BaseArcadeGameOp):
                 self._race_ready = True
                 self._lane = 0.0 if self._lo <= 0 <= self._hi else float(self._lo)
                 self._lane_vel = 0.0
+                self._lane_vel_fast = 0.0
+                self._lane_vel_slow = 0.0
                 self._lane_sample_lane = self._lane
                 self._lane_sample_mono = 0.0
                 self._static_since = 0.0
@@ -777,6 +785,8 @@ class Mach25Op(BaseArcadeGameOp):
                 't': round(now - self._race_ready_at, 3) if self._race_ready_at > 0 else round(self.elapsed(), 3),
                 'lane': round(self._lane, 3),
                 'v': round(self._lane_vel, 2),
+                'v_fast': round(self._lane_vel_fast, 2),
+                'v_slow': round(self._lane_vel_slow, 2),
                 'car_x': round(float(raw.car_x), 3),
                 'car_y': round(float(getattr(raw, 'car_y', 0.0)), 3),
                 'anchor_ok': bool(getattr(raw, 'anchor_ok', False)),
@@ -798,6 +808,10 @@ class Mach25Op(BaseArcadeGameOp):
                 'steer_dir': int(self._steer_dir),
                 'steer_from': round(self._steer_start_lane, 2),
                 'steer_to': round(self._steer_target_lane, 2),
+                'steer_move': round(self._lane - self._steer_start_lane, 3),
+                'progress': bool(steer_progress_ready(
+                    self._lane, self._steer_start_lane, self._steer_target_lane,
+                    self._steer_dir, float(palette.MACH25_STEER_ARRIVE_TOL))) if self._steering else None,
                 'fps': round(self._fps_ema, 1),
                 'grab_ms': round(self._last_grab_ms, 1),
                 'vision_ms': round(self._last_vision_ms, 1),
@@ -995,11 +1009,14 @@ class Mach25Op(BaseArcadeGameOp):
             if not had_fresh:
                 self._lane_samples = []
                 self._lane_vel = 0.0
+                self._lane_vel_fast = 0.0
+                self._lane_vel_slow = 0.0
             self._lane_samples.append((now_mono, measured))
             self._lane_samples = [(t, x) for (t, x) in self._lane_samples
                                   if now_mono - t <= 0.36][-8:]
             if len(self._lane_samples) >= 2:
-                self._lane_vel = fit_lane_velocity(self._lane_samples, self._lane_vel, 0.55)
+                self._lane_vel, self._lane_vel_fast, self._lane_vel_slow = fit_lane_velocity_adaptive(
+                    self._lane_samples, self._lane_vel, 0.55)
             self._lane = measured
             self._lane_sample_lane = measured
             self._lane_sample_mono = now_mono
@@ -1031,7 +1048,10 @@ class Mach25Op(BaseArcadeGameOp):
             self._release_steer('车锚丢失', raw)
             return
         tol, tau = self._arrive_params()
-        arrived = anchor_ok and self._predict_arrived(
+        progress_ok = steer_progress_ready(
+            self._lane, self._steer_start_lane, self._steer_target_lane,
+            self._steer_dir, tol)
+        arrived = anchor_ok and progress_ok and self._predict_arrived(
             self._lane, self._lane_vel, self._steer_target_lane, self._steer_dir, tol, tau)
         wall_guard = anchor_ok and steer_wall_overshoot(
             self._lane, self._lane_vel, self._steer_dir, self._steer_lo, self._steer_hi,
@@ -1139,7 +1159,9 @@ class Mach25Op(BaseArcadeGameOp):
                 why = '车锚丢失'
             else:
                 tol, tau = self._arrive_params()
-                arrived = bool(anchor_ok) and self._predict_arrived(
+                progress_ok = steer_progress_ready(
+                    lane, start_lane, target, steer_dir, tol)
+                arrived = bool(anchor_ok) and progress_ok and self._predict_arrived(
                     lane, lane_vel, target, steer_dir, tol, tau)
                 wall_guard = bool(anchor_ok) and steer_wall_overshoot(
                     lane, lane_vel, steer_dir, self._steer_lo, self._steer_hi, tau, 0.04)

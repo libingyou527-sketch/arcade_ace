@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -76,7 +77,7 @@ HOUNDS_RING_MAX_DUMPS = 3
 HOUNDS_RING_MAX_BYTES = 400_000
 # 0.3.8 H3：只做诊断——depth≥100 统计 H 数 / L 数；L=0 且 H 满格时采样一次复调 HOUNDS_LAYER_STONE_HSV（不改阈值）
 HOUNDS_LAYER_DIAG_DEPTH = 100
-HOUNDS_LAYER_DIAG_INTERVAL_S = 5.0
+_HOUNDS_LAYER_DIAG_INTERVAL_S = 5.0   # 0.3.20 H29：HUD/终局/百层诊断全部改后台线程，主循环不再同步 OCR
 
 
 class SoulHoundsOp(BaseArcadeGameOp):
@@ -150,6 +151,18 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # 0.3.8 H3：百层诊断
         self._layer_diag_at: float = -1e9
         self._layer_diag_done: bool = False
+        # 0.3.20 H29：后台 OCR/诊断线程（HUD、终局、百层诊断移出主循环，避免 100~300ms 阻塞）
+        self._ocr_cond: threading.Condition = threading.Condition()
+        self._ocr_jobs: list[tuple[str, Any, float, int, int, dict[str, Any]]] = []
+        self._ocr_busy: set[str] = set()
+        self._ocr_results: list[tuple[str, float, Any]] = []
+        self._ocr_stop: bool = False
+        self._ocr_thread: threading.Thread | None = None
+        # 主循环耗时诊断（落 ring 供 H29 验证）
+        self._last_grab_ms: float = 0.0
+        self._last_vision_ms: float = 0.0
+        self._last_dec_ms: float = 0.0
+        self._last_loop_ms: float = 0.0
 
     # ------------------------------------------------------------ 主循环
     @operation_node(name='游玩中', is_start_node=True, mute=True, screenshot_before_round=False)
@@ -157,8 +170,11 @@ class SoulHoundsOp(BaseArcadeGameOp):
         if self.round_started_at <= 0:
             self.start_clock()
         self.ensure_driver()
+        t_loop0 = time.monotonic()
 
+        t_grab0 = time.monotonic()
         screen = self.grab()
+        self._last_grab_ms = (time.monotonic() - t_grab0) * 1000.0
         if screen is None:
             if self.elapsed() > 3.0 and self.frame_reader.fail_count > 20:
                 return self.finish(False, 'no_frame', score=self._score)
@@ -169,16 +185,17 @@ class SoulHoundsOp(BaseArcadeGameOp):
             save_debug_frame(self.ctx, screen, 'hounds_start')
 
         now = time.time()
+        # H29：先消费后台 OCR/诊断结果（不阻塞），再决定是否提交新任务
+        drained = self._drain_ocr_results(now, screen)
+        if drained is not None:
+            return drained
         if now - self._last_hud_at >= _HUD_INTERVAL_S:
             self._last_hud_at = now
-            self._update_hud(screen, now)
-            if self._lives is not None and self._lives <= 0:
-                # 0.3.9 H7：parse_hounds_hud 允许 ×0 后该分支才真正可达；先落诊断帧再结束
-                log.info('噬魂犬3：HUD 生命=%d（×0），判定本局结束（no_lives）；%s', self._lives, self._ocr_hud.stat())
-                save_debug_frame(self.ctx, screen, 'hounds_end')
-                return self.finish(True, 'no_lives', score=self._score)
+            self._submit_ocr('hud', screen, now)
 
+        t_vis0 = time.monotonic()
         raw = self.vision.analyze(screen)
+        self._last_vision_ms = (time.monotonic() - t_vis0) * 1000.0
         if not raw.ok or raw.board is None:
             return self._on_visual_lost(screen, now)
 
@@ -201,9 +218,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         end_interval = _END_SUSPECT_INTERVAL_S if suspect else _END_CHECK_INTERVAL_S
         if now - self._last_end_check_at >= end_interval:
             self._last_end_check_at = now
-            end = self._check_end_once(screen, now, thorough=suspect)
-            if end is not None:
-                return end
+            self._submit_ocr('end', screen, now, meta={'thorough': bool(suspect)})
 
         if suspect:
             # 盘面持续不像棋盘：OCR 命中就上面结束了；OCR 一直读不到文字（艺术字结算屏）也不能无限打
@@ -244,8 +259,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 self._dog_cell_since = now
         idle_seconds = (now - self._dog_cell_since) if self._dog_cell_since > 0 else 0.0
 
-        if self._depth >= HOUNDS_LAYER_DIAG_DEPTH:
-            self._diag_layer(screen, grid, now)
+        if self._depth >= HOUNDS_LAYER_DIAG_DEPTH and now - self._layer_diag_at >= _HOUNDS_LAYER_DIAG_INTERVAL_S:
+            self._layer_diag_at = now
+            self._submit_ocr('diag', screen, now, meta={
+                'grid': [row[:] for row in grid],
+                'depth': int(self._depth),
+                'layer_diag_done': bool(self._layer_diag_done),
+            })
 
         energy_est = self._effective_energy(now)
         state = HoundsState(
@@ -262,9 +282,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
             frame_id=raw.frame_id,
             ts=float(now),
             idle_seconds=idle_seconds,
+            shake_obs=raw.shake_x,
         )
+        t_dec0 = time.monotonic()
         action = self.brain.decide(state)
+        self._last_dec_ms = (time.monotonic() - t_dec0) * 1000.0
         hold = self._should_hold(action, now, strict)
+        self._last_loop_ms = (time.monotonic() - t_loop0) * 1000.0
         self._record_ring(now, raw, state, action, strict, hold, idle_seconds)
         self._log_state_if_needed(screen, raw, dog, stable, action, now, hold)
         if action.kind != 'wait' and not hold:
@@ -370,6 +394,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 'hold': bool(hold),
                 'last': self._last_action_key,
                 'gap': round(now - self._last_cmd_at, 3),
+                # H27/H29：抖动观测/预警列 + 主循环耗时（标定阈值与验证 20fps+）
+                'shake': [[int(r), int(c), round(float(x), 3)] for (r, c), x in sorted(raw.shake_x.items())],
+                'shaking': list(self.brain.last_shaking_cols),
+                'grab_ms': round(self._last_grab_ms, 1),
+                'vision_ms': round(self._last_vision_ms, 1),
+                'dec_ms': round(self._last_dec_ms, 2),
+                'loop_ms': round(self._last_loop_ms, 1),
             }
             self._ring.append(rec)
             cutoff = now - base - HOUNDS_RING_SECONDS
@@ -416,7 +447,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
     # ------------------------------------------------------------ H3：百层石块只读诊断
     def _diag_layer(self, screen: Any, grid: list[list[int]], now: float) -> None:
         """depth≥100：每 5s 打一次 H 数 / L 数；L=0 且 H 满格时采样一次复调灰蓝石板阈值（绝不自动改阈值）。"""
-        if now - self._layer_diag_at < HOUNDS_LAYER_DIAG_INTERVAL_S:
+        if now - self._layer_diag_at < _HOUNDS_LAYER_DIAG_INTERVAL_S:
             return
         self._layer_diag_at = now
         try:
@@ -435,28 +466,160 @@ class SoulHoundsOp(BaseArcadeGameOp):
             log.error('噬魂犬3：百层诊断异常', exc_info=True)
 
     # ------------------------------------------------------------ HUD
-    def _update_hud(self, screen: Any, now: float | None = None) -> None:
-        h, w = screen.shape[:2]
-        roi = (int(w * _HUD_ROI[0]), int(h * _HUD_ROI[1]), int(w * _HUD_ROI[2]), int(h * _HUD_ROI[3]))
-        # 走 RoiOcr：同一帧（右侧栏没变）直接复用上次结果，不再每 3s 白跑一次检测+识别
-        words = self._ocr_hud.words(self.ctx, screen, roi, now=now)
+    def _apply_hud_words(self, words: list[tuple[str, float, float]], now: float) -> None:
         if not words:
             return
         hud = parse_hounds_hud(words)
         if hud.energy is not None:
             self._energy = float(hud.energy)
-            self._energy_at = now if now is not None else time.time()
+            self._energy_at = float(now)
         if hud.lives is not None:
             new_lives = hud.lives
             if self._lives is not None and new_lives < self._lives:
                 log.info('噬魂犬3：生命减少 %d -> %d', self._lives, new_lives)
                 # 0.3.8 H2：生命减少时落盘最近 1.5s 诊断（单文件限大小、每局最多 3 次）
-                self._dump_ring(now if now is not None else time.time(), f'lives{self._lives}to{new_lives}')
+                self._dump_ring(now, f'lives{self._lives}to{new_lives}')
             self._lives = new_lives
         if hud.depth is not None:
             self._depth = max(self._depth, hud.depth)
         if hud.score is not None:
             self._score = max(self._score, hud.score)
+
+    def _update_hud(self, screen: Any, now: float | None = None) -> None:
+        """同步版 HUD OCR（单测/兜底用；对局主循环走后台 `_submit_ocr('hud', ...)`）。"""
+        h, w = screen.shape[:2]
+        roi = (int(w * _HUD_ROI[0]), int(h * _HUD_ROI[1]), int(w * _HUD_ROI[2]), int(h * _HUD_ROI[3]))
+        # 走 RoiOcr：同一帧（右侧栏没变）直接复用上次结果，不再每 3s 白跑一次检测+识别
+        words = self._ocr_hud.words(self.ctx, screen, roi, now=now)
+        self._apply_hud_words(words, now if now is not None else time.time())
+
+    # ------------------------------------------------------------ H29：后台 OCR/诊断线程
+    def _submit_ocr(self, kind: str, screen: Any, now: float, meta: dict[str, Any] | None = None) -> bool:
+        try:
+            h, w = screen.shape[:2]
+            with self._ocr_cond:
+                if self._ocr_stop or self._ocr_thread is None or not self._ocr_thread.is_alive():
+                    self._ocr_stop = False
+                    self._ocr_thread = threading.Thread(
+                        target=self._ocr_worker_loop, name='hounds-ocr', daemon=True)
+                    self._ocr_thread.start()
+                if kind in self._ocr_busy:
+                    return False
+                self._ocr_busy.add(kind)
+                self._ocr_jobs.append((kind, screen.copy(), float(now), int(w), int(h), meta or {}))
+                self._ocr_cond.notify_all()
+            return True
+        except Exception:
+            log.error('噬魂犬3：提交后台 OCR 失败', exc_info=True)
+            return False
+
+    def _ocr_worker_loop(self) -> None:
+        while True:
+            with self._ocr_cond:
+                while not self._ocr_jobs and not self._ocr_stop:
+                    self._ocr_cond.wait(0.2)
+                if not self._ocr_jobs and self._ocr_stop:
+                    return
+                kind, snap, ts, w, h, meta = self._ocr_jobs.pop(0)
+            payload: Any = None
+            try:
+                if kind == 'hud':
+                    roi = (int(w * _HUD_ROI[0]), int(h * _HUD_ROI[1]),
+                           int(w * _HUD_ROI[2]), int(h * _HUD_ROI[3]))
+                    payload = self._ocr_hud.words(self.ctx, snap, roi, now=ts)
+                elif kind == 'end':
+                    words = self._ocr_panel.words(self.ctx, snap, rel_roi(snap, _END_PANEL_ROI), now=ts)
+                    hits = self._end_hits_in(words)
+                    if not hits:
+                        btn_words = self._ocr_endbtn.words(self.ctx, snap, rel_roi(snap, _END_BUTTON_ROI), now=ts)
+                        btn_hits = self._end_hits_in(btn_words)
+                        if btn_hits:
+                            words, hits = btn_words, btn_hits
+                    if not hits and meta.get('thorough') and ts - self._last_full_end_ocr_at >= _END_FULL_INTERVAL_S:
+                        self._last_full_end_ocr_at = ts
+                        words = self._ocr_full.words(self.ctx, snap, None, now=ts)
+                        hits = self._end_hits_in(words)
+                    payload = (list(hits), list(words))
+                elif kind == 'diag':
+                    grid = meta.get('grid') or []
+                    cells = [int(v) for row in grid for v in row]
+                    total = len(cells)
+                    n_hard = sum(1 for v in cells if v == int(HoundCell.HARD))
+                    n_layer = sum(1 for v in cells if v == int(HoundCell.LAYER))
+                    sample = None
+                    if (n_layer == 0 and total > 0 and n_hard >= int(total * 0.5)
+                            and not meta.get('layer_diag_done')):
+                        # 独立 HoundsVision 实例，避免与主线程视觉状态竞争
+                        sample = HoundsVision().sample_layer_stone(snap, grid)
+                    payload = {'depth': int(meta.get('depth', 0)), 'n_hard': n_hard,
+                               'total': total, 'n_layer': n_layer, 'sample': sample}
+            except Exception:
+                log.error('噬魂犬3：后台 OCR 任务失败（%s）', kind, exc_info=True)
+            with self._ocr_cond:
+                self._ocr_busy.discard(kind)
+                if payload is not None:
+                    self._ocr_results.append((kind, ts, payload))
+                self._ocr_cond.notify_all()
+
+    def _stop_ocr_worker(self) -> None:
+        with self._ocr_cond:
+            self._ocr_stop = True
+            self._ocr_jobs.clear()
+            self._ocr_busy.clear()
+            self._ocr_results.clear()
+            self._ocr_cond.notify_all()
+            thread = self._ocr_thread
+            self._ocr_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.8)
+
+    def _drain_ocr_results(self, now: float, screen: Any) -> OperationRoundResult | None:
+        with self._ocr_cond:
+            results = self._ocr_results[:]
+            self._ocr_results.clear()
+        for kind, ts, payload in results:
+            if kind == 'hud':
+                self._apply_hud_words(payload, ts)
+                if self._lives is not None and self._lives <= 0:
+                    log.info('噬魂犬3：HUD 生命=%d（×0），判定本局结束（no_lives）；%s',
+                             self._lives, self._ocr_hud.stat())
+                    save_debug_frame(self.ctx, screen, 'hounds_end')
+                    return self.finish(True, 'no_lives', score=self._score)
+            elif kind == 'end':
+                hits, words = payload
+                if hits:
+                    self._end_hits += 1
+                else:
+                    self._end_hits = 0
+                if self._end_hits >= 2:
+                    score = self._score
+                    for text, _, _ in words:
+                        val = parse_score_text(text)
+                        if val is not None:
+                            score = max(score, val)
+                    save_debug_frame(self.ctx, screen, 'hounds_end')
+                    log.info('噬魂犬3：识别到结算画面（%s），本局结束；%s',
+                             '／'.join(hits)[:60], self._ocr_panel.stat())
+                    return self.finish(True, 'ended', score=score)
+            elif kind == 'diag':
+                try:
+                    log.info('噬魂犬3：百层诊断 深度=%d H=%d/%d L=%d',
+                             payload['depth'], payload['n_hard'], payload['total'], payload['n_layer'])
+                    sample = payload.get('sample')
+                    if sample is not None:
+                        self._layer_diag_done = True
+                        log.info('噬魂犬3：百层诊断采样（L=0 且 H 占 %.0f%%）：%s',
+                                 (payload['n_hard'] * 100.0 / payload['total']) if payload['total'] else 0.0,
+                                 sample)
+                        save_debug_frame(self.ctx, screen, 'hounds_layer_diag')
+                except Exception:
+                    log.error('噬魂犬3：百层诊断结果处理异常', exc_info=True)
+        return None
+
+    def finish(self, success: bool, stop_reason: str, score: int = 0, status: str | None = None) -> Any:
+        """0.3.20 H29：收口后台 OCR 线程，再走基类结束流程。"""
+        self._stop_ocr_worker()
+        return super().finish(success, stop_reason, score=score, status=status)
 
     # ------------------------------------------------------------ 朝向
     def _update_facing(self, dog: tuple[int, int] | None) -> None:

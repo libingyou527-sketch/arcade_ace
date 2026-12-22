@@ -9,7 +9,7 @@ DEFAULT_GROUP = False
 NEED_NOTIFY = False
 INTERNAL_APP = False
 
-PLUGIN_VERSION = '0.3.19'
+PLUGIN_VERSION = '0.3.20'
 PLUGIN_AUTHOR = 'libingyou527-sketch'
 PLUGIN_HOMEPAGE = 'https://github.com/libingyou527-sketch/arcade_ace'
 
@@ -42,7 +42,7 @@ AREA_SNAKE_LOADED = '蛇对蛇-加载完成'
 # ---------------------------------------------------------------- 运行期常量
 # 实时循环的默认最小节拍（秒）：各游戏独立；实际帧间隔 = max(节拍, 截图+视觉+决策耗时)
 TICK_SNAKE = 0.005
-TICK_HOUNDS = 0.02
+TICK_HOUNDS = 0.01    # 0.3.20 H29：0.02→0.01，配合后台 OCR，目标 20~25fps 消除 0.25~0.36s 断档
 TICK_MACH25 = 0.005  # 0.3.10 M38-beta：不再人为 sleep 20ms，主循环按抓屏+视觉速度全力跑（目标 20fps+）
 TICK_BRIGADE_BATTLE = 0.03
 TICK_BRIGADE_SHOP = 0.25

@@ -9,10 +9,11 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, anchor_lost_expired,
-                                            estimate_cone_ttc_from_track, fit_cone_shape, fit_lane_velocity,
+                                            estimate_cone_ttc_from_track, fit_cone_shape, fit_lane_velocity, fit_lane_velocity_adaptive,
                                             fuse_cone_observation, hazard_effective_y, hazard_ttc,
                                             lateral_control_steer, ocr_defer_for_steer, steer_arrived,
                                             steer_arrived_predictive, steer_edge_blocked, steer_motion_against,
+                                            steer_progress_ready,
                                             steer_release_reason, steer_should_extend, steer_step_target,
                                             steer_wall_overshoot, tap_hold_bounds)
 
@@ -432,24 +433,29 @@ class TestMach25M42M44CenterBoundsAndStall(unittest.TestCase):
     def test_plan_lane_never_targets_beyond_right_wall_after_m45(self) -> None:
         # 0.3.15 M45：12-22 16:44 局 lane 1.46 处右打负位移、1.54 被墙弹回；
         # 旧 M42 允许目标到 2.30 → 车持续右打压墙到 anchor 丢失。新上限 1.28，不能再去右墙外。
-        from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX
+        from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX, ROAD_CENTER_MIN
         b = Mach25Brain('high_score', m3_enabled=True)
         st = Mach25State(lane=1.28, hazards=[Hazard(0.54, 0.82), Hazard(0.30, 0.46)], lane_count=5)
         act = b.plan_lane(st, y_rate=0.35)
         if act is not None and act.target_lane is not None:
             self.assertLessEqual(act.target_lane, ROAD_CENTER_MAX)
-            self.assertLessEqual(act.steer, 0)
-        # 原本要向右躲的 1.22 锥场景：边界压到 1.28 后只能向左找空位，不再给出 >1.28 的右打目标
+            self.assertGreaterEqual(act.target_lane, ROAD_CENTER_MIN)
+        # 5 车道修正：右侧外道 +2 是真实可走车道（锥 0.54 离 +2 有 1.46 道，安全），
+        # 旧 M45 把 1.46 当墙导致外侧车道不可达；这里只要求不越界、不主动撞锥。
+        # 原本要向右躲的 1.22 锥场景：内侧 0 道安全，目标不得越过中心安全上限
         st2 = Mach25State(lane=1.20, hazards=[Hazard(1.22, 0.688)], lane_count=5)
         act2 = b.plan_lane(st2, y_rate=0.35)
         if act2 is not None and act2.target_lane is not None:
             self.assertLessEqual(act2.target_lane, ROAD_CENTER_MAX)
+            self.assertGreaterEqual(act2.target_lane, ROAD_CENTER_MIN)
 
     def test_steer_step_target_allows_float_target_within_center_bounds(self) -> None:
         from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX, ROAD_CENTER_MIN
-        self.assertEqual(ROAD_CENTER_MIN, -1.40)
-        self.assertAlmostEqual(ROAD_CENTER_MAX, 1.28)
-        self.assertAlmostEqual(steer_step_target(1.10, 1, 1.90, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 1.28)
+        # 0.3.20 M56：按 5 车道截面重标（墙约 ±2.6，中心安全带 ±2.05），仍禁止越界目标
+        self.assertAlmostEqual(ROAD_CENTER_MIN, -2.05)
+        self.assertAlmostEqual(ROAD_CENTER_MAX, 2.05)
+        self.assertAlmostEqual(steer_step_target(1.10, 1, 1.90, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 1.90)
+        self.assertAlmostEqual(steer_step_target(2.0, 1, 5.0, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 2.05)
         self.assertAlmostEqual(steer_step_target(0.50, 1, 0.83, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 0.83)
 
     def test_stall_extends_hold_when_no_progress(self) -> None:
@@ -613,6 +619,72 @@ class TestMach25M51M54ControlAndConeModel(unittest.TestCase):
         kf, y0f = fit_cone_shape(samples, 0.0, 0.0)
         self.assertAlmostEqual(kf, k, delta=0.01)
         self.assertAlmostEqual(y0f, y0, delta=0.01)
+
+
+class TestMach25M55M59FiveLaneAndProgressGate(unittest.TestCase):
+    """0.3.20 M55–M59：5 车道几何、全碰撞退化、无进展禁松手、自适应速度。"""
+
+    def test_m56_outer_lanes_are_reachable_candidates(self) -> None:
+        from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX, ROAD_CENTER_MIN
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 中间三条虚拟道全被近锥覆盖，±2 外侧真车道仍安全（旧 M45 边界会直接 keep）
+        st = Mach25State(lane=0.0, lane_count=5,
+                         hazards=[Hazard(-0.95, 0.65), Hazard(0.0, 0.65), Hazard(0.95, 0.65)])
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertIn(act.steer, (-1, 1))
+        self.assertIsNotNone(act.target_lane)
+        self.assertAlmostEqual(abs(float(act.target_lane)), 2.0, delta=0.06)
+        self.assertGreaterEqual(float(act.target_lane), ROAD_CENTER_MIN)
+        self.assertLessEqual(float(act.target_lane), ROAD_CENTER_MAX)
+
+    def test_m56_plus_minus_2_1_is_real_cone_and_beyond_2_8_is_filtered(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 只有 ±3.0 墙外鬼影 → 完全忽略
+        st_far = Mach25State(lane=0.0, lane_count=5, hazards=[Hazard(-3.0, 0.7), Hazard(3.0, 0.7)])
+        self.assertIsNone(b.plan_lane(st_far, y_rate=0.35))
+        # +2.1 是真外侧锥：车在 +1.5 应向左避，不可当鬼影过滤后继续右靠
+        st_real = Mach25State(lane=1.5, lane_count=5, hazards=[Hazard(2.1, 0.72)])
+        act = b.plan_lane(st_real, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.steer, -1)
+
+    def test_m59_all_collision_falls_back_to_action_not_keep(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 复现 21:52 局 7.9s：四个锥分别占 -1.07 / 0 / 0.94 / 2.11 道，车 0.65 道
+        st = Mach25State(lane=0.65, lane_vel=0.2, lane_count=5,
+                         hazards=[Hazard(2.11, 0.73, h=0.10, ttc=0.13),
+                                  Hazard(-1.07, 0.65, h=0.08, ttc=0.24),
+                                  Hazard(-0.01, 0.60, h=0.08, ttc=0.31),
+                                  Hazard(0.94, 0.47, h=0.05, ttc=0.47)])
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertNotEqual(act.reason, 'lane_plan_keep')
+        self.assertIn(act.steer, (-1, 1))
+        self.assertIsNotNone(act.target_lane)
+        self.assertLessEqual(abs(float(act.target_lane)), 2.05 + 1e-6)
+
+    def test_m58_progress_gate_blocks_early_release_until_real_movement(self) -> None:
+        # 7.42 局左打目标 0.41：车 0.71→0.72 反向 +0.01，不得判到位
+        self.assertFalse(steer_progress_ready(0.72, 0.71, 0.41, -1, 0.22))
+        self.assertFalse(steer_progress_ready(0.69, 0.71, 0.41, -1, 0.22))
+        self.assertTrue(steer_progress_ready(0.66, 0.71, 0.41, -1, 0.22))
+        # 已在目标单侧容差内（过冲/微调）直接放行
+        self.assertTrue(steer_progress_ready(0.45, 0.71, 0.41, -1, 0.22))
+        # 方向为 0 / 正向正常
+        self.assertTrue(steer_progress_ready(0.5, 0.5, 0.5, 0, 0.22))
+        self.assertTrue(steer_progress_ready(0.80, 0.71, 1.0, 1, 0.22))
+
+    def test_m57_adaptive_velocity_catches_latest_reversal_jump(self) -> None:
+        # 旧 LS 被 0.36s 静止段拖成负/低速；最新两帧 0.25→0.30s 跳 +0.4 道（8 道/s）应被注入
+        pts = [(0.00, 0.00), (0.05, 0.00), (0.10, 0.00), (0.15, 0.00),
+               (0.20, 0.05), (0.25, 0.50), (0.30, 0.90)]
+        v_used, v_fast, v_slow = fit_lane_velocity_adaptive(pts, 0.0, 0.55)
+        self.assertGreater(v_fast, 7.5)
+        self.assertGreater(v_used, 3.0)
+        self.assertLess(abs(v_slow), abs(v_used))
+        # 空样本保持上一帧速度
+        self.assertEqual(fit_lane_velocity_adaptive([], 1.2), (1.2, 1.2, 1.2))
 
 
 if __name__ == '__main__':

@@ -184,26 +184,28 @@ class TestHoundsM31OverheadEscape(unittest.TestCase):
 
 
 class TestHoundsM31WhiteNeighbor(unittest.TestCase):
+    """0.3.20 H26：白块=普通灵魂块，不再有「相邻白块会爆裂」的特殊惩罚。"""
 
-    def test_avoids_column_next_to_suspended_white_block(self) -> None:
+    def test_white_neighbor_no_longer_special_penalty(self) -> None:
         g = blank(fill='H')
         g[4][3] = 'D'; g[4][2] = '.'; g[4][4] = '.'
         g[5][2] = '.'; g[5][4] = '.'
-        g[3][4] = 'W'                    # 右列正上方紧贴一块白色软块（落块会爆裂）
+        g[3][4] = 'W'                    # 右列正上方紧贴一块白块：H26 视为普通可落块，不波及邻列
         g[2][4] = '.'; g[1][4] = '.'; g[0][4] = '.'
         g[3][3] = 'H'                    # 狗上方=硬顶（不触发头顶逃跑）
         st = make_state(to_rows(g), dog=(4, 3))
         brain = HoundsBrain('depth')
-        self.assertTrue(brain._white_neighbor_above(st, 4, 3))
+        self.assertFalse(hasattr(brain, '_white_neighbor_above'))
+        self.assertEqual(brain._cell_penalty(st, 4, 3), 0.0)
         act = brain.decide(st)
-        self.assertEqual(act.kind, 'move_left')
+        self.assertIn(act.kind, ('move_left', 'move_right'))
 
-    def test_penalty_included_in_cell_penalty(self) -> None:
+    def test_white_neighbor_penalty_removed(self) -> None:
         g = blank()
         g[4][3] = 'D'; g[3][4] = 'W'
         st = make_state(to_rows(g), dog=(4, 3))
         brain = HoundsBrain('depth')
-        self.assertGreaterEqual(brain._cell_penalty(st, 4, 3), 25.0)
+        self.assertEqual(brain._cell_penalty(st, 4, 3), 0.0)
 
 
 class TestHoundsM31Planner(unittest.TestCase):
@@ -874,7 +876,8 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
         act = HoundsBrain('safe').decide(st)
         self.assertEqual(act.kind, 'drop')
 
-    def test_gap2_white_overhead_triggers_dodge(self) -> None:
+    def test_gap2_white_overhead_no_longer_special_dodge(self) -> None:
+        # 0.3.20 H26：删除「白块 gap2 特判」；普通悬块 gap=2 仍按 H13 走路径/下落，不弹回乒乓
         rows = [
             '.......',
             '.......',
@@ -888,8 +891,8 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
         ]
         st = make_state(rows, dog=(5, 3), energy=60.0, depth=80)
         act = HoundsBrain('safe').decide(st)
-        self.assertIn(act.kind, ('move_left', 'move_right'))
-        self.assertEqual(act.reason, 'dodge_drop')
+        self.assertEqual(act.kind, 'drop')
+        self.assertEqual(act.reason, 'falling')
 
     def test_shop_title_grid_counts_as_invalid_even_with_fake_dog(self) -> None:
         self.assertTrue(board_looks_invalid(0.857, dog_found=True))
@@ -900,10 +903,10 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
-    """0.3.19 H24：白块硬避让；H25：视觉帧时间戳下落块提前逃生。"""
+    """0.3.19 H24 白块硬避让 → 0.3.20 H26 删除（白块=普通灵魂块）；H25 下落跟踪保留。"""
 
-    def test_death1_never_dig_down_into_white_below(self) -> None:
-        # 21:06:53 同一结构：狗 (4,6) 正下方 row5 col6=W，左格 (4,5) 可走
+    def test_h26_dig_down_into_white_below_now_allowed(self) -> None:
+        # 21:06:53 同结构：旧 H24 一刀切禁 dig_down 白块 → 唯一向下路封死困死；H26 恢复普通软块处理
         rows = [
             '.......',
             '.......',
@@ -918,11 +921,11 @@ class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
         brain = HoundsBrain('safe')
         st = make_state(rows, dog=(4, 6), energy=83.0)
         act = brain.decide(st)
-        self.assertEqual(act.kind, 'move_left')
-        self.assertEqual(brain._dig_cost(st, (5, 6), int(HoundCell.BLOCK_WHITE)), 0.0)
+        self.assertEqual(act.kind, 'dig_down')
+        self.assertGreater(brain._dig_cost(st, (5, 6), int(HoundCell.BLOCK_WHITE)), 0.0)
 
-    def test_death3_never_break_spartan_above_white(self) -> None:
-        # 21:08:32 同一结构：狗 (4,5)，正下方 (5,5)=S 斯巴达，(6,5)=W，左格 (4,4) 可走
+    def test_h26_spartan_above_white_can_still_be_broken(self) -> None:
+        # 21:08:32 同结构：白块下方不再禁止打斯巴达，5 连击正常继续
         rows = [
             '.......',
             '.......',
@@ -936,15 +939,14 @@ class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
         ]
         brain = HoundsBrain('safe')
         st = make_state(rows, dog=(4, 5), energy=66.0)
-        self.assertEqual(brain._dig_cost(st, (5, 5), int(HoundCell.SPARTAN)), 0.0)
+        self.assertGreater(brain._dig_cost(st, (5, 5), int(HoundCell.SPARTAN)), 0.0)
         brain._spartan_pos = (5, 5)
         brain._spartan_hits = 2
-        self.assertIsNone(brain._spartan_combo_action(st, 4, 5))
+        self.assertIsNotNone(brain._spartan_combo_action(st, 4, 5))
         act = brain.decide(st)
-        self.assertNotIn(act.kind, ('dig_down', 'dig_left', 'dig_right', 'dig_up'))
-        self.assertEqual(act.kind, 'move_left')
+        self.assertEqual(act.kind, 'dig_down')
 
-    def test_drop_into_shaft_ending_on_white_forbidden(self) -> None:
+    def test_h26_drop_into_shaft_ending_on_white_now_allowed(self) -> None:
         rows = [
             '.......',
             '.......',
@@ -959,11 +961,11 @@ class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
         brain = HoundsBrain('safe')
         st = make_state(rows, dog=(4, 3), energy=80.0)
         edges = brain._edges(st, 4, 3)
-        self.assertFalse(any(act == 'drop' for (_r, _c, act, _cost) in edges))
-        self.assertNotEqual(brain.decide(st).kind, 'drop')
+        self.assertTrue(any(act == 'drop' for (_r, _c, act, _cost) in edges))
+        self.assertEqual(brain.decide(st).kind, 'drop')
 
     def test_horizontal_white_escape_still_allowed_for_h13(self) -> None:
-        # H13 既有逃路：狗 (4,5) 左格 (4,3)? 用相邻侧白块场景：横向挖 W 仍允许（不冲突旧 Depth116）
+        # H13 既有逃路：横向挖 W 仍允许；H26 后普通挖白块同样允许
         rows = [
             'PRHW...',
             'PHHHP..',
@@ -1002,7 +1004,8 @@ class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
         self.assertIn(act.kind, ('move_left', 'move_right'))
         self.assertEqual(act.reason, 'falling_block_escape')
 
-    def test_falling_white_in_neighbor_triggers_white_escape(self) -> None:
+    def test_h26_falling_white_in_neighbor_does_not_trigger_escape(self) -> None:
+        # H26：白块不会波及邻列 → 邻列白块下落不再触发本狗逃生（只有狗正上方列触发）
         brain = HoundsBrain('safe')
         act = None
         for i, row in enumerate((0, 1, 2)):
@@ -1010,8 +1013,8 @@ class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
             st = make_state(rows, dog=(5, 3), energy=80.0, ts=20.0 + i * 0.08)
             act = brain.decide(st)
         self.assertIsNotNone(act)
-        self.assertIn(act.kind, ('move_left', 'move_right', 'dig_left', 'dig_right'))
-        self.assertEqual(act.reason, 'falling_white_escape')
+        self.assertNotEqual(act.reason, 'falling_white_escape')
+        self.assertFalse((act.reason or '').startswith('falling_white'))
 
     def test_static_or_short_history_does_not_trigger_falling(self) -> None:
         brain = HoundsBrain('safe')
@@ -1029,3 +1032,89 @@ class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
             st = make_state(rows, dog=(5, 3), energy=80.0, ts=40.0 + i * 0.08)
             act = brain.decide(st)
         self.assertFalse((act.reason or '').startswith('falling_'))
+
+
+class TestHoundsH27H28ShakeAndBreakout(unittest.TestCase):
+    """0.3.20 H27 抖动预警 + H28 困死强制出洞。"""
+
+    def _grid_with_block(self, row: int, col: int, ch: str = 'P',
+                         dog: tuple[int, int] = (5, 3)) -> list[str]:
+        rows = [['.'] * 7 for _ in range(9)]
+        for r in range(6, 9):
+            for c in range(7):
+                rows[r][c] = 'H'
+        rows[5][1] = 'H'
+        rows[5][5] = 'H'
+        rows[dog[0]][dog[1]] = 'D'
+        rows[row][col] = ch
+        return [''.join(r) for r in rows]
+
+    def test_shake_tracker_requires_two_oscillating_steps(self) -> None:
+        from arcade_ace.games.hounds_brain import ShakeTracker
+        grid = [[0] * 7 for _ in range(9)]
+        grid[5][3] = int(HoundCell.DOG)
+        grid[2][3] = int(HoundCell.BLOCK_PURPLE)
+        tr = ShakeTracker()
+        for i, x in enumerate((0.50, 0.57, 0.50)):
+            tr.update(10.0 + i * 0.07, {(2, 3): x})
+        got = tr.shaking_cells(grid, (5, 3))
+        self.assertIn(3, got)
+        self.assertEqual(got[3][0], 2)
+        # 被攻击目标格排除（自身受击动画抖动不算落块）
+        self.assertEqual(tr.shaking_cells(grid, (5, 3), exclude={(2, 3)}), {})
+        # 单次位移/静止不触发
+        tr2 = ShakeTracker()
+        for i, x in enumerate((0.50, 0.50, 0.58)):
+            tr2.update(10.0 + i * 0.07, {(2, 3): x})
+        self.assertEqual(tr2.shaking_cells(grid, (5, 3)), {})
+
+    def test_h27_shaking_column_above_dog_triggers_early_escape(self) -> None:
+        brain = HoundsBrain('safe')
+        act = None
+        for i, x in enumerate((0.50, 0.58, 0.50)):
+            rows = self._grid_with_block(2, 3, 'P', dog=(5, 3))
+            st = make_state(rows, dog=(5, 3), energy=80.0, ts=50.0 + i * 0.07,
+                            shake_obs={(2, 3): x})
+            act = brain.decide(st)
+        self.assertIn(3, brain.last_shaking_cols)
+        self.assertIsNotNone(act)
+        self.assertIn(act.kind, ('move_left', 'move_right'))
+        self.assertEqual(act.reason, 'dodge_drop')
+
+    def test_h27_shaking_column_is_not_walked_into(self) -> None:
+        brain = HoundsBrain('safe')
+        rows = self._grid_with_block(2, 4, 'P', dog=(5, 3))
+        st = None
+        for i, x in enumerate((0.50, 0.58, 0.50)):
+            st = make_state(rows, dog=(5, 3), energy=80.0, ts=60.0 + i * 0.07,
+                            shake_obs={(2, 4): x})
+            brain.decide(st)
+        self.assertIn(4, brain.last_shaking_cols)
+        self.assertFalse(brain._walk_in_safe(st, 5, 4))
+
+    def test_h28_stuck_wait_timeout_breaks_out_to_safe_neighbor(self) -> None:
+        rows = self._grid_with_block(0, 0, '.', dog=(5, 3))   # 周围仅左右空格，深层全 H
+        st = make_state(rows, dog=(5, 3), energy=90.0, idle_seconds=1.6)
+        act = HoundsBrain('safe').decide(st)
+        self.assertIn(act.kind, ('move_left', 'move_right'))
+        self.assertEqual(act.reason, 'breakout_side')
+
+    def test_h28_stuck_wait_falls_back_to_dig_soft_below(self) -> None:
+        rows = [
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHDHHH',
+            'HHHWHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+        ]
+        st = make_state(rows, dog=(5, 3), energy=90.0, idle_seconds=1.6)
+        brain = HoundsBrain('safe')
+        # 正常规划有路时仍由 _plan_next_step 决定（dig_soft）；直接验强制出洞的优先级阶梯
+        act = brain._forced_breakout(st, 5, 3)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.kind, 'dig_down')
+        self.assertEqual(act.reason, 'breakout_dig')

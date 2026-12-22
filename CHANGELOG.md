@@ -2,6 +2,37 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.20（测试版 / beta）
+
+> 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
+
+### 25 马赫 M55–M60（5 车道几何修正 / 鬼影过滤 / 自适应速度 / 无进展禁松手 / 整数道规划与全碰撞兜底）
+
+- 证据（12-22 21:52 局 `mach25_ring_1797947531381.json` 107 帧、21:09 局 `mach25_ring_1797944951106.json` 104 帧）：1920×1080 截图 y=.86 实测路面宽 .444 ≈ 5.24 lane_pitch，确认是 **5 车道**，墙约 ±2.6 道、±2.1 是真实外侧锥；旧 M45 的 ±1.40/±1.46 来自 3 车道误判，会把车锁在中间 3 道并放过外侧锥；旧 8 帧 LS 速度在急变向时滞后；松手判定只看位置会被速度残余/惯性骗过；全碰撞时 planner 旧逻辑 `keep` 等撞。
+- 修复：
+  - `mach25_brain.py` M56 新几何 `ROAD_LANE_MIN=-2.25 / ROAD_LANE_MAX=2.25 / ROAD_CENTER_MIN=-2.05 / ROAD_CENTER_MAX=2.05 / PLAN_HAZARD_LANE_MARGIN=0.55 / PLAN_GAP_MIN_WIDTH=0.28`（过滤只去 >±2.8 的墙外鬼影，保留 ±2.1 真锥）；`steer_step_target` 允许在 ±2.05 内取浮点目标。
+  - M57 `_weighted_lane_slope(tau=.12)` + `fit_lane_velocity_adaptive` 返回 `(v_used, v_fast, v_slow)`：保留 8 帧 LS 为 `v_slow`，最新两帧差分为 `v_fast`，当 `|v_fast|>=3` 且与旧速反向或差≥2 时按 0.65/0.35 注入，`mach25.py` 记 `v_fast/v_slow`。
+  - M58 `PLAN_MOVE_MIN_PROGRESS=0.04` + `steer_progress_ready`：已进入目标单向 tol 内放行，否则要求沿转向方向真实位移≥0.04 道；接入 `_poll_steer` 与 `_timer_release`，ring 记 `steer_move/progress`；保留旧 `COAST_TAU=.34` 不盲改。
+  - M59 重写 `plan_lane`：候选为主整数道 -2..2 + 宽度≥0.28 的窄安全空隙中点 + 锁存目标，不再把当前小数位当长期目标；局部 `sample_x` 对每个锥 `hazard_ttc` 时刻求最早碰撞与横向最小余量；当前道安全时延续安全锁存目标或吸附最近整数中心；全碰撞兜底不再 keep，排序 `(safe, target_blocked, near_veto, -margin, -earliest, soft, dist, abs(c))`，并把锥所在车道列为 `target_blocked` 禁止主动选入；`PLAN_TIME_ACCEL=28.0 / PLAN_TIME_MAX_SPEED=8.5`，palette `MACH25_TARGET_LATCH_S` 0.22→0.28。
+  - `tests/test_mach25_brain.py`：更新 M45 边界误判断言 + 新增 `TestMach25M55M59FiveLaneAndProgressGate` 5 项（±2 可达、±2.1 保留而 ±3.0 过滤、21:52 7.9s 四锥全碰撞返回非 keep、progress gate、自适应速度）。
+- 回归：`tests/test_mach25_brain.py` 75 项通过；离线回放 21:52 ring：t=7.58 起锁存 -2 并放弃 -1 锥道；21:09 ring 7.95 全碰撞改选 -2（旧选 -1 锥道）；因回放喂的是旧实际 lane（开环），7.90 后轨迹漂移属回放失真，待真机闭环验证。
+
+### 噬魂犬 H26–H29（删除 H24 白块特殊禁令 / 下落前抖动预警 / 困死强制出洞 / 截屏与 OCR 异步化）
+
+- 证据（12-22 21:49–21:51 三局 `hounds_ring_1797947397289/1797947481813/1797947499961`）：H24 把白块当“会爆裂邻列”一刀切禁止垂直挖白块、打白块上方斯巴达、落白块，导致可走路线被误封、在 (4,6)/(4,5) 等结构卡到能量耗尽；实机确认白块只是普通灵魂块，同色相连一起消失、无爆裂波及邻列；旧主循环同步 HUD/终局/百层诊断 OCR 每次阻塞 0.25–0.36s，TICK 0.02 下断档。
+- 修复：
+  - H26 `hounds_brain.py` 删除 `_first_solid_below_is_white / _would_fall_onto_white / _dig_white_lethal / _white_neighbor_above` 与 `WHITE_NEIGHBOR_PENALTY`；`decide` 头顶立即逃生恢复仅 `threat[0] <= 1`；H25 下落分支删除邻列白块特判；`_dig_cost/_edges/_cell_penalty/_spartan_combo_action` 全部恢复白块=普通软块（H13 横挖/逃路保留）。
+  - H27 `ShakeTracker`：`hounds_vision.py` 对狗头上方 4 行、±2 列可落块计算前景质心 `shake_x`（按格宽归一化，面积占比<0.02 跳过，激光列跳过）；brain 要求最近 3 个非空帧间隔≤.25s、跨度≤.45s，同格同块两次帧间位移 `|dx|>=.028` 且换向或总摆幅≥2.2×阈值；狗列正在抖动时走提前 `_escape_overhead`，`_walk_in_safe/_escape_overhead/_adjacent_collectible_action/_cell_penalty` 均避开抖动列（罚 70），攻击目标 `_dig_pos/_spartan_pos/_layer_pos` 与激光列排除；滚动缓存/行变化时 reset。
+  - H28 `STUCK_FORCE_BREAKOUT_S=1.3` + `_forced_breakout`：`stuck_wait` 达到 1.3s 后按「无头顶威胁可走邻列 → 挖下方任意软块 → 带头顶风险可走邻列 → 横挖邻块 → 向上挖 → 限频跳」强制出洞，reason 用既有 urgent 词 `breakout_side/dig/up/jump`。
+  - H29 `TICK_HOUNDS` 0.02→0.01；`soul_hounds.py` 后台 daemon OCR 线程（`_submit_ocr/_ocr_worker_loop/_drain_ocr_results/_stop_ocr_worker/_apply_hud_words`）：HUD（3s）、终局（面板/按钮/整屏）、百层诊断（5s，独立 `HoundsVision().sample_layer_stone` 防竞争）全部后台执行，主线程只提交与 drain；`finish` 收口线程；ring 新增 `shake/shaking/grab_ms/vision_ms/dec_ms/loop_ms`；修正 `_diag_layer` 对重命名常量的引用。
+  - `tests/test_hounds_brain.py`：旧 H24/M31/H23 白块特判测试按 H26 更新为“白块=普通块”；新增 `TestHoundsH27H28ShakeAndBreakout` 5 项（抖动需两次往复/受击排除、抖列提前逃生、抖列禁止走入、1.3s 强制出洞、出洞优先级阶梯）。
+- 回归：全量单测 **396 项 OK**（`test_hounds_brain`+`test_hounds_vision` 83 项全过）、AST 61 文件 0 错、strict 通过；离线回放最新三局 ring：无异常，H26 后 126.80 段不再被白块禁令逼向左侧，H28 后 `stuck_jump` 帧转 `dig_soft`，尾段 `overhead_cornered` 改 `dodge_drop`。
+
+### 验证
+
+- 全量单测 396 项 OK、AST 61 文件 0 错、strict 通过；版本 v0.3.20 / versionCode 41（测试版）。改动后需彻底退出并重启 ZZZ-OD。
+- 真机关注：25 马赫 `v_fast/v_slow/steer_move/progress` 与 5 车道外侧 ±2 选道、全碰撞是否还停等；噬魂犬 ring `shake/shaking/grab_ms/vision_ms/loop_ms` 帧率是否稳定 20fps+、抖动阈值 .028 是否误报/漏报、1.3s 出洞是否自然。
+
 ## v0.3.19（测试版 / beta）
 
 > 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。

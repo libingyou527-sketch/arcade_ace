@@ -236,6 +236,9 @@ class HoundsRawFrame:
     dog_pos: tuple[int, int] | None = None
     laser_cols: tuple[int, ...] = ()
     frame_id: int = 0
+    # 0.3.20 H27：狗头上方 4 行、左右 ±2 列的可落块前景横向质心（归一化到本格宽 0..1），
+    # 供 ShakeTracker 判定“下落前抖动”；只作观测/预警，不直接改视觉阈值。
+    shake_x: dict[tuple[int, int], float] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -484,7 +487,34 @@ class HoundsVision:
 
         grid = [flat[r * self.cols:(r + 1) * self.cols] for r in range(self.rows)]
         laser_cols = self._detect_laser_cols(board, laser)
-        return HoundsRawFrame(board, grid, dog_pos, laser_cols, self._frame_counter)
+        # 0.3.20 H27：下落前抖动的视觉观测（仅狗头上方 4 行 × ±2 列、可落块、排除狗格/激光列）。
+        # 直接复用已算好的颜色布尔 mask，对少量候选格求前景质心 x；漂移/下落时 x 基本不变，抖动才有横向位移。
+        shake_x: dict[tuple[int, int], float] = {}
+        if dog_pos is not None:
+            dr, dc = int(dog_pos[0]), int(dog_pos[1])
+            fg = cv2.bitwise_or(cv2.bitwise_or(white, red), cv2.bitwise_or(blue, purple))
+            laser_set = set(int(v) for v in laser_cols)
+            for rr in range(max(0, dr - 4), dr):
+                for cc in range(max(0, dc - 2), min(self.cols, dc + 3)):
+                    if cc in laser_set:
+                        continue
+                    cell = int(grid[rr][cc])
+                    if cell not in (int(HoundCell.BLOCK_RED), int(HoundCell.BLOCK_BLUE),
+                                    int(HoundCell.BLOCK_PURPLE), int(HoundCell.BLOCK_WHITE),
+                                    int(HoundCell.SPARTAN), int(HoundCell.SPARTAN_CRACKED)):
+                        continue
+                    x1, y1, x2, y2 = geom.boxes[rr * self.cols + cc]
+                    if x2 <= x1 or y2 <= y1:
+                        continue
+                    sub = fg[y1:y2, x1:x2]
+                    m = cv2.moments(sub.astype(np.uint8), binaryImage=True)
+                    if m['m00'] <= 0:
+                        continue
+                    frac = float(m['m00']) / float((x2 - x1) * (y2 - y1))
+                    if frac < 0.02:
+                        continue
+                    shake_x[(rr, cc)] = float(m['m10'] / m['m00']) / float(x2 - x1)
+        return HoundsRawFrame(board, grid, dog_pos, laser_cols, self._frame_counter, shake_x)
 
     def sample_layer_stone(self, rgb: MatLike, grid: list[list[int]] | None = None) -> dict:
         """0.3.8 H3：只读诊断——用 `HOUNDS_LAYER_STONE_HSV` 复算每格灰蓝「百层石板」占格率并汇总。
