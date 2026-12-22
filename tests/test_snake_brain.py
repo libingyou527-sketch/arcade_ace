@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
-                                          lookahead_blocked, next_cell_blocked, pick_safety_head,
+                                          lookahead_blocked, next_cell_blocked, observed_turn_unsafe, pick_safety_head,
                                           safety_cell_blocked, safety_turn, safety_turn_one, shift_state_one_cell,
                                           wall_blocked, wall_lookahead_blocked, wall_safety_turn)
 
@@ -605,6 +605,34 @@ class TestSnakeS31Shadow(unittest.TestCase):
         reach, area = SnakeBrain._reach_tail_after_move(flat, rows, cols, nbrs, 2, 2, 0, None)
         self.assertFalse(reach)
         self.assertEqual(area, 8)
+
+
+class TestSnakeS33ObservedTurnAndDeadEnd(unittest.TestCase):
+
+    def test_observed_turn_into_own_body_is_unsafe(self) -> None:
+        st = make_state(9, 9, [(4, 4), (4, 5), (4, 6)], int(Dir.UP))
+        self.assertTrue(observed_turn_unsafe(st, int(Dir.RIGHT)))
+        self.assertFalse(observed_turn_unsafe(st, int(Dir.LEFT)))
+
+    def test_observed_turn_into_one_cell_dead_end_is_unsafe_unless_food(self) -> None:
+        st = make_state(9, 9, [(4, 4), (5, 4), (6, 4)], int(Dir.UP),
+                        extra={(4, 2): int(Cell.SOLID)})
+        self.assertTrue(observed_turn_unsafe(st, int(Dir.LEFT)))
+        food_st = replace_state_cell(st, (4, 3), int(Cell.FOOD))
+        self.assertFalse(observed_turn_unsafe(food_st, int(Dir.LEFT)))
+
+    def test_brain_does_not_choose_one_cell_spike_dead_end_over_open_up(self) -> None:
+        st = make_state(9, 9, [(4, 4), (5, 4), (6, 4), (6, 5)], int(Dir.UP),
+                        extra={(4, 2): int(Cell.SOLID), (3, 6): int(Cell.FOOD)})
+        act = SnakeBrain(profile='high_score').decide(st)
+        self.assertNotEqual(act.turn_to, int(Dir.LEFT))
+
+
+def replace_state_cell(st: SnakeState, pos: tuple[int, int], cell: int) -> SnakeState:
+    grid = [row[:] for row in st.grid]
+    grid[pos[0]][pos[1]] = cell
+    return SnakeState(rows=st.rows, cols=st.cols, grid=grid, player_body=list(st.player_body),
+                      direction=st.direction, invincible=st.invincible)
 
 
 if __name__ == '__main__':

@@ -67,6 +67,7 @@ class Mach25RawFrame:
     frame_id: int = 0
     ok: bool = False
     car_x: float = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)   # 本帧车锚（蓝焰质心 x）
+    car_y: float = float(palette.MACH25_CAR_ROW_Y)               # M33 本帧车锚 y（蓝焰质心；缺省用标定兜底）
     purple_screen: bool = False                                  # 整屏紫（无敌态）
     anchor_ok: bool = False                                      # 0.3.9 M7：本帧蓝焰是否实测到（False=沿用旧锚/fallback）
 
@@ -86,12 +87,17 @@ class Mach25Vision:
         self._band_cache: dict[tuple[int, int, int, int, float], np.ndarray] = {}
         # 车锚（车尾蓝焰质心 x）；跳变 > MACH25_CAR_ANCHOR_MAX_STEP 需要连续 2 帧自洽才切换
         self._car_x: float = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)
+        self._car_y: float = float(palette.MACH25_CAR_ROW_Y)
         self._car_cand: float | None = None
         self._car_cand_n: int = 0
 
     @property
     def car_x(self) -> float:
         return self._car_x
+
+    @property
+    def car_y(self) -> float:
+        return self._car_y
 
     def reset_play_state(self) -> None:
         """新一局开始：清掉车锚/静止假锥缓存。"""
@@ -100,6 +106,7 @@ class Mach25Vision:
         self._item_static_seen.clear()
         self._item_static_blocked.clear()
         self._car_x = float(palette.MACH25_CAR_ANCHOR_FALLBACK_X)
+        self._car_y = float(palette.MACH25_CAR_ROW_Y)
         self._car_cand = None
         self._car_cand_n = 0
 
@@ -112,7 +119,7 @@ class Mach25Vision:
         self._frame_counter += 1
         h, w = rgb.shape[:2]
         if h < 100 or w < 100:
-            return Mach25RawFrame(frame_id=self._frame_counter, car_x=self._car_x)
+            return Mach25RawFrame(frame_id=self._frame_counter, car_x=self._car_x, car_y=self._car_y)
 
         purple = self._detect_purple_screen(rgb)
         anchor_ok = False
@@ -121,7 +128,7 @@ class Mach25Vision:
         if purple:
             # 整屏紫：锥/道具颜色全被紫罩住（检出全是噪声）→ 不再检测；无敌判决在操作层用「紫屏 + 速度 598」双条件
             return Mach25RawFrame(frame_id=self._frame_counter, ok=True,
-                                  car_x=self._car_x, purple_screen=True, anchor_ok=False)
+                                  car_x=self._car_x, car_y=self._car_y, purple_screen=True, anchor_ok=False)
 
         y_top = int(h * palette.MACH25_SCAN_Y_TOP)
         y_bottom = int(h * palette.MACH25_SCAN_Y_BOTTOM)
@@ -134,7 +141,7 @@ class Mach25Vision:
         hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
         items = self._detect_items(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
         return Mach25RawFrame(hazards, items, self._frame_counter, True,
-                              car_x=self._car_x, purple_screen=False, anchor_ok=anchor_ok)
+                              car_x=self._car_x, car_y=self._car_y, purple_screen=False, anchor_ok=anchor_ok)
 
     # ------------------------------------------------------------ 紫屏 / 车锚
     @staticmethod
@@ -187,6 +194,7 @@ class Mach25Vision:
                 if abs(cx - self._car_x) > palette.MACH25_CAR_ANCHOR_TILT_STEP:
                     return False
                 self._car_x = cx
+                self._car_y = cy
                 self._car_cand = cx
                 self._car_cand_n = 1
                 return True
@@ -200,6 +208,7 @@ class Mach25Vision:
                 return False
             if abs(cx - self._car_x) <= palette.MACH25_CAR_ANCHOR_MAX_STEP:
                 self._car_x = cx
+                self._car_y = cy
                 self._car_cand = cx
                 self._car_cand_n = 1
                 return True
@@ -219,6 +228,7 @@ class Mach25Vision:
             self._car_cand = cx
             if self._car_cand_n >= 2:
                 self._car_x = cx
+                self._car_y = cy
                 self._car_cand_n = 0
                 self._car_cand = None
                 return True

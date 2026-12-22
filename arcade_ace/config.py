@@ -171,7 +171,7 @@ class ArcadeAceConfig(ApplicationConfig):
     # ------------------------------------------------------------ 噬魂犬3
     @property
     def hounds_profile(self) -> str:
-        return str(self.get('hounds_profile', 'depth'))
+        return str(self.get('hounds_profile', 'safe'))
 
     @hounds_profile.setter
     def hounds_profile(self, value: str) -> None:

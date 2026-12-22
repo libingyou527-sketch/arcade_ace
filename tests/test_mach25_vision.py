@@ -288,5 +288,24 @@ class TestMach25M31ConeFilters(unittest.TestCase):
         self.assertEqual(len(palette.MACH25_CAR_ZONE), 2)
 
 
+class TestMach25M33CarY(unittest.TestCase):
+
+    def test_car_row_constant_matches_measured_flame_y(self) -> None:
+        self.assertAlmostEqual(palette.MACH25_CAR_ROW_Y, 0.722, places=3)
+        self.assertAlmostEqual(lane_from_car_x(0.368, 0.722), -2.06, places=2)
+
+    def test_raw_frame_car_y_default(self) -> None:
+        self.assertAlmostEqual(Mach25RawFrame().car_y, palette.MACH25_CAR_ROW_Y, places=6)
+
+    def test_update_anchor_records_measured_y(self) -> None:
+        v = Mach25Vision()
+        rgb = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        rgb[760:800, 940:980] = (0, 0, 255)   # 蓝焰 40x40，质心 (0.5, 0.72)
+        self.assertTrue(v._update_car_anchor(rgb))
+        self.assertAlmostEqual(v.car_x, 0.5, places=3)
+        self.assertAlmostEqual(v.car_y, (780.0) / 1080.0, places=3)
+        self.assertAlmostEqual(v.car_y, 0.722, places=3)
+
+
 if __name__ == '__main__':
     unittest.main()

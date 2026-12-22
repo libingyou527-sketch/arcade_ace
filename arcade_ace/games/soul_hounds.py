@@ -80,7 +80,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         )
         self.vision: HoundsVision = HoundsVision()
         self.brain: HoundsBrain = HoundsBrain(
-            profile=str(getattr(config, 'hounds_profile', 'depth')),
+            profile=str(getattr(config, 'hounds_profile', 'safe')),
             energy_warn_seconds=float(getattr(config, 'hounds_energy_warn_seconds', 18)),
             avoid_laser=bool(getattr(config, 'hounds_avoid_laser', True)),
         )

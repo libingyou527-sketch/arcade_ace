@@ -149,6 +149,37 @@ def next_cell_blocked(state: SnakeState, direction: int) -> bool:
     return False
 
 
+def observed_turn_unsafe(state: SnakeState, direction: int) -> bool:
+    """0.3.10 S33：转向键若在「当前观察格」就生效，沿 direction 是否立即危险。
+
+    S21 lead 决策默认转向在下一格生效，但真机日志（12-19 80.72s）显示相位早时按键会在当前格立刻拐弯：
+    lead 盘面看 RIGHT 安全，实机从观察头右转却撞上自己身体；同理 1 格即死的刺球/墙死角也不能拐。
+    只用于「直行当前安全」的帧：不安全就取消转向、保持直行，等走到下一格再重新决策。
+    """
+    if not state.player_body:
+        return False
+    if next_cell_blocked(state, direction):
+        return True
+    rows, cols = state.rows, state.cols
+    body = state.player_body
+    hr, hc = body[0]
+    dr, dc = DIR_VEC[int(direction)]
+    tr, tc = hr + dr, hc + dc
+    cell = int(state.grid[tr][tc])
+    if cell in (int(Cell.FOOD), int(Cell.POWER)):
+        return False
+    nr, nc = tr + dr, tc + dc
+    if not (0 <= nr < rows and 0 <= nc < cols):
+        return True
+    nxt = int(state.grid[nr][nc])
+    if nxt == int(Cell.SOLID):
+        return True
+    if nxt == int(Cell.PLAYER):
+        if not (len(body) > 2 and (nr, nc) == body[-1]):
+            return True
+    return False
+
+
 def lookahead_blocked(state: SnakeState, direction: int, steps: int = 2) -> bool:
     """沿 direction 前方 1..steps 格内是否会出现「不可进入」格（出界 / 障碍 / 自己身体，尾格除外）。
 
@@ -697,7 +728,9 @@ class SnakeBrain:
                 dr2, dc2 = nr + DIR_VEC[d][0], nc + DIR_VEC[d][1]
                 next_is_body = (_in_bounds(rows, cols, dr2, dc2)
                                 and flat[dr2 * cols + dc2] == int(Cell.PLAYER))
-                score -= 3.0 if (eat and next_is_body) else 60.0
+                # S33：非食物一格死胡同从软罚 -60 提到 -600（=一票否决级），
+                # 12-19 80.72s 在 (21,12) 因直行 -60、左侧死路 -60 同分误选 LEFT 撞进刺球死角。
+                score -= 3.0 if (eat and next_is_body) else 600.0
             elif run == 2:
                 # 0.3.9 S28：拐进去只剩 1 格可直行就撞墙/障碍（21:13 局 11.77s 追 (12,27) 贴右边墙角，
                 # 下一格就到边界/刺球撞死）——旧罚 -0.5 被吃豆/目标分轻松压过；重罚 -12 让它在有别的路时

@@ -140,8 +140,9 @@ class HoundsAction:
 class HoundsBrain:
     """噬魂犬3 统一安全寻路策略（纯逻辑、可独立单测）。"""
 
-    def __init__(self, profile: str = 'depth', energy_warn_seconds: float = 18.0, avoid_laser: bool = True) -> None:
-        self.profile: str = profile if profile in PROFILES else 'depth'
+    def __init__(self, profile: str = 'safe', energy_warn_seconds: float = 18.0, avoid_laser: bool = True) -> None:
+        # 0.3.9 H12：默认 profile 改为「稳健推进」safe（代码兜底与配置默认同步）
+        self.profile: str = profile if profile in PROFILES else 'safe'
         self.energy_warn_seconds: float = float(energy_warn_seconds)
         self.avoid_laser: bool = bool(avoid_laser)
         # 斯巴达 5 连击记账
@@ -216,11 +217,13 @@ class HoundsBrain:
             return HoundsAction('drop', 'falling')
 
         # 4) 能量偏低 / 石榴 profile：先走安全最短路去最近石榴
+        # H12：「稳健推进」safe 把找石榴阈值放宽 1.5 倍（18s→27s），提前保能量；depth/pomegranate 不变
+        warn_s = self.energy_warn_seconds * (1.5 if self.profile == 'safe' else 1.0)
         energy_critical = (state.energy is not None
-                           and state.energy <= self.energy_warn_seconds * 0.5
+                           and state.energy <= warn_s * 0.5
                            and self.profile != 'pomegranate')
         want_pomegranate = (self.profile == 'pomegranate') or (
-            state.energy is not None and state.energy <= self.energy_warn_seconds
+            state.energy is not None and state.energy <= warn_s
         )
         if want_pomegranate:
             step = self._plan_to_pomegranate(state)
@@ -357,9 +360,14 @@ class HoundsBrain:
                 cost = self._dig_cost(state, (r, nc), cell)
                 if cost <= 0.0:
                     continue
-                # 空隙 0/1 格时来不及慢慢挖：只认一下能破的软块/百层石块
+                # 空隙 0/1 格时来不及慢慢挖：只认一下能破的软块/百层石块；
+                # H12 例外：目标列正上方完全没有落块（tgap < 0，真正安全列）时，允许连挖斯巴达
+                # （最多 5 下）打通逃生口——12-22 局右侧斯巴达 (4,3) 上方全空，却因 gap<=1&cost>1
+                # 被跳过 → 只打两下就转 wait(overhead_cornered) 死等 48s 掉命。
                 if gap <= 1 and cost > 1.0:
-                    continue
+                    if not (tgap < 0 and int(cell) == int(HoundCell.SPARTAN)
+                            and (r, nc) not in self._exhausted):
+                        continue
                 act = HoundsAction(dig_name, 'dodge_drop')
             if self._edge_blocked((r, c), move_name):
                 continue

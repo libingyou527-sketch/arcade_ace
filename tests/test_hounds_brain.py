@@ -420,7 +420,7 @@ class TestHoundsM31Misc(unittest.TestCase):
         self.assertEqual(HoundsBrain('depth').decide(st).kind, 'wait')
 
     def test_profile_fallback_and_walkable_helper(self) -> None:
-        self.assertEqual(HoundsBrain('unknown').profile, 'depth')
+        self.assertEqual(HoundsBrain('unknown').profile, 'safe')   # H12 默认/兜底改为稳健推进
         self.assertTrue(is_walkable(HoundCell.POMEGRANATE))
         self.assertFalse(is_walkable(HoundCell.SPIKE))
 
@@ -522,6 +522,38 @@ class TestHoundsH11ScrollSupportExplore(unittest.TestCase):
         self.assertFalse(brain._walk_in_safe(st, 4, 3))
         act = brain.decide(st)
         self.assertNotEqual(act.kind, 'move_right')
+
+
+class TestHoundsH12SafeSpartanEscape(unittest.TestCase):
+
+    def test_default_profile_is_safe(self) -> None:
+        self.assertEqual(HoundsBrain().profile, 'safe')
+
+    def test_depth26_overhead_cornered_digs_clear_column_spartan(self) -> None:
+        # 12-22 局 Depth26 截图盘面：狗 (4,2) 头顶 B；左侧 (4,1)=P 但上方 (3,1)=B 不安全；
+        # 右侧 (4,3)=S 且右列上方全空 → 必须连挖斯巴达打通，而不是 jump→wait(overhead_cornered) 死等
+        rows = [
+            'PRP...B',
+            'SSP.S.B',
+            'R.P.SPP',
+            'BBB.RRB',
+            'PPDSS.B',
+            'WBSRW.W',
+            'WBBRWSR',
+            'SSBPSBW',
+            'BWWRBRR',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 2), energy=78.0)
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'dig_right')
+        self.assertEqual(act.reason, 'dodge_drop')
+        for _ in range(5):
+            act = brain.decide(st)
+            self.assertEqual(act.kind, 'dig_right')
+            brain.note_action(act)
+            brain.note_dig_executed(4, 3, int(HoundCell.SPARTAN))
+        self.assertEqual(brain._spartan_hits, 5)
 
 
 if __name__ == '__main__':

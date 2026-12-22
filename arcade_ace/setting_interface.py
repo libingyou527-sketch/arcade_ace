@@ -31,9 +31,9 @@ SNAKE_PROFILE_OPTIONS: list[tuple[str, str]] = [
     ('crash_enemy', '冤家路窄（撞其他蛇结束）'),
 ]
 HOUNDS_PROFILE_OPTIONS: list[tuple[str, str]] = [
-    ('depth', '冲深度（默认向下挖，低能量才找石榴）'),
+    ('depth', '冲深度（向下挖，低能量才找石榴）'),
     ('pomegranate', '石榴收集（见石榴就吃）'),
-    ('safe', '稳健推进'),
+    ('safe', '稳健推进（默认：提前找石榴保能量，受困不无限空等）'),
 ]
 MACH25_PROFILE_OPTIONS: list[tuple[str, str]] = [
     ('high_score', '冲高分（避锥 + 吃时钟/加速）'),

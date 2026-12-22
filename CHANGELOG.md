@@ -4,6 +4,15 @@
 
 ## v0.3.9
 
+
+### 真机修复十（12-22 12:18–12:24 局：蛇对蛇撞刺球；噬魂犬 Depth26 死等 48s；25马赫撞锥/不拿油钟）
+
+- 蛇对蛇 S33：新增 `observed_turn_unsafe`，直行安全时若转向会在观察格立即生效后撞己身/障碍或进入非食物 1 格死胡同，取消转向保持直行；非食物 `run<=1` 罚分 -60→-600。死亡链 80.72s obs(22,12) 朝 UP，LEFT/RIGHT 均不安全，ring 刺球 `(21,9)-(22,10)` 早已识别、非视觉漏判。
+- 噬魂犬 H12：`_escape_overhead` 在 `gap<=1` 时允许连挖「正上方完全无落块」的斯巴达打通安全列，修复 Depth26 右侧斯巴达被跳过→`wait(overhead_cornered)` 死等 48s 掉命；默认 profile 与配置兜底改为 `safe`（稳健推进），`safe` 找石榴阈值 18s→27s；斯巴达仍 5 下、硬块/地刺不挖。视觉分类无误（截图左侧是紫软块 P，右侧才是斯巴达）。
+- 25 马赫 M33：`MACH25_CAR_ROW_Y` 0.92→0.722（实测蓝焰 y=0.7217，旧 pitch 放大 1.46×）；`Mach25Vision` 记录实测 `car_y`，`Mach25._update_lane_from_anchor` 用 `raw.car_y` 换算车道；车在左二道 (0.368) 由 -1.41 恢复为 -2.06，修掉贴边误判/ping-pong 和伪半车道挡主动换道。锁定参数 `0.20/0.30/0.35/0.45/0.08`、M3 默认关不变。
+- 全量单测 309 项 OK、AST 61 文件 0 错误、strict 插件校验通过；详见 `docs/设计方案.md` §33、`docs/校准指南.md` §10.15。需彻底退出并重启 ZZZ-OD 生效。
+
+
 ### 真机修复九（12-22 11:26–11:34 局：噬魂犬两处卡住/低能量停住/石榴不掉落；蛇对蛇撞敌蛇；25马赫撞锥；S31 并行项）
 
 - 噬魂犬 H11：盘面明显滚动（≥4 格变化）时清空屏坐标拉黑缓存（`_exhausted/_blocked_layers/_invincible/_move_block_until`），修复滚屏后新斯巴达被当已打满而 `stuck_wait` 30s；走位前检查头顶落块（`_walk_in_safe`），石榴格不安全时不追进去，避免 `move_left/right(dodge_drop)` 乒乓；新增 `_plan_drop_support`（石榴在软块上方时走到支撑块旁拆支撑让石榴掉落，reason=`break_fruit_support`）；低能量无更深路径时先 `dig_down`/侧向软块（`energy_dig/explore_dig_*`）不再原地 wait。能量 OCR 核对：右侧 HUD 采样约 3s 一次、读数基本准确但有 1–3s 滞后，新增 `_effective_energy` 在采样间按 1 能量/秒外推（仅显示/低能量阈值更及时，不改采样间隔）。

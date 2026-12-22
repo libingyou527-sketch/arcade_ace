@@ -696,7 +696,8 @@ class Mach25Op(BaseArcadeGameOp):
             self._anchor_fallback_frames += 1
             return
         self._anchor_fallback_frames = 0
-        measured = clamp(lane_from_car_x(float(raw.car_x)), float(self._lo), float(self._hi))
+        measured = clamp(lane_from_car_x(float(raw.car_x), float(getattr(raw, 'car_y', 0.0)) or None),
+                          float(self._lo), float(self._hi))
         self._lane = measured
 
     def _poll_steer(self, raw: Any) -> None:
