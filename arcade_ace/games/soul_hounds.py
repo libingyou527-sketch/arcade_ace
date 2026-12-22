@@ -14,7 +14,8 @@ from .. import const
 from ..core.frame_reader import save_debug_frame
 from ..vision.hounds_vision import HoundsRawFrame, HoundsVision, parse_hounds_hud
 from .base import BaseArcadeGameOp, RoiOcr, parse_score_text, rel_roi
-from .hounds_brain import Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState, board_looks_ended, grid_hard_ratio
+from .hounds_brain import (Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState,
+                           board_looks_invalid, grid_hard_ratio)
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -25,6 +26,9 @@ END_WORDS: tuple[str, ...] = (
     '点击空白处', '点击空格键继续', '本局成绩', '本次成绩', '本次分数', '本局分数', '最佳成绩', '最好成绩',
     '本轮得分', '最高得分', '本轮成绩',
     '再来一次', '再次挑战', '任意键继续', '本局得分', '挑战结束', '游戏结束', 'GAME OVER',
+    # 0.3.18 H23：噬魂犬结束后自动回到街机商店页（底部按钮“开始游戏”），旧词表没有 → 20:23/20:27
+    # 两局结束后一直把标题美术当 54H 棋盘 + 假狗，直到人工结束。
+    '开始游戏',
 )
 # HUD 右侧栏归一化 ROI（能量/生命/深度/分数所在的右侧信息栏，避开最右按键区）
 _HUD_ROI = (0.69, 0.05, 0.88, 0.96)
@@ -32,6 +36,7 @@ _HUD_INTERVAL_S = 3.0
 _END_CHECK_INTERVAL_S = 1.6    # 终局 OCR 间隔：死亡画面棋盘仍在时靠它出局换下一款
 _END_SUSPECT_INTERVAL_S = 0.8  # 盘面已不像棋盘（疑似结算）时的加密 OCR 间隔
 _END_PANEL_ROI = (0.16, 0.24, 0.84, 0.90)   # 结算面板所在中央带（相对坐标），ROI 优先 OCR
+_END_BUTTON_ROI = (0.68, 0.84, 1.0, 1.0)   # 0.3.18 H23：街机商店页右下角“开始游戏”/继续按钮带
 _END_FULL_INTERVAL_S = 4.8     # 整屏兜底 OCR 的最小间隔（ROI 没命中时才跑）
 # 盘面失效判定：真机结算/遮罩画面整块 ROI 不再匹配紫色底色 → 几乎全被判成 HARD。
 # 实战（21:09~21:12 全程 956 条状态）硬格占比 0~2%（偶发 21%），死亡后立刻 70~95% → 55% 阈值很安全。
@@ -39,6 +44,7 @@ _END_FULL_INTERVAL_S = 4.8     # 整屏兜底 OCR 的最小间隔（ROI 没命�
 # 结算/遮罩，Depth166 活局（狗还在、命×2、能量63）直接被判 ended 提前退出。只有几乎全盘 HARD 且
 # 本帧完全找不到狗才进入疑似结算；正常深盘即使满地 HARD 也绝不自动结束，必须靠 HUD 命=0 或结算 OCR。
 _BOARD_INVALID_HARD_RATIO = 0.92
+_BOARD_INVALID_ANY_DOG_HARD_RATIO = 0.80   # H23：标题/商店页 85.7%（带假狗）也进入疑似结算
 _BOARD_INVALID_SECONDS = 1.2   # 持续这么久的「全 H 盘」才进入疑似结算
 _BOARD_INVALID_END_S = 4.5     # 疑似结算持续这么久（OCR 也没命中）也直接判结束
 # 操作节奏：方向/攻击 async 排队（每次按住 40ms），连续挖块/五连击间隔 110ms（约 7~9 次/秒），
@@ -58,7 +64,7 @@ HOUNDS_MIN_CMD_GAP_S = 0.11    # 任意两次出招最小间隔：覆盖 90ms �
 # 0.3.8 H1：非紧急动作（dig / drop / switch_col / flash 类）必须等「网格 + 狗位连续 2 帧完全一致」才出招；
 # 闪避/打断类（dodge_drop / hit_spartan / break_spartan / spike_escape* / breakout* / laser）保留即时，不能被压。
 HOUNDS_STRICT_HOLD_MAX_S = 0.35  # 0.3.10 H14：逃生阀 0.9→0.35s，动画久不停时不再把狗按死等待
-_HOUNDS_URGENT_REASONS = ('dodge_drop', 'hit_spartan', 'break_spartan', 'spike_escape', 'spike_escape_dig',
+_HOUNDS_URGENT_REASONS = ('dodge_drop', 'overhead_break_up', 'hit_spartan', 'break_spartan', 'spike_escape', 'spike_escape_dig',
                           'spike_escape_up', 'spike_escape_jump', 'breakout_drop', 'breakout_dig',
                           'breakout_side', 'breakout_up', 'breakout_jump', 'laser')
 _HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up')  # H14：drop 立即发（下落加速/下落攻击安全且提速）
@@ -127,6 +133,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # OCR 节流：HUD / 结算面板 ROI 优先 + 画面指纹缓存；整屏只做低频兜底
         self._ocr_hud: RoiOcr = RoiOcr('hounds_hud', change_tol=1.5, ttl=1.0)
         self._ocr_panel: RoiOcr = RoiOcr('hounds_panel', change_tol=1.5, ttl=2.0)
+        self._ocr_endbtn: RoiOcr = RoiOcr('hounds_endbtn', change_tol=1.5, ttl=2.0)
         self._ocr_full: RoiOcr = RoiOcr('hounds_full', change_tol=1.2, ttl=1.0)
         self._last_full_end_ocr_at: float = -1e9
         # 盘面失效（疑似结算）计时
@@ -180,7 +187,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # 盘面失效 = 结算/遮罩画面：整块 ROI 的紫色底色不见了，网格几乎全是 HARD 且找不到狗。
         # H16：正常深盘两侧本来就是整列 HARD（实测活局 65~68%），必须 ≥92% 且本帧无狗才算失效。
         hard_ratio = grid_hard_ratio(grid)
-        if board_looks_ended(hard_ratio, raw.dog_pos is not None, _BOARD_INVALID_HARD_RATIO):
+        if board_looks_invalid(hard_ratio, raw.dog_pos is not None,
+                               _BOARD_INVALID_HARD_RATIO, _BOARD_INVALID_ANY_DOG_HARD_RATIO):
             if self._invalid_since <= 0:
                 self._invalid_since = now
         else:
@@ -612,7 +620,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
     # ------------------------------------------------------------ 终局
     @staticmethod
     def _end_hits_in(words: list[tuple[str, float, float]]) -> list[str]:
-        return [t for t, _, _ in words if any(kw in t for kw in END_WORDS)]
+        hits = [t for t, _, _ in words if any(kw in t for kw in END_WORDS)]
+        if hits:
+            return hits
+        # 0.3.18 H23：OCR 常把“开始游戏”拆成“开始”“游戏”两个词 → 拼成一行再匹配
+        ordered = sorted(words, key=lambda z: (round(float(z[2]) / 60.0), float(z[1])))
+        joined = ''.join(str(t).strip() for t, _, _ in ordered)
+        return [kw for kw in END_WORDS if kw in joined]
 
     def _check_end_once(self, screen: Any, now: float, thorough: bool = False) -> OperationRoundResult | None:
         """终局 OCR：ROI 优先（中央面板，带画面指纹缓存），thorough 时限频整屏兜底。
@@ -623,6 +637,12 @@ class SoulHoundsOp(BaseArcadeGameOp):
         try:
             words = self._ocr_panel.words(self.ctx, screen, rel_roi(screen, _END_PANEL_ROI), now=now)
             hits = self._end_hits_in(words)
+            if not hits:
+                # 0.3.18 H23：商店标题页没有中央结算面板，按钮在右下角“开始游戏”
+                btn_words = self._ocr_endbtn.words(self.ctx, screen, rel_roi(screen, _END_BUTTON_ROI), now=now)
+                btn_hits = self._end_hits_in(btn_words)
+                if btn_hits:
+                    words, hits = btn_words, btn_hits
             if not hits and thorough and now - self._last_full_end_ocr_at >= _END_FULL_INTERVAL_S:
                 self._last_full_end_ocr_at = now
                 words = self._ocr_full.words(self.ctx, screen, None, now=now)

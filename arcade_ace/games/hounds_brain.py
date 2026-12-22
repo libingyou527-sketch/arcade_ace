@@ -77,6 +77,11 @@ WHITE_NEIGHBOR_PENALTY = 25.0
 # 0.3.10 H13：严格安全寻路完全无路时的风险兜底（只在无安全路时启用；进入悬块下方后短时提交，
 # 避免 H11 的 escape_overhead 下一帧立刻把人踢回原格 → 左右乒乓到死）
 RISK_COMMIT_S = 0.9
+# 0.3.18 H23：第一关 100 层前优先吃左右/上方可见的石榴和问号币（官方攻略：0~100m 尽量吃石榴和道具）；
+# 路径最多绕 5 格/1 块代价，避免为了远景道具无限横移；头上有悬块时允许“吃一口就撤”，短暂提交防半帧弹回。
+EARLY_HARVEST_DEPTH = 100
+EARLY_HARVEST_MAX_COST = 5.0
+EARLY_COLLECT_COMMIT_S = 0.22
 
 
 def is_soft(cell: int) -> bool:
@@ -129,6 +134,14 @@ def board_looks_ended(hard_ratio: float, dog_found: bool, threshold: float = 0.9
     几乎全盘 HARD（≥0.92）且本帧完全找不到狗。正常深盘（<0.92）永不触发。
     """
     return (not dog_found) and float(hard_ratio) >= float(threshold)
+
+
+def board_looks_invalid(hard_ratio: float, dog_found: bool,
+                        threshold: float = 0.92, any_dog_threshold: float = 0.80) -> bool:
+    """0.3.18 H23：结算/标题页判定。真机 20:23 局 噬魂犬结束后回到商店“开始游戏”页，
+    网格 54/63 HARD = 85.7% 且误检出假狗 (6,0)，旧判据（≥92% 且无狗）永远进不了 suspect。
+    活局深盘实测最高 68%，因此 ≥80% 无论有没有狗都按“不像棋盘”处理（仍要连续 1.2s + OCR/4.5s 兜底）。"""
+    return float(hard_ratio) >= float(any_dog_threshold) or board_looks_ended(hard_ratio, dog_found, threshold)
 
 
 @dataclass
@@ -219,14 +232,25 @@ class HoundsBrain:
         # 1) 当前格头顶紧贴/隔 1 格有可落块：先逃（横移到安全列 → 向下闪 → 跳）。
         # H13：gap≥2 的悬块不触发 immediate escape（只由 _cell_penalty 计 55 分 → 与 _walk_in_safe 对齐，
         # 12-22 13:10 Depth45 在 (4,4) 头顶隔 2 格白块被 dodge_drop 弹回 (4,3) 无限乒乓）
+        # H23：白块下落/爆裂更危险（20:26 局 2→1 帧：gap=2 的白块在 unstable/stable 抖动中仍砸中），
+        # 白块 gap≤2 或邻列有白块且本帧不稳定时允许逃；普通 R/P/S 悬块仍按 H13 不触发。
         threat = self._overhead_threat(state, r, c)
-        if threat is not None and threat[0] <= 1:
+        white_near = self._white_neighbor_above(state, r, c)
+        immediate = threat is not None and (
+            threat[0] <= 1
+            or (threat[0] <= 2 and int(threat[1]) == int(HoundCell.BLOCK_WHITE)))
+        if immediate:
             if not self._commit_active(r, c):
                 escape = self._escape_overhead(state, r, c, threat)
                 if escape is not None:
                     if escape.kind != 'wait':
                         self._remember_lateral(escape)
                     return escape
+        elif not state.stable and white_near and not self._commit_active(r, c):
+            escape = self._escape_overhead(state, r, c, threat or (2, int(HoundCell.BLOCK_WHITE)))
+            if escape is not None and escape.kind in ('move_left', 'move_right', 'dig_left', 'dig_right'):
+                self._remember_lateral(escape)
+                return escape
         elif self._commit_pos == (r, c):
             # 已到安全格（无头顶威胁），提交自然结束
             self._commit_pos = None
@@ -247,13 +271,25 @@ class HoundsBrain:
                 return HoundsAction('drop', 'falling_unstable')
             return HoundsAction('wait', 'unstable')
 
-        # 3b) 0.3.14 H19：身边石榴顺手吃（不等到低能量阈值）。
-        # 必须排在「下方可走就直接 drop」之前——否则脚下是空格时每帧都先往下掉，永远轮不到吃左侧石榴。
-        # 只要左右紧邻 POMEGRANATE 且目标格头顶安全（_walk_in_safe），优先横移吃掉再继续推进。
-        adj_pom = self._adjacent_pomegranate_action(state, r, c)
-        if adj_pom is not None:
-            self._remember_lateral(adj_pom)
-            return adj_pom
+        # 3b) 身边石榴/问号币顺手吃。H19：必须排在「下方可走就直接 drop」之前——否则脚下是空格时
+        # 每帧都先往下掉，永远轮不到吃左侧石榴。H23：第一关 100 层前放宽为“吃一口就撤”（目标头顶有
+        # 悬块也允许踏入，短暂提交 0.22s 让横移生效，下一帧由头顶逃生退回来），100 层后仍要求目标头顶安全。
+        early_harvest = self.profile == 'safe' and int(state.depth) < EARLY_HARVEST_DEPTH
+        adj_collect = self._adjacent_collectible_action(state, r, c, allow_unsafe=early_harvest)
+        if adj_collect is not None:
+            nc = c - 1 if adj_collect.kind == 'move_left' else c + 1
+            if early_harvest and not self._walk_in_safe(state, r, nc):
+                self._commit_pos = (r, nc)
+                self._commit_until = time.monotonic() + EARLY_COLLECT_COMMIT_S
+            self._remember_lateral(adj_collect)
+            return adj_collect
+
+        # 3c) H23：100 层前左右/前方有石榴或问号币 → 优先绕去吃（安全路径、代价 ≤ EARLY_HARVEST_MAX_COST）。
+        if early_harvest:
+            collect = self._plan_to_collectible(state, max_cost=EARLY_HARVEST_MAX_COST, approach_neighbors=True)
+            if collect is not None:
+                self._remember_lateral(collect)
+                return collect
 
         if r + 1 < rows and is_walkable(int(below)):
             self._prev_dir = 0
@@ -317,17 +353,30 @@ class HoundsBrain:
     def _is_open(cell: int) -> bool:
         return is_walkable(cell) or int(cell) == int(HoundCell.DOG)
 
-    def _adjacent_pomegranate_action(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
-        """0.3.14 H19：左右紧邻石榴顺手吃（不挖，直接横移）；要求目标格头顶安全。"""
+    def _adjacent_collectible_action(self, state: HoundsState, r: int, c: int,
+                                     allow_unsafe: bool = False) -> HoundsAction | None:
+        """0.3.14 H19 / 0.3.18 H23：左右紧邻石榴或问号币顺手吃（不挖，直接横移）。
+
+        allow_unsafe=True（仅 100 层前 safe 档）：目标格头顶有悬块也吃，靠 0.22s 提交+下一帧逃生撤回来。
+        """
         rows, cols = state.rows, state.cols
         grid = state.grid
-        for dc, kind, reason in ((-1, 'move_left', 'adjacent_pomegranate_left'),
-                                 (1, 'move_right', 'adjacent_pomegranate_right')):
+        for dc, kind, side in ((-1, 'move_left', 'left'), (1, 'move_right', 'right')):
             nc = c + dc
-            if 0 <= nc < cols and self._cell_type(grid, rows, cols, r, nc) == int(HoundCell.POMEGRANATE):
-                if self._walk_in_safe(state, r, nc):
-                    return HoundsAction(kind, reason)
+            if not (0 <= nc < cols):
+                continue
+            cell = int(self._cell_type(grid, rows, cols, r, nc))
+            if cell not in (int(HoundCell.POMEGRANATE), int(HoundCell.OTHER)):
+                continue
+            if allow_unsafe or self._walk_in_safe(state, r, nc):
+                if cell == int(HoundCell.POMEGRANATE):
+                    return HoundsAction(kind, f'adjacent_pomegranate_{side}')
+                return HoundsAction(kind, f'adjacent_item_{side}')
         return None
+
+    # 兼容旧调用名（H19 单测/外部脚本）
+    def _adjacent_pomegranate_action(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
+        return self._adjacent_collectible_action(state, r, c, allow_unsafe=False)
 
     def _walk_in_safe(self, state: HoundsState, r: int, c: int) -> bool:
         """0.3.9 H11：空格要踏进去前，正上方不能紧贴/隔 1 格有可落块（否则躲避逻辑会立刻把人踢回来）。"""
@@ -761,24 +810,63 @@ class HoundsBrain:
             return HoundsAction('dig_up', 'spike_escape_up')
         return HoundsAction('jump', 'spike_escape_jump')
 
-    def _plan_to_pomegranate(self, state: HoundsState, relaxed: bool = False) -> HoundsAction | None:
+    def _plan_to_collectible(self, state: HoundsState, relaxed: bool = False,
+                             max_cost: float = 1e9,
+                             targets: tuple[int, ...] | None = None,
+                             approach_neighbors: bool = False) -> HoundsAction | None:
+        """0.3.18 H23：安全最短路去最近石榴/问号币；目标头顶不安全时改为先走到其相邻安全格
+        （下一帧由 _adjacent_collectible_action 吃一口就撤）。"""
+        if state.dog_pos is None:
+            return None
+        rows, cols, grid = state.rows, state.cols, state.grid
+        if targets is None:
+            targets = (int(HoundCell.POMEGRANATE), int(HoundCell.OTHER))
+        tset = set(int(t) for t in targets)
         reach = self._reach_map(state, relaxed=relaxed)
-        best: tuple[float, str] | None = None
+        start = state.dog_pos
+        best: tuple[tuple[float, int, int], str, int] | None = None
         for (r, c), (cost, first) in reach.items():
-            if not first or (r, c) == state.dog_pos:
+            if not first or (r, c) == start or cost > max_cost:
                 continue
-            if int(state.grid[r][c]) == int(HoundCell.POMEGRANATE):
-                # 0.3.9 H11：石榴正上方紧贴/隔 1 格有可落块 → 不钻进去（旧版走过去又被 dodge_drop 踢回，左右死循环）
-                if not relaxed and not self._walk_in_safe(state, r, c):
-                    continue
-                if best is None or cost < best[0]:
-                    best = (cost, first)
+            cell = int(grid[r][c])
+            if cell not in tset:
+                continue
+            if not relaxed and not self._walk_in_safe(state, r, c):
+                continue
+            cand = ((cost, 0 if cell == int(HoundCell.POMEGRANATE) else 1,
+                     abs(r - start[0]) + abs(c - start[1])), first, cell)
+            if best is None or cand[0] < best[0]:
+                best = cand
+        # 目标被悬块压住/直走不安全：走到目标四邻的可达安全格，下一帧做相邻吃
+        if approach_neighbors:
+            for r in range(rows):
+                for c in range(cols):
+                    cell = int(grid[r][c])
+                    if cell not in tset:
+                        continue
+                    for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                        if not (0 <= nr < rows and 0 <= nc < cols) or (nr, nc) == start:
+                            continue
+                        got = reach.get((nr, nc))
+                        if got is None or not got[1]:
+                            continue
+                        cost, first = got
+                        if cost > max_cost:
+                            continue
+                        cand = ((cost + 0.25, 0 if cell == int(HoundCell.POMEGRANATE) else 1,
+                                 abs(nr - start[0]) + abs(nc - start[1])), first, cell)
+                        if best is None or cand[0] < best[0]:
+                            best = cand
         if best is None:
             return None
         act = self._action_for_step(state, best[1])
         if act is None:
             return None
-        return HoundsAction(act.kind, 'pomegranate_path')
+        reason = 'pomegranate_path' if best[2] == int(HoundCell.POMEGRANATE) else 'item_path'
+        return HoundsAction(act.kind, reason)
+
+    def _plan_to_pomegranate(self, state: HoundsState, relaxed: bool = False) -> HoundsAction | None:
+        return self._plan_to_collectible(state, relaxed=relaxed, targets=(int(HoundCell.POMEGRANATE),))
 
     def _plan_drop_support(self, state: HoundsState) -> HoundsAction | None:
         """0.3.9 H11：石榴在上方够不到时，计划去打碎它下方最近的可挖块（支撑块），让石榴掉下来。

@@ -389,7 +389,8 @@ class Mach25Vision:
             if abs(abs_lane) > off_max:
                 continue   # 超出 ±2.8 条车道：墙上的紫色装饰/噪声
             key = (round(x_ratio * 50) / 50.0, round(y_ratio * 50) / 50.0)
-            entries.append((key, Hazard(lane=abs_lane, y=y_ratio, kind='cone')))
+            entries.append((key, Hazard(lane=abs_lane, y=y_ratio, kind='cone',
+                                        h=float(b.h) / float(h), w=float(b.w) / float(w))))
         hazards = self._drop_static(entries)
         # 0.3.9 M32：同车道近距离合并（保留更近的一个）。旧版沿用 0.75 车道容差，把并排两锥合并成
 # 中间假车道，导致本车道锥消失；改用独立 0.32 容差，只合并同一锥的重复斑块。

@@ -164,6 +164,9 @@ class TestMach25ConeTuning(unittest.TestCase):
         v = Mach25Vision()
         out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
         self.assertEqual(len(out), 1)
+        # 0.3.18 M50：视觉必须把锥斑块归一化高/宽带出来（供尺寸→距离/TTC）
+        self.assertAlmostEqual(out[0].h, 30.0 / H, places=3)
+        self.assertAlmostEqual(out[0].w, 14.0 / W, places=3)
 
     def test_m26_cone_lane_uses_absolute_center_not_car_anchor(self) -> None:
         # 0.3.9 M26：21:14 局车在 -2.00 时同车道真锥被旧相对公式判成 -1.45（差 0.55 道）→ 闪避反向。

@@ -2,6 +2,42 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.18（测试版 / beta）
+
+> 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
+
+### 噬魂犬 H23（只改三处：100 层前石榴/问号币、头顶白块下落、结束页判定）
+
+- 证据（12-22 20:21–20:27 两局）：
+  - 100 层前不吃左右道具/石榴：`hounds_profile: safe`、`energy_warn_seconds=18` → 54s 才想石榴，能量 86.8/68.6/62.7 时旁边安全石榴/道具都不绕路；20:25:29 能量 43.45 的石榴因头顶有悬块被 `_walk_in_safe` 放弃。视觉层更根因：`HoundCell.OTHER` 此前从未被赋值，灰问号币 `bgf≈0.50` 判 EMPTY、金问号币 `bgf≈0.24` 判 SPIKE，策略永远看不到道具。
+  - 白块下落不躲：`hounds_ring_1797942419988_lives2to1.json` t=128.072 狗=(4,3)、col3 上方 row1 白块 gap=2，旧 `decide` 只在 gap≤1 才逃，gap2 被当稳定帧选 `move_left` 进白块落点，随后 20:26:59 命 2→1。`overhead_break_up` 又不在 H1 urgent 集合，严格门控压住向上攻击。
+  - 结束后无法判结束：20:23:46 后街机商店“开始游戏”页被误读成 54H/63（85.7%）且假狗 (6,0)，`board_looks_ended` 要求 ≥92% 且无狗永不触发；`END_WORDS` 无“开始游戏”，右下按钮不在 `_END_PANEL_ROI` 内；HUD `×0` 若 OCR 成 `×O` 或拆词 `×`+`0` 则 lives 保持旧值。
+- 修复：
+  - `palette.py`/`hounds_vision.py`：新增金币/银币 HSV 常量与积分图，在方块颜色之前判 `HoundCell.OTHER`（灰币 `sfv≥0.18`、金币 `gf≥0.12`，白/红/紫约束防抢 SPARTAN）；新增 `_to_lives_int` 处理 `×O/命O/×l` 与 `×`+数字拆词配对。
+  - `hounds_brain.py`：新增 `EARLY_HARVEST_DEPTH=100`、`EARLY_HARVEST_MAX_COST=5.0`、`EARLY_COLLECT_COMMIT_S=0.22`；`decide` 第 1 步白块 gap≤2 也立即 `_escape_overhead`，不稳定帧邻列有白块也横移/横挖；step3b `_adjacent_collectible_action(allow_unsafe=early_harvest)` 100 层前允许先吃头顶有悬块的石榴/道具并 0.22s 风险提交，下一帧由头顶逃生退回；step3c 新增 `_plan_to_collectible(max_cost=5.0, approach_neighbors=True)` 排在 drop 前，可绕到不安全目标四邻安全格；新增 `board_looks_invalid`（hard_ratio≥0.80 无论有无狗都不像棋盘）；旧 `_adjacent_pomegranate_action` / `_plan_to_pomegranate` / `board_looks_ended` 保留，100 层后与高能量行为不变。
+  - `soul_hounds.py`：`END_WORDS` 增“开始游戏”，`_end_hits_in` 支持按行拼接拆词；新增右下 `_END_BUTTON_ROI=(0.68,0.84,1.0,1.0)` + `_ocr_endbtn`，中央面板无命中时补查；结束判定改用 `board_looks_invalid`（1.2s 怀疑、4.5s 兜底不变）；`_HOUNDS_URGENT_REASONS` 增 `overhead_break_up`。
+- 自检两遍：
+  1. 与既有修复冲突：H12 safe 默认、H13 gap≥2 普通悬块不触发 immediate escape（防 Depth45 乒乓）仍保留，仅白块 gap2 例外；H14 不稳定帧 drop 保留并加白块邻列逃生；H16 活局 65–68% 不误判（阈值 0.80）；H18 裂纹斯巴达、H19 石榴优先、H21 边缘斯巴达 bg≤0.245、H22 5 下未碎不清零均未动。用 `hounds_ring_1797942419988` 逐帧回放：128.02/128.07 决策由旧 wait/pomegranate_path(move_left) 变为 `dodge_drop(move_right)`，不再走进白块落点；正常局 126.8–127.9 仍按原 `switch_col_2` 左移，无回退。
+  2. 失败模式：100 层前只允许吃“相邻一步”风险目标，远目标必须先到四邻安全格，不出现长距离穿悬块；代价上限 5.0 防为高代价道具绕远；H23 单测覆盖 100 层前吃左石榴、吃右道具、横移绕道具、100 层后不绕路、gap2 白块 dodge、标题页判 invalid。
+- 回归：新增 `TestHoundsH23EarlyHarvestAndWhiteFall`、`TestParseHoundsHudLivesZero`（×O、×+0）与 `TestHoundsH23ItemVision`（灰/金问号币 → OTHER）；旧 H19 用例改为 depth=120 以保留“100 层后保守”约束。
+
+### 25 马赫 M50（锥尺寸 + 可见道路长度融合距离/TTC，测试版）
+
+- 证据（20:27:41 局 `mach25_ring_1797942481795.json` 96 帧）：t=18.119 车在 0.69 道、v=-0.22、锥在 -0.96@y0.586；t=18.221 双锥 `-1.06@0.613 / 1.0@0.511`，脑选 `lane_plan` 目标 0 道；执行层越过 0 道滑到 -0.395（v=-3.01）撞 y≈0.82 的 -1.07 道锥。旧视觉 `Hazard` 只有 `lane/y`，丢弃 blob 的 `w/h/area`，只能用全锥最大 dy/dt 估 TTC，对大小/远近没把握。
+- 修复：
+  - `palette.py`：`MACH25_CONE_SIZE_K=0.36`（Kc 初值，范围 0.18–0.70）、`MACH25_CONE_YH=0.295`、`MACH25_CONE_SIZE_MIN_H=0.025`、`MACH25_CONE_Y_SIZE_TOL=0.16`、`MACH25_TTC_MIN_S=0.05`、`MACH25_TTC_MAX_S=3.0`、`MACH25_CONE_SIZE_RATE_MIN=0.04`。
+  - `mach25_vision.py`：`Hazard` 写入归一化 `h=b.h/h_frame`、`w=b.w/w_frame`。
+  - `mach25_brain.py`：`Hazard` 增可选 `h/w/y_est/ttc`（旧 `Hazard(lane,y)` 兼容）；新增 `hazard_effective_y`、`hazard_ttc`、`fuse_cone_observation`：`y_size=YH+h/Kc`，与像素 y 相差≤0.16 时 `y_est=0.65y+0.35y_size`；`t_y=(car_y-y_est)/y_rate`；若 h≥0.025、前后帧 h 比 0.9–2.2、增长率≥0.04/s 且 `t_size=h/(dh/dt)` 在 0.35–2.5×t_y 内，则 `ttc=0.5*t_y+0.5*t_size`。`plan_lane`/`lane_cost`/横移走廊/`trajectory_collides` 统一改用 `hazard_effective_y`/`hazard_ttc`，其余 M49 模型不变。
+  - `mach25.py`：主循环 `_update_motion_estimates` 后调用 `_enrich_hazard_distances`，按 lane/时间匹配上一帧锥，y∈[0.38,0.84] 且 h≥0.025 时用 EMA(0.98/0.02) 在线校准 Kc；仅当 `y_size>0` 时写 `y_est/ttc`，否则完全走旧口径；ring 原 `hazards=[[lane,y]]` 保留，新增 `hz_obs=[[lane,y,h,ttc,y_est]]` 与 `k_size` 供下局离线校准。
+- 自检两遍：
+  1. 与既有修复冲突：M42 浮点目标、M43 停滞延长（反向不延长）、M44 高速松手、M45 边界（-1.40/1.46/1.28）、M46 反向滑行、M47 反向抑制 0.14s、M48 锚丢失 0.12s、M49 shadow 均未改公式；`Hazard` 旧构造与旧字段全保留，无 h/w 时 `hazard_effective_y=h.y`、`hazard_ttc` 回退旧 `(0.84-y)/y_rate`；安全急闪仍按原 y≥0.55 触发。
+  2. 失败模式：Kc 用线上 EMA 而非写死，锥顶被扫描带截断或远锥只有几像素时（h<0.025）不融合尺寸；尺寸与像素 y 差>0.16 视为误匹配只用 y；h 帧间比异常（遮挡/误检）不用尺寸 TTC；所有 ttc 夹在 0.05–3.0s。单测覆盖尺寸融合 TTC、无尺寸回退、`hazard_ttc` 优先融合值、`trajectory_collides` 用 TTC 判撞与视觉 `h/w` 归一化。
+
+### 验证
+
+- 全量单测 372 项 OK、AST、strict 通过；版本 v0.3.18 / versionCode 39（测试版）。改动后需彻底退出并重启 ZZZ-OD。
+- 真机关注：ring `hz_obs/k_size` 校准情况；噬魂犬 100 层前是否主动吃左右石榴/道具、白块掉落是否逃离、结束后是否 3s 内识别；25 马赫撞锥率与 `y_est/ttc` 是否与实际一致。
+
 ## v0.3.17（测试版 / beta）
 
 > 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。

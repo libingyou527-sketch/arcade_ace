@@ -104,10 +104,11 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import (ROAD_CENTER_MAX, ROAD_CENTER_MIN, ROAD_LANE_MAX, ROAD_LANE_MIN, Mach25Action, Mach25Brain, Mach25State,
-                           anchor_lost_expired, ocr_defer_for_steer, steer_arrived_predictive, steer_edge_blocked,
-                           steer_motion_against, steer_release_reason, steer_should_extend, steer_step_target,
-                           steer_wall_overshoot, tap_hold_bounds)
+from .mach25_brain import (ROAD_CENTER_MAX, ROAD_CENTER_MIN, ROAD_LANE_MAX, ROAD_LANE_MIN, Hazard, Mach25Action,
+                           Mach25Brain, Mach25State,
+                           anchor_lost_expired, fuse_cone_observation, ocr_defer_for_steer, steer_arrived_predictive,
+                           steer_edge_blocked, steer_motion_against, steer_release_reason, steer_should_extend,
+                           steer_step_target, steer_wall_overshoot, tap_hold_bounds)
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -172,6 +173,9 @@ class Mach25Op(BaseArcadeGameOp):
         self._hazard_y_rate: float = 0.35
         self._haz_rate_prev: list[tuple[float, float]] = []
         self._haz_rate_prev_mono: float = 0.0
+        # 0.3.18 M50：逐锥尺寸/距离跟踪（lane, y, h, w, t）与在线锥高-距离系数 Kc
+        self._haz_tracks: list[tuple[float, float, float, float, float]] = []
+        self._cone_size_k: float = float(palette.MACH25_CONE_SIZE_K)
         # M38-beta：抓屏/视觉/帧率实测 + 按键时长↔位移标定记录（落盘 ring 供下局调参）
         self._frame_mono: float = 0.0
         self._last_grab_ms: float = 0.0
@@ -317,6 +321,7 @@ class Mach25Op(BaseArcadeGameOp):
         self._update_lane_from_anchor(raw)
         self._observe_pickups(raw, now)
         self._update_motion_estimates(raw, loop_mono)
+        self._enrich_hazard_distances(raw, loop_mono)
 
         # M2：无敌 = 紫屏（中心主色紫）+ 速度 OCR≈598 双条件；速度没读到（None）/ 读数已过期一律不判无敌
         speed_fresh = (self._speed_kmh is not None
@@ -718,6 +723,10 @@ class Mach25Op(BaseArcadeGameOp):
                 'inv': bool(invincible),
                 'speed': self._speed_kmh,
                 'hazards': [[round(float(z.lane), 2), round(float(z.y), 3)] for z in raw.hazards],
+                'hz_obs': [[round(float(z.lane), 2), round(float(z.y), 3), round(float(getattr(z, 'h', 0.0)), 3),
+                            round(float(getattr(z, 'ttc', 0.0)), 2), round(float(getattr(z, 'y_est', 0.0)), 3)]
+                           for z in raw.hazards],
+                'k_size': round(self._cone_size_k, 3),
                 'items': [[str(getattr(it, 'kind', '')), round(float(it.lane), 2), round(float(it.y), 3)]
                           for it in raw.items],
                 'act': [int(action.steer), str(action.reason),
@@ -810,6 +819,63 @@ class Mach25Op(BaseArcadeGameOp):
                 self._hazard_y_rate = 0.35 * best_rate + 0.65 * self._hazard_y_rate
         self._haz_rate_prev = hs
         self._haz_rate_prev_mono = now_mono
+
+    def _enrich_hazard_distances(self, raw: Any, now_mono: float) -> None:
+        """0.3.18 M50：给每个锥补 h/w/y_est/ttc —— 可见道路长度 (car_y-y) + 锥像素高度双观测。
+
+        - 透视下 y_bottom = YH + C/Z、归一化锥高 h = Kc*(y_bottom-YH)；在线 EMA 校准 Kc（自适应分辨率/视角）；
+        - 尺寸反推 y 与底部 y 偏差 ≤0.16 才融合（防近锥被车头/屏幕裁切或两锥粘连）；
+        - 相邻帧锥高增长给 TTC ≈ h/(dh/dt)，与 y_rate 口径 TTC 融合；无可靠尺寸样本时保持旧口径不变。
+        """
+        hazards = list(getattr(raw, 'hazards', []) or [])
+        prev_tracks = list(self._haz_tracks)
+        now = float(now_mono)
+        new_tracks: list[tuple[float, float, float, float, float]] = []
+        out: list[Hazard] = []
+        yh = float(palette.MACH25_LANE_PITCH_YH)
+        k_lo = float(palette.MACH25_CONE_SIZE_K_MIN)
+        k_hi = float(palette.MACH25_CONE_SIZE_K_MAX)
+        min_h = float(palette.MACH25_CONE_SIZE_MIN_H)
+        for hz in hazards:
+            lane, y = float(hz.lane), float(hz.y)
+            hh = float(getattr(hz, 'h', 0.0) or 0.0)
+            ww = float(getattr(hz, 'w', 0.0) or 0.0)
+            # 在线校准 Kc（只用中近景、未裁切的锥）
+            if hh >= min_h and 0.38 <= y <= 0.84:
+                k_obs = hh / max(y - yh, 0.05)
+                if k_lo <= k_obs <= k_hi:
+                    self._cone_size_k = 0.98 * self._cone_size_k + 0.02 * k_obs
+            prev = None
+            best_d = 1e18
+            for (pl, py, ph, pw, pt) in prev_tracks:
+                dt = now - pt
+                if not (0.015 <= dt <= 0.25):
+                    continue
+                if abs(lane - pl) > 0.48:
+                    continue
+                if py - 0.06 <= y <= py + 0.35:
+                    d = abs(lane - pl) * 2.0 + abs(y - py)
+                    if d < best_d:
+                        best_d = d
+                        prev = (pl, py, ph, pw, pt)
+            y_est = 0.0
+            ttc = 0.0
+            if prev is not None and hh > 0.0:
+                _pl, py, ph, _pw, pt = prev
+                dt = max(0.015, now - pt)
+                dy = y - py
+                local_rate = dy / dt if dy > 0.015 else self._hazard_y_rate
+                y_est_f, ttc_f, y_size = fuse_cone_observation(
+                    y, hh, py, ph if ph > 0 else None, dt, local_rate, self._cone_size_k)
+                if y_size > 0.0:
+                    y_est, ttc = y_est_f, ttc_f
+            out.append(Hazard(lane=hz.lane, y=hz.y, kind=hz.kind, h=hh, w=ww, y_est=y_est, ttc=ttc))
+            new_tracks.append((lane, y, hh, ww, now))
+        self._haz_tracks = new_tracks
+        try:
+            raw.hazards = out
+        except Exception:
+            pass
 
     def _update_lane_from_anchor(self, raw: Any) -> None:
         """0.3.9 M7/M8：self._lane 只由实测车锚 car_x 换算（lane = (car_x − 0.5)/pitch(y_car)）。

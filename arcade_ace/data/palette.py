@@ -193,6 +193,14 @@ HOUNDS_POMEGRANATE_WHITE_MAX = 0.24
 HOUNDS_POMEGRANATE_PURPLE_MAX = 0.09
 HOUNDS_POMEGRANATE_BG_MIN = 0.25
 HOUNDS_EMPTY_BG_MIN = 0.45
+# 0.3.18 H23：紫色格子底上的特殊道具（灰色问号币 / 金色问号币）。旧版银币背景 bgf≈0.50 被判 EMPTY、
+# 金币 bgf≈0.24 被判 SPIKE → 策略层永远看不到 OTHER。实测（攻略三格图）：
+# 银币：低饱和亮像素≈0.25、红≈0、金≈0；金币：金色≈0.30、紫底≈0.18、白≈0.12；石榴/白块红或白占比更高，可区分。
+HOUNDS_ITEM_GOLD_HSV: HSV = ((10, 80, 120), (42, 255, 255))
+HOUNDS_ITEM_SILVER_HSV: HSV = ((0, 0, 120), (179, 85, 255))
+HOUNDS_ITEM_GOLD_MIN_FRACTION = 0.12
+HOUNDS_ITEM_SILVER_MIN_FRACTION = 0.18
+HOUNDS_ITEM_MAX_WHITE = 0.30
 # 地刺/陷阱：格子里「不是背景、又不是任何方块/道具」的中间地带（真机地刺很细，底色占比落在两档之间）。
 # 低于 EMPTY 阈值但高于这个下限 → 判 SPIKE（不可落入、不可挖），避免狗踩上去掉血。
 HOUNDS_TRAP_BG_MIN = 0.18
@@ -342,6 +350,16 @@ MACH25_SAFETY_REVERSE_OVERRIDE_Y = 0.78  # 反向锁定例外：当前车道锥�
 # 0.3.9 M15：下界 0.55→0.35。18:50 局远处并排两只锥被 close(5) 粘成 37×15 一个 blob（aspect 0.405 < 0.55 被整块滤掉），
 # 放宽后可检出（车道偏移取两锥中线）；单锥 aspect 仍 ≥1，过扁的速度线/条纹也不会误入
 MACH25_CONE_ASPECT = (0.35, 4.0)      # 尖锥高/宽比：过扁（尾焰/条纹）或过细（扫描线）都不是锥
+# 0.3.18 M50：锥像素高度/可见道路长度 → 距离与撞击时间（TTC）
+# 透视下锥底 y_bottom = YH + C/Z，锥高归一化 h = Kc*(y_bottom-YH)；Kc 可用在线样本自适应修正。
+MACH25_CONE_SIZE_K = 0.36             # 初始 Kc（h_norm / (y_bottom - YH)），真机样本会在线 EMA 校准
+MACH25_CONE_SIZE_K_MIN = 0.18
+MACH25_CONE_SIZE_K_MAX = 0.70
+MACH25_CONE_SIZE_MIN_H = 0.025        # 归一化锥高低于此值（远景小噪点）不用来反推 y
+MACH25_CONE_Y_SIZE_TOL = 0.16         # 尺寸反推 y 与底部 y 偏差超过此值视为裁切/粘连，不融合
+MACH25_CONE_TTC_MIN_S = 0.05
+MACH25_CONE_TTC_MAX_S = 3.0
+MACH25_CONE_SIZE_RATE_MIN = 0.04      # 归一化锥高增长速率下限（/s），低于此按噪声处理
 MACH25_STATIC_HAZARD_S = 1.2          # 同一屏幕位置静止超过这么久 = 背景花纹，忽略 3s
 MACH25_GATE_TIMEOUT_S = 12.0          # 开局门禁：这么久还没看到比赛 HUD 就退出，绝不盲打
 MACH25_MIN_BLOB_AREA = 60   # 1080p 下的最小尖锥连通域面积（会按分辨率缩放）

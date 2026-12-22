@@ -27,6 +27,7 @@ from arcade_ace.games.hounds_brain import (
     MOVE_FAIL_LIMIT,
     SPARTAN_HITS_TO_BREAK,
     board_looks_ended,
+    board_looks_invalid,
     grid_hard_ratio,
     is_spartan,
     is_walkable,
@@ -733,9 +734,10 @@ class TestHoundsH18H19H20Pomegranate(unittest.TestCase):
 
     def test_adjacent_pomegranate_under_overhead_stack_not_taken(self) -> None:
         # 15:57 Depth46 实局：石榴正上方压着 4 块（S/S/W/P），钻进去吃会被落块砸 → 不走
+        # 0.3.18 H23：该保守规则现在只约束 100 层后（第一关 100 层前改为允许吃一口就撤，见新单测）
         rows = ['PBP..SB', 'WSW.PWW', 'PBS.PSP', 'RPS.WRP', 'SSGDPSW',
                 'WPSWRRP', 'RPBWRPW', 'RRRRWRR', 'RPWBWBR']
-        st = make_state(rows, dog=(4, 3), energy=46.0)
+        st = make_state(rows, dog=(4, 3), energy=46.0, depth=120)
         act = HoundsBrain('safe').decide(st)
         self.assertNotEqual(act.reason, 'adjacent_pomegranate_left')
 
@@ -819,6 +821,80 @@ class TestHoundsH22SpartanNotExhausted(unittest.TestCase):
             b._sync_tracking(st, 4, 6)
             self.assertNotIn((5, 6), b._exhausted)
             self.assertEqual(b._spartan_hits, 4)
+
+
+class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
+    """0.3.18 H23：100 层前吃左右石榴/问号币；白块掉落躲避；标题页/商店页结束判定。"""
+
+    def test_early_adjacent_pomegranate_under_stack_is_eaten_before_100(self) -> None:
+        # 20:25:55 实局：狗 (4,5)、石榴 (4,4) 紧邻左侧但头顶压 S；100 层前应吃一口就撤
+        rows = ['PBP..SB', 'WSW.PWW', 'PBS.PSP', 'RPS.WRP', 'SSGDPSW',
+                'WPSWRRP', 'RPBWRPW', 'RRRRWRR', 'RPWBWBR']
+        st = make_state(rows, dog=(4, 3), energy=46.0, depth=46)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual((act.kind, act.reason), ('move_left', 'adjacent_pomegranate_left'))
+
+    def test_early_adjacent_item_is_eaten(self) -> None:
+        g = blank(); g[4][3] = 'D'; g[4][4] = 'O'
+        st = make_state(to_rows(g), dog=(4, 3), energy=85.0, depth=26)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual((act.kind, act.reason), ('move_right', 'adjacent_item_right'))
+
+    def test_early_routes_sideways_to_item_instead_of_drop(self) -> None:
+        # 20:24:57 同类：能量高（>54）旧版直接下挖；100 层前应横移去吃右侧道具
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '..D.O..',
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        st = make_state(rows, dog=(4, 2), energy=86.0, depth=12)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual(act.kind, 'move_right')
+        self.assertEqual(act.reason, 'item_path')
+
+    def test_after_100_high_energy_item_not_detoured(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '..D.O..',
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        st = make_state(rows, dog=(4, 2), energy=86.0, depth=120)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual(act.kind, 'drop')
+
+    def test_gap2_white_overhead_triggers_dodge(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '...W...',
+            '.......',
+            '.......',
+            '...D...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        st = make_state(rows, dog=(5, 3), energy=60.0, depth=80)
+        act = HoundsBrain('safe').decide(st)
+        self.assertIn(act.kind, ('move_left', 'move_right'))
+        self.assertEqual(act.reason, 'dodge_drop')
+
+    def test_shop_title_grid_counts_as_invalid_even_with_fake_dog(self) -> None:
+        self.assertTrue(board_looks_invalid(0.857, dog_found=True))
+        self.assertFalse(board_looks_invalid(0.68, dog_found=False))
+        self.assertTrue(board_looks_invalid(0.95, dog_found=False))
 
 
 if __name__ == '__main__':

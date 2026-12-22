@@ -248,13 +248,80 @@ def ocr_defer_for_steer(steering: bool, since_release: float, defer_s: float) ->
     return float(since_release) < float(defer_s)
 
 
+_CONE_YH = 0.295
+_CONE_SIZE_K = 0.36
+_CONE_SIZE_MIN_H = 0.025
+_CONE_Y_SIZE_TOL = 0.16
+_CONE_SIZE_RATE_MIN = 0.04
+_CONE_TTC_MIN_S = 0.05
+_CONE_TTC_MAX_S = 3.0
+
+
 @dataclass
 class Hazard:
-    """尖锥/路障。lane 为浮点车道坐标（0=中央，负左正右），y 为归一化屏幕 y（越大越靠近车）。"""
+    """尖锥/路障。lane 为浮点车道坐标（0=中央，负左正右），y 为归一化屏幕 y（越大越靠近车）。
+
+    0.3.18 M50：h/w 为归一化像素高/宽；y_est 为“底部 y + 锥像素高度反推距离”融合后的观测 y；
+    ttc 为融合后的预计撞击时间（秒，0=未估计）。旧调用方只传 lane/y 时全部保持原行为。
+    """
 
     lane: float
     y: float
     kind: str = 'cone'
+    h: float = 0.0
+    w: float = 0.0
+    y_est: float = 0.0
+    ttc: float = 0.0
+
+
+def hazard_effective_y(h: Hazard) -> float:
+    y_est = float(getattr(h, 'y_est', 0.0) or 0.0)
+    return y_est if y_est > 0.0 else float(h.y)
+
+
+def hazard_ttc(h: Hazard, y_rate: float = 0.35, car_y: float = 0.84) -> float:
+    """M50：优先用融合 TTC；没有时退回旧口径 (car_y - y)/y_rate。"""
+    ttc = float(getattr(h, 'ttc', 0.0) or 0.0)
+    if ttc > 0.0:
+        return max(0.0, min(_CONE_TTC_MAX_S, ttc))
+    rate = max(0.14, min(1.2, float(y_rate or 0.35)))
+    return max(0.0, (float(car_y) - hazard_effective_y(h)) / rate)
+
+
+def fuse_cone_observation(y: float, h: float, y_prev: float | None, h_prev: float | None,
+                          dt: float, y_rate: float, k_size: float | None = None,
+                          car_y: float = 0.84) -> tuple[float, float, float]:
+    """M50：由「锥底到车头的可见道路长度 (car_y-y)」+「锥像素高度」估距离/TTC。
+
+    透视下 h_norm = Kc*(y_bottom - YH) → y_size = YH + h_norm/Kc；
+    h 的增长速率给相对 TTC：h=Kc'/(Z0-vt) 时 TTC ≈ h/(dh/dt)。
+    返回 (y_est, ttc, y_size)；样本不可信时退回原 y / y_rate 口径。
+    """
+    k = float(k_size or _CONE_SIZE_K)
+    if k <= 1e-6:
+        k = _CONE_SIZE_K
+    yh = _CONE_YH
+    rate = max(0.14, min(1.2, float(y_rate or 0.35)))
+    y_size = 0.0
+    y_est = float(y)
+    min_h = _CONE_SIZE_MIN_H
+    if float(h) >= min_h:
+        cand = yh + float(h) / k
+        if 0.0 <= cand <= 1.1 and abs(cand - float(y)) <= _CONE_Y_SIZE_TOL:
+            y_size = cand
+            y_est = 0.65 * float(y) + 0.35 * cand
+    t_y = max(0.0, (float(car_y) - y_est) / rate)
+    ttc = t_y
+    if (float(h) >= min_h and h_prev is not None and float(h_prev) > 0.0
+            and 0.015 <= float(dt) <= 0.25):
+        h_ratio = float(h) / float(h_prev)
+        growth = (float(h) - float(h_prev)) / float(dt)
+        if 0.9 <= h_ratio <= 2.2 and growth >= _CONE_SIZE_RATE_MIN:
+            t_size = float(h) / max(growth, 1e-6)
+            if 0.35 * t_y <= t_size <= 2.5 * t_y:
+                ttc = 0.5 * t_y + 0.5 * t_size
+    ttc = max(_CONE_TTC_MIN_S, min(_CONE_TTC_MAX_S, ttc))
+    return y_est, ttc, y_size
 
 
 @dataclass
@@ -652,7 +719,7 @@ class Mach25Brain:
         car_y = 0.84
         half = PLAN_LANE_HALF
         rate = max(0.14, min(1.2, float(y_rate or 0.35)))
-        hazards = [h for h in state.hazards if 0.30 <= float(h.y) <= car_y + 0.03]
+        hazards = [h for h in state.hazards if 0.30 <= hazard_effective_y(h) <= car_y + 0.03]
         if not hazards:
             return None
 
@@ -661,11 +728,11 @@ class Mach25Brain:
             dist = abs(float(cand) - cur)
             need_t = 0.0 if is_stay else 0.12 + 0.12 * dist
             for h in hazards:
-                hy = float(h.y)
+                hy = hazard_effective_y(h)
                 if hy < 0.36:
                     continue
                 if abs(float(h.lane) - float(cand)) < half:
-                    t_hit = max(0.0, car_y - hy) / rate
+                    t_hit = hazard_ttc(h, rate, car_y)
                     margin = t_hit - need_t
                     cost += 8.0
                     if margin <= 0.0:
@@ -678,11 +745,11 @@ class Mach25Brain:
                 x_lo = min(cur, float(cand)) - 0.62
                 x_hi = max(cur, float(cand)) + 0.62
                 for h in hazards:
-                    hy = float(h.y)
+                    hy = hazard_effective_y(h)
                     if hy < 0.38 or abs(float(h.lane) - float(cand)) >= half:
                         continue
                     if x_lo < float(h.lane) < x_hi:
-                        t_hit = max(0.0, car_y - hy) / rate
+                        t_hit = hazard_ttc(h, rate, car_y)
                         if t_hit < need_t + 0.12:
                             cost += 35.0
                 cost += 0.70 * dist + 0.20 * abs(float(cand))
@@ -701,7 +768,7 @@ class Mach25Brain:
                 cand_set.add(round(ef, 3))
         blocked: list[tuple[float, float]] = []
         for h in hazards:
-            if float(h.y) < 0.36:
+            if hazard_effective_y(h) < 0.36:
                 continue
             a = max(ROAD_CENTER_MIN, float(h.lane) - half)
             b = min(ROAD_CENTER_MAX, float(h.lane) + half)
@@ -769,10 +836,10 @@ class Mach25Brain:
         max_t = (len(xs) - 1) * float(dt)
         half = float(SAFETY_LANE_HALF)
         for h in hazards:
-            hy = float(h.y)
+            hy = hazard_effective_y(h)
             if hy < 0.35 or hy > 0.86:
                 continue
-            t_hit = max(0.0, (0.84 - hy) / rate)
+            t_hit = hazard_ttc(h, rate, 0.84)
             if t_hit > max_t:
                 continue
             idx = max(0, min(len(xs) - 1, int(round(t_hit / dt))))

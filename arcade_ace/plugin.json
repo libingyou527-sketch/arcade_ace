@@ -2,8 +2,8 @@
   "id": "arcade_ace",
   "name": "电玩店街机大师",
   "summary": "自动游玩六分街金手指电玩店的四款小游戏（蛇对蛇、噬魂犬3、25马赫、怪奇旅伴）：实时视觉识别 + 自动走位/规划，围绕高分与成就提供多套策略方案与商店/选人自动化。",
-  "version": "0.3.17",
-  "versionCode": 38,
+  "version": "0.3.18",
+  "versionCode": 39,
   "author": {
     "name": "libingyou527-sketch",
     "url": "https://github.com/libingyou527-sketch/arcade_ace"

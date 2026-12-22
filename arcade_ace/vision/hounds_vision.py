@@ -58,6 +58,30 @@ def _to_int(text: str) -> int | None:
     return int(digits)
 
 
+def _to_lives_int(text: str) -> int | None:
+    """0.3.18 H23：生命词专用数字解析：「×O」（字母 O 当 0）/「命O」/「× 0」也能读成 0。"""
+    raw = text.strip()
+    low = raw.lower()
+    if not any(k in raw for k in ('命', '×', '✕', '✖')) and 'x' not in low:
+        return None
+    chars: list[str] = []
+    for ch in raw:
+        if ch.isdigit():
+            chars.append(ch)
+        elif ch in 'Oo':
+            chars.append('0')
+        elif ch in 'lI|':
+            chars.append('1')
+        elif ch in 'S':
+            chars.append('5')
+        elif ch in 'B':
+            chars.append('8')
+    if not chars or len(chars) > 2:
+        return None
+    val = int(''.join(chars))
+    return val if 0 <= val <= 9 else None
+
+
 def parse_hounds_hud(words: list[tuple[str, float, float]]) -> HoundsHud:
     """把 HUD 区域 OCR 词表解析成能量/生命/深度/分数。
 
@@ -110,6 +134,15 @@ def parse_hounds_hud(words: list[tuple[str, float, float]]) -> HoundsHud:
         elif '能量' in t or 'energy' in low:
             _assign_label(i, 'energy', lambda v: setattr(hud, 'energy', float(v)) if 0 <= v <= 150 else None)
 
+    # 0.3.18 H23：生命词即使不含数字（×O / 命O）也要先解析，不能等在 val is None 过滤之后
+    for i, (t, _cx, _cy, _val) in enumerate(entries):
+        if i in used or hud.lives is not None:
+            continue
+        lv = _to_lives_int(t)
+        if lv is not None:
+            hud.lives = lv
+            used.add(i)
+
     # 再处理自包含数字词
     for i, (t, _cx, _cy, val) in enumerate(entries):
         if i in used or val is None:
@@ -125,10 +158,38 @@ def parse_hounds_hud(words: list[tuple[str, float, float]]) -> HoundsHud:
             if 0 <= val <= 150:
                 hud.energy = float(val)
             used.add(i)
-        elif ('命' in t or '×' in t or 'x' in low or '✕' in t or '✖' in t) and 0 <= val <= 9:
-            # 0.3.9 H7：生命允许 0（×0）—— 第三次掉命 HUD 显示 ×0 时才能落盘 ring 并进结算
-            hud.lives = val
-            used.add(i)
+        elif ('命' in t or '×' in t or 'x' in low or '✕' in t or '✖' in t):
+            lv = _to_lives_int(t)
+            if lv is not None:
+                hud.lives = lv
+                used.add(i)
+            elif val is not None and 0 <= val <= 9:
+                # 0.3.9 H7：生命允许 0（×0）—— 第三次掉命 HUD 显示 ×0 时才能落盘 ring 并进结算
+                hud.lives = val
+                used.add(i)
+
+    # 0.3.18 H23：OCR 把「×」和「0」拆成两个词时，按同行/右下方最近数字配对生命
+    if hud.lives is None:
+        for i, (t, cx, cy, _val) in enumerate(entries):
+            if i in used or not any(k in t for k in ('命', '×', '✕', '✖', 'x', 'X')):
+                continue
+            best_j = -1
+            best_d = 1e18
+            for j, (_t2, cx2, cy2, val2) in enumerate(entries):
+                if j == i or j in used or val2 is None or not (0 <= val2 <= 9):
+                    continue
+                dx = cx2 - cx
+                dy = cy2 - cy
+                if -40 <= dx <= 150 and -35 <= dy <= 90:
+                    d = abs(dx) + abs(dy)
+                    if d < best_d:
+                        best_d = d
+                        best_j = j
+            if best_j >= 0:
+                hud.lives = int(entries[best_j][3])  # type: ignore[arg-type]
+                used.add(best_j)
+                used.add(i)
+                break
 
     # 兜底：按右侧 HUD 自上而下顺序为 能量 -> 生命 -> 深度 -> 分数
     for i in sorted(range(len(entries)), key=lambda idx: entries[idx][2]):
@@ -254,6 +315,9 @@ class HoundsVision:
         layer_stone = in_hsv_range(hsv, palette.HOUNDS_LAYER_STONE_HSV)
         bg = in_hsv_range(hsv, palette.HOUNDS_BG_HSV)
         laser = in_hsv_range(hsv, palette.HOUNDS_LASER_HSV)
+        # 0.3.18 H23：紫格底上的灰/金问号币（此前被判 EMPTY/SPIKE，策略层永远看不到道具）
+        item_gold = in_hsv_range(hsv, palette.HOUNDS_ITEM_GOLD_HSV)
+        item_silver = in_hsv_range(hsv, palette.HOUNDS_ITEM_SILVER_HSV)
 
         ii_white = cv2.integral(white)
         ii_red = cv2.integral(red)
@@ -262,6 +326,8 @@ class HoundsVision:
         ii_hardp = cv2.integral(hard_pattern)
         ii_stone = cv2.integral(layer_stone)
         ii_bg = cv2.integral(bg)
+        ii_gold = cv2.integral(item_gold)
+        ii_silver = cv2.integral(item_silver)
 
         flat = [int(HoundCell.EMPTY)] * (self.rows * self.cols)
         metrics: list[tuple[float, float]] = [(0.0, 0.0)] * (self.rows * self.cols)
@@ -277,6 +343,8 @@ class HoundsVision:
             hpf = _integral_frac(ii_hardp, x1, y1, x2, y2, area)
             sf = _integral_frac(ii_stone, x1, y1, x2, y2, area)
             bgf = _integral_frac(ii_bg, x1, y1, x2, y2, area)
+            gf = _integral_frac(ii_gold, x1, y1, x2, y2, area)
+            sfv = _integral_frac(ii_silver, x1, y1, x2, y2, area)
             metrics[idx] = (wf, rf)
 
             # 噬魂犬：白色主体 + 红色耳/角，白色明显多于红色（区别于白块/红块/石榴/斯巴达）
@@ -290,7 +358,17 @@ class HoundsVision:
                 dog_cands.append((wf + rf * 2.0 + (0.5 if strict else 0.0), idx))
                 # 仍做常规分类作为非狗格兜底；最终只把最高分候选格标为 DOG
 
-            if wf >= palette.HOUNDS_BLOCK_COLOR_MIN:
+            # 0.3.18 H23：问号币（灰色/金色）判 OTHER，必须排在方块/空格/地刺之前
+            is_gold_item = (gf >= palette.HOUNDS_ITEM_GOLD_MIN_FRACTION
+                            and wf < palette.HOUNDS_ITEM_MAX_WHITE
+                            and rf < 0.08)
+            is_silver_item = (sfv >= palette.HOUNDS_ITEM_SILVER_MIN_FRACTION
+                              and wf < palette.HOUNDS_ITEM_MAX_WHITE
+                              and rf < 0.05 and bf < 0.15 and gf < 0.08
+                              and pf < 0.25 and hpf < palette.HOUNDS_HARD_PATTERN_MIN_FRACTION)
+            if is_gold_item or is_silver_item:
+                flat[idx] = int(HoundCell.OTHER)
+            elif wf >= palette.HOUNDS_BLOCK_COLOR_MIN:
                 flat[idx] = int(HoundCell.BLOCK_WHITE)
             elif rf >= palette.HOUNDS_BLOCK_COLOR_MIN:
                 flat[idx] = int(HoundCell.BLOCK_RED)

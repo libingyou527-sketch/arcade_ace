@@ -9,6 +9,7 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, anchor_lost_expired,
+                                            fuse_cone_observation, hazard_effective_y, hazard_ttc,
                                             ocr_defer_for_steer, steer_arrived, steer_arrived_predictive,
                                             steer_edge_blocked, steer_motion_against, steer_release_reason,
                                             steer_should_extend, steer_step_target, steer_wall_overshoot,
@@ -520,6 +521,36 @@ class TestMach25M46M49(unittest.TestCase):
         self.assertFalse(anchor_lost_expired(False, None, 10.5, 0.12))
         self.assertFalse(anchor_lost_expired(False, 10.0, 10.10, 0.12))
         self.assertTrue(anchor_lost_expired(False, 10.0, 10.13, 0.12))
+
+
+class TestMach25M50ConeDistance(unittest.TestCase):
+    """0.3.18 M50：锥像素高度 + 可见道路长度（car_y-y）融合距离/TTC。"""
+
+    def test_size_and_growth_fuse_ttc(self) -> None:
+        # h=0.12, Kc=0.36 → y_size=0.295+0.333=0.628 ≈ y=0.62；h 由 0.10→0.12（+0.4/s）→ TTC≈0.30s
+        y_est, ttc, y_size = fuse_cone_observation(0.62, 0.12, 0.56, 0.10, 0.05, 0.35, 0.36)
+        self.assertAlmostEqual(y_size, 0.628, delta=0.01)
+        self.assertGreater(y_est, 0.62)
+        self.assertGreater(ttc, 0.25)
+        self.assertLess(ttc, 0.62)
+
+    def test_without_size_falls_back_to_road_length_rate(self) -> None:
+        y_est, ttc, y_size = fuse_cone_observation(0.62, 0.01, None, None, 0.0, 0.35, 0.36)
+        self.assertEqual(y_size, 0.0)
+        self.assertEqual(y_est, 0.62)
+        self.assertAlmostEqual(ttc, (0.84 - 0.62) / 0.35, places=3)
+
+    def test_hazard_ttc_prefers_fused_value(self) -> None:
+        h = Hazard(lane=0.0, y=0.55, h=0.1, y_est=0.60, ttc=0.20)
+        self.assertEqual(hazard_effective_y(h), 0.60)
+        self.assertAlmostEqual(hazard_ttc(h, 0.35), 0.20)
+
+    def test_trajectory_collides_uses_ttc(self) -> None:
+        xs = [0.0] * 13            # 0.6s 保持中央车道
+        slow = [Hazard(lane=0.0, y=0.55)]        # 旧口径 t_hit=0.83s > 0.6 → 不撞
+        self.assertFalse(Mach25Brain.trajectory_collides(xs, slow, y_rate=0.35))
+        near = [Hazard(lane=0.0, y=0.55, ttc=0.20)]  # 尺寸融合后 0.20s 内撞
+        self.assertTrue(Mach25Brain.trajectory_collides(xs, near, y_rate=0.35))
 
 
 if __name__ == '__main__':
