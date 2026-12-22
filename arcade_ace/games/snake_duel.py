@@ -712,6 +712,27 @@ class SnakeDuelOp(BaseArcadeGameOp):
 
         # 0.3.9 S21：去掉「phase > PHASE_SEND_MAX 不发」门 —— lead 模式已提前一格，本帧发的键
         # 是在下一格（head_r, head_c）生效；只要本帧还在观察格里，发出的键就能落到 lead 格边界。
+        # S36：但相位很早/热键立即发送时，游戏可能把方向键按在「观察格」上，而不是 lead 格。
+        # 12-22 14:30 局 (13,10) 观察头向右、lead=(13,11) 判 DOWN，因前方 2 格有己身触发墙前预警
+        # 在 phase=-1.00 立即发送；若落在观察格就是 (14,10)=尾格 → 撞自己。提前发键前必须确认
+        # 「从观察格立即转 desired」不会进墙/障碍/任意己身（含尾格，宁可不提前也不赌尾格让位）。
+        if (head_r, head_c) != (obs_r, obs_c):
+            # S36：lead 格是 FOOD/POWER、且它就是观察格沿当前朝向的下一格时，提前发转向键会让蛇
+            # 在观察格就拐弯（或按旧 S21 假设在 lead 格拐）而漏吃贴墙食物。等观察头真正进入该格
+            # 再发转向：先吃到，再在下一格边界前拐出去。
+            if desired != cur_dir:
+                cdr, cdc = DIR_VEC[int(cur_dir)]
+                if (obs_r + cdr, obs_c + cdc) == (head_r, head_c):
+                    lead_cell = int(state.grid[head_r][head_c])
+                    if lead_cell in (CELL_FOOD, CELL_POWER):
+                        return
+            idr, idc = DIR_VEC[int(desired)]
+            ir, ic = obs_r + idr, obs_c + idc
+            if not (0 <= ir < state.rows and 0 <= ic < state.cols):
+                return
+            icell = int(state.grid[ir][ic])
+            if icell == CELL_SOLID or icell == CELL_PLAYER:
+                return
         same_cell = self._cmd_lock_cell == (head_r, head_c)
         if same_cell:
             # 0.3.9 S16：同一格内已发过转向键 → 不再改主意发另一个方向（要换也等蛇头走到下一格）。

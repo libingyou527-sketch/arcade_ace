@@ -42,6 +42,9 @@ _BOARD_INVALID_END_S = 4.5     # 疑似结算持续这么久（OCR 也没命中�
 # 下落时每 120ms 补点一次「下」加速下落并触发下落攻击。
 # M31：横移单独用 90ms 按住（40ms 在 60fps 实战里多次只触发转向/丢输入，且操作层曾「自动反向」
 # 把狗送进落块列）；横移失败不再反向补键，交给策略拉黑该方向并换路。
+# 0.3.11 H15：向下挖必须 Down 与 J 同时按住（旧版 FIFO 先 Down 40ms 松开再 J，
+# 实测 dog 在 (4,3) 连续 dig_down 8s 没打碎正下方 R 块，最后能量耗尽；横向 turn+J 恰好能生效）。
+HOUNDS_DIG_HOLD_S = 0.075
 HOUNDS_TAP_TIME_S = 0.04
 HOUNDS_MOVE_TAP_S = 0.09
 HOUNDS_DIG_RETRY_S = 0.11
@@ -580,9 +583,14 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 'dig_right': ('right', (r, c + 1)),
                 'dig_up': ('up', (r - 1, c)),
             }[kind]
-            # 异步 FIFO 顺序发送：先按住方向转朝向/锁定目标，再按攻击键（绝不阻塞取帧）
-            self._tap_dir_async(direction, HOUNDS_TAP_TIME_S)
-            self.driver.tap_async(attack_key, HOUNDS_TAP_TIME_S)
+            # 0.3.11 H15：组合键（方向键按住 + 攻击键 J）异步发送，避免 Down 先松开导致 J 作用到旧朝向
+            dir_key = self.key_map().get(direction)
+            combo = getattr(self.driver, 'tap_combo_async', None)
+            if callable(combo) and dir_key:
+                combo(dir_key, attack_key, HOUNDS_DIG_HOLD_S)
+            else:
+                self._tap_dir_async(direction, HOUNDS_TAP_TIME_S)
+                self.driver.tap_async(attack_key, HOUNDS_TAP_TIME_S)
             tr, tc = target
             cell_type = int(HoundCell.HARD)
             if 0 <= tr < state.rows and 0 <= tc < state.cols:

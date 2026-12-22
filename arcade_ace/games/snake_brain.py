@@ -763,7 +763,10 @@ class SnakeBrain:
                 # （12-22 13:09 局 (1,8) 朝上吃贴顶墙 POWER (0,8)，旧口径 run=1 且 next 出界→-600，
                 # 目标又被该 POWER 拉住 → 在顶墙附近绕圈 10s 后被敌蛇逼死）。只有吃后无出口的墙角
                 # 或下一格是己身（吃后尾不腾）才保持重罚。
-                if eat and (next_is_body or (cell == int(Cell.POWER) and open_exits >= 1)):
+                # S36：把 S34 的「贴墙道具可吃」从只认 POWER 推广到所有可吃格（FOOD/POWER）：
+                # 候选格本身可吃、且到达后至少有一个侧向出口 → 吃它不会立刻死；顶部/右侧贴墙
+                # 金豆以前因 cell!=POWER 仍被 -600 一票否决，目标 (14,28) 在墙边被吊了 15s。
+                if eat and (open_exits >= 1 or next_is_body):
                     score -= 3.0
                 else:
                     score -= 600.0
@@ -776,11 +779,10 @@ class SnakeBrain:
             #      12-19 21:11 局：蛇沿第 0 行一路吃金钻，每格都只扣了 1.8，brain 一直选直行 →
             #      贴到最后一格才急转，按键晚到 1 格就撞右墙。这里直接一票否决式扣分。
             if d == cur_dir and lookahead_blocked(state, d, 2):
-                # S34：贴墙升级道具（如顶墙 POWER (0,8)）再直行 1 格是墙、但吃后左右有出口时，
-                # 不按「2 格内撞墙」-60 罚——否则 (1,8) 朝上永远被 -60 逼着绕开魔豆转圈；
-                # 只有普通 FOOD 仍保留 S25 的贴墙死亡陷阱口径。
-                wall_power_entry = (eat and cell == int(Cell.POWER) and run <= 1 and open_exits >= 1)
-                if not wall_power_entry:
+                # S34/S36：贴墙可吃格（FOOD 或 POWER，如顶墙/右墙金豆）再直行 1 格是墙、但吃后
+                # 左右有出口时，不按「2 格内撞墙」-60 罚；否则目标会被 -60 逼着在墙边绕圈。
+                wall_item_entry = (eat and run <= 1 and open_exits >= 1)
+                if not wall_item_entry:
                     score -= 60.0
 
             # 2.9) 0.3.9 S18：晚一格转向陷阱 —— 直行安全时，若「直行 1 格后再转」会拐进 space < 身长的口袋，

@@ -119,16 +119,16 @@ class TestMach25M37HazardCarry(unittest.TestCase):
 class TestMach25SteerConstants(unittest.TestCase):
 
     def test_hold_constants(self) -> None:
-        # 0.3.10 M38-beta：60fps 录屏逐帧实测（250KM/H 按 0.28s 冲到最外道）；上限压到 0.22s、tau 0.28s
+        # 0.3.11 M39：350~470KM/H 实测旧 0.14s 压不出位移 → 上限 0.70、容差 0.22、冷却 0.20、重按 0.06
         self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.10)
-        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.22)
-        self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.28)
+        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.70)
+        self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.22)
         self.assertAlmostEqual(palette.MACH25_STEER_COAST_TAU_S, 0.28)
-        self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.30)
+        self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.20)
         self.assertAlmostEqual(palette.MACH25_STEER_REVERSE_LOCK_S, 0.22)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)
-        # 0.3.9 M18：贴边保护只拦最外侧车道外半区
-        self.assertAlmostEqual(palette.MACH25_STEER_EDGE_MARGIN, 0.45)
+        # 0.3.11 M39：贴边余量 0.45→0.20，lane=-1.62 仍允许左打到 -2 道中心
+        self.assertAlmostEqual(palette.MACH25_STEER_EDGE_MARGIN, 0.20)
 
     def test_m17_cone_color_and_fill_constants(self) -> None:
         self.assertAlmostEqual(palette.MACH25_CONE_MIN_FILL, 0.35)

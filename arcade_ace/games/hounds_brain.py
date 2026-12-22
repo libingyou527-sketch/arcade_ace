@@ -483,13 +483,35 @@ class HoundsBrain:
         self._invincible.add(pos)
         self._invincible_at[pos] = time.monotonic()
 
+    @staticmethod
+    def _same_color_group_size(state: HoundsState, r: int, c: int, cell: int) -> int:
+        """4 连通同色普通方块群大小（含自身）；非普通软块返回 1。"""
+        cell = int(cell)
+        if not is_soft(cell):
+            return 1
+        rows, cols, grid = state.rows, state.cols, state.grid
+        seen = {(r, c)}
+        stack = [(r, c)]
+        while stack:
+            cr, cc = stack.pop()
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) not in seen and int(grid[nr][nc]) == cell:
+                    seen.add((nr, nc))
+                    stack.append((nr, nc))
+        return len(seen)
+
     def _dig_cost(self, state: HoundsState, pos: tuple[int, int], cell: int) -> float:
         """破坏该格需要的攻击次数；0 = 不可破坏/不可通行。"""
         cell = int(cell)
         if self._is_invincible(pos):
             return 0.0
         if is_soft(cell):
-            return 1.0
+            # 0.3.11 H15：官方机制「同色相连的普通方块一次消除」（吃一块，4 连通同色整群一起消失）。
+            # 旧版每块都按 1 次计，看不到大连消群；现在按连通群规模给折扣（最多 5 块折到 0.3），
+            # 让规划优先吃大连消块（开洞/拆悬块支撑更快）；实际按键仍只按 1 下。
+            group = self._same_color_group_size(state, pos[0], pos[1], cell)
+            return max(0.3, 1.0 - 0.15 * min(4, max(0, group - 1)))
         if cell == int(HoundCell.SPARTAN):
             if pos in self._exhausted:
                 return 0.0

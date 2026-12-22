@@ -146,11 +146,47 @@ class InputDriver:
                 continue
             if item is None or self._tap_stop.is_set():
                 break
+            # 0.3.11：组合键（先按住方向键，再在按住期间点按攻击键）——噬魂犬向下挖必须
+            # Down+J 同时按住；旧 FIFO 顺序「Down 40ms 松开后再 J」会变成朝原面向横挖/空挥。
+            if isinstance(item, tuple) and len(item) == 4 and item[0] == 'combo':
+                _, hold_key, tap_key, press_time = item
+                self._combo_blocking(str(hold_key), str(tap_key), float(press_time))
+                continue
             key, press_time = item
             try:
                 press_key_sustained(self.ctx.controller, key, press_time)
             except Exception:
                 log.error('异步点按按键 %r 失败', key, exc_info=True)
+
+    def _combo_blocking(self, hold_key: str, tap_key: str, press_time: float) -> None:
+        ctrl = self.ctx.controller
+        hold = max(0.03, float(press_time))
+        held_ok = False
+        try:
+            ctrl.btn_press(hold_key)
+            held_ok = True
+            press_key_sustained(ctrl, tap_key, hold)
+        except Exception:
+            log.error('异步组合键 %r+%r 失败', hold_key, tap_key, exc_info=True)
+        finally:
+            if held_ok:
+                try:
+                    ctrl.btn_release(hold_key)
+                except Exception:
+                    log.error('松开组合键 %r 失败', hold_key, exc_info=True)
+
+    def tap_combo_async(self, hold_key: str | None, tap_key: str | None,
+                        press_time: float = 0.06) -> None:
+        """异步组合键：后台线程先按住 hold_key，再按住并点按 tap_key，最后松开 hold_key。"""
+        if not hold_key or not tap_key or self._closed:
+            return
+        self._tap_queue.put(('combo', hold_key, tap_key, float(press_time)))
+        th = self._tap_thread
+        if th is None or not th.is_alive():
+            self._tap_stop.clear()
+            th = threading.Thread(target=self._tap_worker, name='arcade-ace-tap', daemon=True)
+            self._tap_thread = th
+            th.start()
 
     def tap_async(self, key: str | None, press_time: float = DEFAULT_TAP_PRESS_TIME) -> None:
         """异步点按：立即返回，由后台线程按 FIFO 顺序按住 press_time 后松开（用于高频转向）。"""

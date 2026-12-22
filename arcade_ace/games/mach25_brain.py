@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 PROFILES: tuple[str, ...] = ('high_score', 'pacifist', 'first_crash', 'invincible_hunt', 'survive')
@@ -118,21 +119,28 @@ def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool
 
 
 def tap_hold_bounds(dist_lanes: float, speed_ratio: float = 1.0) -> tuple[float, float]:
-    """0.3.10 M38-beta：按键时长 ↔ 横向位移经验模型，返回本次最短/最长按住秒数。
+    """0.3.11 M39：按键时长 ↔ 横向位移模型（按 12-22 14:33/14:34 两局 18fps 实跑重标）。
 
-    用 12-22 13:49 局 60fps 录屏逐帧实测车锚（250 KM/H）标定：
-      起点 200.06s 按右，200.33s 松开（0.28s）后车锚 x=0.500→0.705（约 2 道，贴右沿被钳住）；
-      按下前 ~0.05s 为输入/起步延迟，按住阶段近似匀加速，松手后以 τ≈0.13s 继续滑行。
-      拟合 1 道总位移（含滑行）对应按住 ≈0.145s；0.5 道 ≈0.115s；2 道 ≈0.20s。
-    所以不再固定 0.20~0.30s：按目标距离给中心值，速度越快按得越短，下限防「按了没反应」，
-    上限防「按过头跨 2~3 道」。闭环见 `_apply_steer/_poll_steer`；本函数只给时长护栏。
+    旧 M38 用 60fps 录屏拟合出「1 道≈0.145s」，再除以速度比 → 350~470KM/H 只给 0.10~0.15s 上限；
+    新两局校准实测：250KM/H 按 0.19~0.22s 总位移约 0.9~1.0 道；349KM/H 按 0.14~0.17s 位移
+    0.0~0.13 道；398~472KM/H 按 0.14~0.16s 位移 0.0~0.06 道（车停在道间 -1.62，被 -1.26 的锥擦中）。
+    即：高速段旧公式按得太短，且输入有约 0.08s 死区；横向加速度随速度比平方衰减。
+    模型：dead=0.08s，松手后惯性 τ=0.28s，加速度 A=24.5/ratio²；解 0.5*A*x² + A*τ*x = d（x=T-dead）。
+      250KM/H 1 道 → ~0.20s；350KM/H → ~0.24s；400KM/H → ~0.30s；470KM/H → ~0.41s。
+    返回 (hold_s, max_s)：hold_s 是按预测该按到的时长（到位即可提前松），max_s 是超时兜底。
     """
-    d = max(0.25, float(abs(dist_lanes)))
-    sr = max(0.80, min(1.45, float(speed_ratio or 1.0)))
-    center = (0.090 + 0.055 * d) / sr
-    center = max(0.075, min(0.205, center))
-    min_hold = max(0.045, center - 0.025)
-    max_hold = min(0.245, max(min_hold + 0.035, center + 0.045))
+    d = max(0.25, min(2.5, float(abs(dist_lanes))))
+    sr = max(0.90, min(1.90, float(speed_ratio or 1.0)))
+    dead = 0.08
+    tau = 0.28
+    acc = 24.5 / (sr * sr)
+    # 0.5*acc*x^2 + acc*tau*x - d = 0
+    b = acc * tau
+    x = (-b + math.sqrt(b * b + 2.0 * acc * d)) / acc
+    center = dead + max(0.02, x)
+    center = max(0.12, min(0.62, center))
+    min_hold = max(0.10, center - 0.03)
+    max_hold = min(0.70, max(min_hold + 0.06, center * 1.25 + 0.05))
     return round(min_hold, 3), round(max_hold, 3)
 
 

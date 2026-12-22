@@ -348,16 +348,19 @@ class TestMach25M34StepTarget(unittest.TestCase):
 
 class TestMach25M38Beta(unittest.TestCase):
 
-    def test_tap_hold_bounds_shorter_at_higher_speed_and_longer_distance(self) -> None:
+    def test_tap_hold_bounds_longer_at_higher_speed_and_distance(self) -> None:
+        # 0.3.11 M39：实跑数据 350~470KM/H 按 0.14s 几乎不动 → 高速必须按得更久，不再除以速度比
         mn1, mx1 = tap_hold_bounds(1.0, 1.0)
-        mn2, mx2 = tap_hold_bounds(1.0, 1.25)
+        mn2, mx2 = tap_hold_bounds(1.0, 1.45)
         mn3, mx3 = tap_hold_bounds(2.0, 1.0)
         self.assertGreaterEqual(mn1, 0.10)
-        self.assertLessEqual(mx1, 0.22)
-        self.assertLess(mn2, mn1)
+        self.assertLessEqual(mx1, 0.70)
+        self.assertGreater(mn2, mn1)
+        self.assertGreater(mx2, mx1)
         self.assertGreater(mn3, mn1)
-        self.assertLessEqual(mx3, 0.245)
+        self.assertLessEqual(mx3, 0.70)
         self.assertTrue(mn1 < mx1 and mn3 < mx3)
+        self.assertGreaterEqual(tap_hold_bounds(1.0, 1.45)[0], 0.25)
 
     def test_plan_lane_twin_cones_center_free(self) -> None:
         b = Mach25Brain('high_score', m3_enabled=True)

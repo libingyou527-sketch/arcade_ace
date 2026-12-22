@@ -338,11 +338,17 @@ class HoundsVision:
             best_sc = -1.0
             best_idx = -1
             for sc, idx in dog_cands:
+                c_row, c_col = idx // self.cols, idx % self.cols
                 if last is None:
                     adj = 9
                 else:
-                    adj = abs(idx // self.cols - last[0]) + abs(idx % self.cols - last[1])
+                    adj = abs(c_row - last[0]) + abs(c_col - last[1])
                 sc2 = sc + (palette.HOUNDS_DOG_JUMP_BONUS if adj <= 1 else 0.0)
+                # 0.3.11 H15：同列粘滞。狗转头/下挖动画时白身+红耳会跨到相邻列，旧评分只看
+                # wf+2*rf 让狗位在 (4,3)/(4,4) 间逐帧跳；策略于是 drop/dig_down 交替，既不落也不挖。
+                # 贴边/悬空站在两列边界时尤其致命（一列下方空、邻列下方是块）。
+                if last is not None and c_col == last[1] and abs(c_row - last[0]) <= 1:
+                    sc2 += 0.18
                 if sc2 > best_sc:
                     best_sc, best_idx = sc2, idx
             cand_pos = (best_idx // self.cols, best_idx % self.cols)

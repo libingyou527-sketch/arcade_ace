@@ -71,15 +71,13 @@ class TestSnakeBrain(unittest.TestCase):
         action = SnakeBrain('balanced').decide(state)
         self.assertNotEqual(action.turn_to, int(Dir.LEFT))
 
-    def test_turns_before_wall_with_two_cell_lookahead(self) -> None:
-        # 复现 12-19 21:11 局：蛇沿第 0 行向右贴顶墙，下一格 (0,28) 还是金钻（直行诱惑 +8），
-        # 但再往前就是右墙 → 2 格前瞻重罚必须压过金钻诱惑，提前拐弯（不能直行/反向）
-        state = make_state(25, 29, [(0, 27), (0, 26), (0, 25)], Dir.RIGHT,
-                           extra={(0, 28): int(Cell.FOOD)})
+    def test_enters_wall_adjacent_food_when_side_exit_exists(self) -> None:
+        # S36（12-22 14:29 局）：目标 (14,28) 是右墙边最后 1 列的金豆，蛇在 (14,27) 朝右。
+        # 旧口径只给 POWER 豁免、对 FOOD 仍按 run<=1 -600 + 直行前瞻 -60 → 在墙边绕 15s 不敢吃。
+        state = make_state(25, 29, [(14, 27), (14, 26), (14, 25), (15, 25), (15, 26), (15, 27)],
+                           Dir.RIGHT, extra={(14, 28): int(Cell.FOOD)})
         action = SnakeBrain('balanced').decide(state)
-        self.assertIsNotNone(action.turn_to)
-        self.assertNotEqual(action.turn_to, int(Dir.RIGHT))
-        self.assertNotEqual(action.turn_to, int(Dir.LEFT))
+        self.assertIn(action.turn_to, (None, int(Dir.RIGHT)))
         self.assertFalse(action.boost)
 
     def test_no_head_returns_none(self) -> None:
@@ -425,9 +423,11 @@ class TestLateTurnTrapGuard(unittest.TestCase):
         self.assertNotEqual(action.turn_to, int(Dir.UP))
 
     def test_s25_wall_trapped_food_not_chosen(self) -> None:
-        # 0.3.9 S25 回归：20:29 局 19.95s lead 态（头 (8,1) 朝上，魔豆贴左墙 (8,0)）：进去后下一格出界，必须直行，不得选 LEFT。
+        # 0.3.9 S25 回归（0.3.11 S36 修正场景）：头 (8,1) 朝上，魔豆贴左墙 (8,0)，且其上下都是 SOLID
+        # → 进去后三条出路全封死（真陷阱），必须直行，不得选 LEFT。若上下有出口则 S36 改为允许进入吃。
         body = [(8, 1), (9, 1), (9, 2), (10, 2), (10, 1), (10, 0)]
-        state = make_state(25, 25, body, Dir.UP, extra={(8, 0): int(Cell.FOOD)})
+        state = make_state(25, 25, body, Dir.UP,
+                           extra={(8, 0): int(Cell.FOOD), (7, 0): int(Cell.SOLID), (9, 0): int(Cell.SOLID)})
         action = SnakeBrain('high_score').decide(state)
         self.assertNotEqual(action.turn_to, int(Dir.LEFT))
 

@@ -656,5 +656,24 @@ class TestHoundsH14InvincibleTTL(unittest.TestCase):
         self.assertGreater(b._dig_cost(st, (5, 3), int(__import__('arcade_ace.games.hounds_brain', fromlist=['HoundCell']).HoundCell.BLOCK_BLUE)), 0.0)
 
 
+class TestHoundsH15SameColorGroup(unittest.TestCase):
+
+    def test_same_color_component_discount(self) -> None:
+        from arcade_ace.games.hounds_brain import HoundCell
+        g = blank()
+        g[4][3] = 'D'
+        # 5 个连通蓝块：中心 (5,3)，右 (5,4)、下 (6,3)、左 (5,2)、上 (4,3) 是狗不算块
+        g[5][3] = 'B'; g[5][4] = 'B'; g[5][2] = 'B'; g[6][3] = 'B'; g[6][4] = 'B'
+        st = make_state(to_rows(g), dog=(4, 3))
+        b = HoundsBrain('safe')
+        blue = int(HoundCell.BLOCK_BLUE)
+        self.assertEqual(b._same_color_group_size(st, 5, 3, blue), 5)
+        self.assertLess(b._dig_cost(st, (5, 3), blue), 0.5)
+        g2 = blank(); g2[4][3] = 'D'; g2[5][3] = 'B'
+        st2 = make_state(to_rows(g2), dog=(4, 3))
+        self.assertEqual(b._same_color_group_size(st2, 5, 3, blue), 1)
+        self.assertAlmostEqual(b._dig_cost(st2, (5, 3), blue), 1.0)
+
+
 if __name__ == '__main__':
     unittest.main()
