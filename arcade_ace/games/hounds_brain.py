@@ -165,6 +165,8 @@ class HoundsBrain:
         self._same_send_count: int = 0
         self._prev_dir: int = 0       # -1 左 / +1 右，用于同分偏好与防抖
         self._last_jump_at: float = -1e9
+        # 0.3.9 H11：屏幕坐标缓存随滚动失效（旧版 _exhausted 永久拉黑同一屏幕格 → 滚屏后新块被当成已挖空）
+        self._last_grid_sig: tuple[tuple[int, ...], ...] | None = None
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -175,6 +177,7 @@ class HoundsBrain:
         if not (0 <= r < rows and 0 <= c < cols):
             return HoundsAction('wait', 'dog_out_of_grid')
         self._last_dog_cell = (r, c)
+        self._maybe_reset_scroll_caches(state)
 
         if self.avoid_laser and state.laser_cols and c in set(state.laser_cols):
             return HoundsAction('crouch', 'laser')
@@ -224,6 +227,11 @@ class HoundsBrain:
             if step is not None:
                 self._remember_lateral(step)
                 return step
+            # 0.3.9 H11：石榴在上方够不到时，打碎它正下方的可挖支撑块，让石榴掉下来（用户手操路径）
+            drop_support = self._plan_drop_support(state)
+            if drop_support is not None:
+                self._remember_lateral(drop_support)
+                return drop_support
             if (energy_critical and r + 1 < rows and is_diggable_once(int(below))
                     and (r + 1, c) not in self._invincible):
                 self._prev_dir = 0
@@ -235,7 +243,7 @@ class HoundsBrain:
             self._remember_lateral(step)
             return step
 
-        # 6) 兜底：抬头吸头顶可挖块（能破才吸） / 限频跳
+        # 6) 兜底：低能量先试着挖开挡路块继续向下探索 / 抬头吸头顶可挖块 / 限频跳
         return self._fallback_action(state, r, c)
 
     # ------------------------------------------------------------ 危险定义
@@ -248,6 +256,33 @@ class HoundsBrain:
     @staticmethod
     def _is_open(cell: int) -> bool:
         return is_walkable(cell) or int(cell) == int(HoundCell.DOG)
+
+    def _walk_in_safe(self, state: HoundsState, r: int, c: int) -> bool:
+        """0.3.9 H11：空格要踏进去前，正上方不能紧贴/隔 1 格有可落块（否则躲避逻辑会立刻把人踢回来）。"""
+        threat = self._overhead_threat(state, r, c)
+        return threat is None or threat[0] >= 2
+
+    def _maybe_reset_scroll_caches(self, state: HoundsState) -> None:
+        """0.3.9 H11：盘面明显滚动（多格同时变化）后，旧屏坐标上的拉黑全部作废。"""
+        sig = tuple(tuple(int(v) for v in row) for row in state.grid)
+        prev = self._last_grid_sig
+        self._last_grid_sig = sig
+        if prev is None or len(prev) != len(sig) or len(prev[0]) != len(sig[0]):
+            return
+        diff = 0
+        for row_a, row_b in zip(prev, sig):
+            for a, b in zip(row_a, row_b):
+                if a != b and not (a == int(HoundCell.DOG) and b == int(HoundCell.DOG)):
+                    diff += 1
+                    if diff >= 4:
+                        break
+            if diff >= 4:
+                break
+        if diff >= 4:
+            self._exhausted.clear()
+            self._blocked_layers.clear()
+            self._invincible.clear()
+            self._move_block_until.clear()
 
     def _gap_above(self, grid: list[list[int]], r: int, c: int) -> tuple[int, int]:
         """狗/目标格 (r,c) 与正上方最近实体块之间的空格数；上方全空返回 (-1, EMPTY)。
@@ -404,6 +439,8 @@ class HoundsBrain:
             if is_spike(cell):
                 continue
             if is_walkable(cell):
+                if not self._walk_in_safe(state, r, nc):
+                    continue
                 if self._edge_blocked((r, c), move_name):
                     continue
                 cost = 1.0 + self._cell_penalty(state, r, nc)
@@ -411,6 +448,7 @@ class HoundsBrain:
                     cost += 0.15
                 out.append((r, nc, move_name, cost))
             else:
+                # 0.3.9 H11：从侧面挖块不进入该列，即使块上方有悬块也允许（先拆支撑/清障）
                 cost = self._dig_cost(state, (r, nc), cell)
                 if cost > 0.0:
                     out.append((r, nc, dig_name, cost + self._cell_penalty(state, r, nc)))
@@ -419,7 +457,8 @@ class HoundsBrain:
             if is_spike(cell):
                 return out
             if is_walkable(cell):
-                out.append((r + 1, c, 'drop', 1.0 + self._cell_penalty(state, r + 1, c)))
+                if self._walk_in_safe(state, r + 1, c):
+                    out.append((r + 1, c, 'drop', 1.0 + self._cell_penalty(state, r + 1, c)))
             else:
                 cost = self._dig_cost(state, (r + 1, c), cell)
                 if cost > 0.0:
@@ -504,6 +543,19 @@ class HoundsBrain:
 
     def _fallback_action(self, state: HoundsState, r: int, c: int) -> HoundsAction:
         rows, cols, grid = state.rows, state.cols, state.grid
+        # 0.3.9 H11：没有更深路径时先挖开身边可挖块继续找路（低能量不再原地 stuck_wait）
+        low_energy = state.energy is not None and state.energy <= self.energy_warn_seconds * 2.0
+        if low_energy and r + 1 < rows:
+            cell = int(grid[r + 1][c])
+            if self._dig_cost(state, (r + 1, c), cell) > 0.0:
+                self._prev_dir = 0
+                return HoundsAction('dig_down', 'explore_dig_down')
+        if low_energy:
+            for step, dig_name in ((-1, 'dig_left'), (1, 'dig_right')):
+                nc = c + step
+                if 0 <= nc < cols and self._dig_cost(state, (r, nc), int(grid[r][nc])) > 0.0:
+                    self._prev_dir = step
+                    return HoundsAction(dig_name, 'explore_dig_side')
         if r - 1 >= 0:
             above = int(grid[r - 1][c])
             if self._dig_cost(state, (r - 1, c), above) > 0.0:
@@ -565,11 +617,69 @@ class HoundsBrain:
             if not first or (r, c) == state.dog_pos:
                 continue
             if int(state.grid[r][c]) == int(HoundCell.POMEGRANATE):
+                # 0.3.9 H11：石榴正上方紧贴/隔 1 格有可落块 → 不钻进去（旧版走过去又被 dodge_drop 踢回，左右死循环）
+                if not self._walk_in_safe(state, r, c):
+                    continue
                 if best is None or cost < best[0]:
                     best = (cost, first)
         if best is None:
             return None
         return self._action_for_step(state, best[1])
+
+    def _plan_drop_support(self, state: HoundsState) -> HoundsAction | None:
+        """0.3.9 H11：石榴在上方够不到时，计划去打碎它下方最近的可挖块（支撑块），让石榴掉下来。
+
+        只考虑能站在支撑块四邻（空格/可达格）且该站位不在悬块下的方案；返回走到站位的第一步，
+        已经站在站位时直接 dig_* 支撑块。
+        """
+        rows, cols, grid = state.rows, state.cols, state.grid
+        if state.dog_pos is None:
+            return None
+        dr, dc = state.dog_pos
+        reach = self._reach_map(state)
+        best: tuple[float, str | None, HoundsAction] | None = None
+        for pr in range(rows):
+            for pc in range(cols):
+                if int(grid[pr][pc]) != int(HoundCell.POMEGRANATE):
+                    continue
+                sr = pr + 1
+                if sr >= rows:
+                    continue
+                # 石榴下方可以隔空几格，但只支持正下方最近一块可挖支撑
+                while sr < rows and is_walkable(int(grid[sr][pc])) and int(grid[sr][pc]) != int(HoundCell.POMEGRANATE):
+                    sr += 1
+                if sr >= rows:
+                    continue
+                support_cell = int(grid[sr][pc])
+                if self._dig_cost(state, (sr, pc), support_cell) <= 0.0:
+                    continue
+                for (tr, tc, kind) in ((sr, pc - 1, 'dig_right'), (sr, pc + 1, 'dig_left'), (sr + 1, pc, 'dig_up')):
+                    if not (0 <= tr < rows and 0 <= tc < cols):
+                        continue
+                    if (tr, tc) == (pr, pc):
+                        continue
+                    if (tr, tc) != (dr, dc):
+                        if not self._walk_in_safe(state, tr, tc):
+                            continue
+                        got = reach.get((tr, tc))
+                        if got is None or not got[1]:
+                            continue
+                        cost, first = got
+                        act = self._action_for_step(state, first)
+                        if act is None:
+                            continue
+                        score = cost + 0.1 * abs(sr - dr)
+                        if best is None or score < best[0]:
+                            best = (score, first, act)
+                    else:
+                        # 已经站在支撑块旁边：直接挖
+                        if kind not in ('dig_left', 'dig_right', 'dig_up'):
+                            continue
+                        act = HoundsAction(kind, 'break_fruit_support')
+                        score = 0.1 * abs(sr - dr)
+                        if best is None or score < best[0]:
+                            best = (score, None, act)
+        return best[2] if best is not None else None
 
     # ------------------------------------------------------------ 记账
     def note_action(self, action: HoundsAction) -> None:

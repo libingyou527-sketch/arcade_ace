@@ -177,6 +177,24 @@ class TestMach25ConeTuning(unittest.TestCase):
         self.assertEqual(len(out), 1)
 
 
+    def test_m32_adjacent_cones_not_merged_into_middle_fake_lane(self) -> None:
+        # 0.3.9 M32：19.80s 并排两道真锥（+0.13 与 +1.05，同 y≈0.68）被旧 0.75 容差合并成中间假车道 +0.43，
+        # 保命闪避看不到本车道锥 → 正撞。新容差 0.32 必须保留为两只独立锥。
+        hsv = _hsv()
+        y_px = int(0.68 * H)
+        p = lane_pitch(y_px / H)
+        for lane in (-0.13, -1.05):
+            cx = int(round((0.5 - lane * p) * W))
+            hsv[y_px - 35:y_px + 5, cx - 8:cx + 8] = (158, 210, 160)
+        v = Mach25Vision()
+        out = v._detect_hazards(hsv, H, W, Y_TOP, Y_BOTTOM, 60)
+        self.assertEqual(len(out), 2)
+        lanes = sorted(round(h.lane, 2) for h in out)
+        self.assertAlmostEqual(lanes[0], 0.13, delta=0.08)
+        self.assertAlmostEqual(lanes[1], 1.05, delta=0.08)
+        self.assertGreater(palette.MACH25_SAFETY_LANE_HALF, 0.60)   # M32 0.65：车在 1.16 仍能看见 1.05 锥
+
+
 class TestMach25ItemFilter(unittest.TestCase):
     """M16：道具与尖锥共用近场/车体过滤；静止假道具走独立命名空间，和锥互不干扰。"""
 

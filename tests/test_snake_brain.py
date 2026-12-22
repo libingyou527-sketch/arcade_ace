@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from arcade_ace.games.snake_brain import (Cell, Dir, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
                                           lookahead_blocked, next_cell_blocked, pick_safety_head,
@@ -553,6 +554,57 @@ class TestSnakeS21ShiftAndS22Safety(unittest.TestCase):
         brain2 = SnakeBrain('high_score')
         self.assertFalse(brain2.decide(far).boost)             # 第 1 帧确认
         self.assertTrue(brain2.decide(far).boost)              # 第 2 帧开启
+
+
+class TestSnakeS31Shadow(unittest.TestCase):
+    """0.3.9 S31 shadow：加速建议迟滞（6b）与长度 20+ 尾部可达性（6a）只记录不决策。"""
+
+    def test_boost_shadow_hysteresis_min_hold_and_off(self) -> None:
+        brain = SnakeBrain('balanced')
+        open_st = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT)
+        blocked_st = make_state(20, 20, [(10, 5), (10, 4), (10, 3)], Dir.RIGHT,
+                                extra={(10, 6): int(Cell.SOLID), (10, 7): int(Cell.SOLID),
+                                       (10, 8): int(Cell.SOLID)})
+        with mock.patch('arcade_ace.games.snake_brain.time.monotonic', return_value=100.0):
+            self.assertTrue(brain.decide(open_st).boost_shadow)
+        # 条件消失 0.1s（< 最小保持 0.20s）仍保持建议加速
+        with mock.patch('arcade_ace.games.snake_brain.time.monotonic', return_value=100.1):
+            self.assertTrue(brain.decide(blocked_st).boost_shadow)
+        # 超过最小保持 0.20s → 关闭
+        with mock.patch('arcade_ace.games.snake_brain.time.monotonic', return_value=100.3):
+            self.assertFalse(brain.decide(blocked_st).boost_shadow)
+        # 条件恢复 0.1s（< 最小关闭 0.15s）仍不开启
+        with mock.patch('arcade_ace.games.snake_brain.time.monotonic', return_value=100.4):
+            self.assertFalse(brain.decide(open_st).boost_shadow)
+        # 超过最小关闭 0.15s → 重新开启
+        with mock.patch('arcade_ace.games.snake_brain.time.monotonic', return_value=100.6):
+            self.assertTrue(brain.decide(open_st).boost_shadow)
+
+    def test_tail_shadow_only_for_length_20_plus(self) -> None:
+        body19 = [(15, c) for c in range(24, 5, -1)]     # 19 格
+        self.assertEqual(len(body19), 19)
+        st19 = make_state(30, 30, body19, Dir.RIGHT)
+        act19 = SnakeBrain('balanced').decide(st19)
+        self.assertIsNone(act19.tail_shadow_risk)
+        body20 = [(15, c) for c in range(25, 5, -1)]     # 20 格
+        self.assertEqual(len(body20), 20)
+        st20 = make_state(30, 30, body20, Dir.RIGHT)
+        act20 = SnakeBrain('balanced').decide(st20)
+        self.assertIsInstance(act20.tail_shadow_risk, bool)
+        self.assertFalse(act20.tail_shadow_risk)          # 开阔地尾部可达且空间充足
+
+    def test_reach_tail_helper_detects_unreachable_and_small_area(self) -> None:
+        rows = cols = 5
+        flat = [int(Cell.EMPTY)] * (rows * cols)
+        for r in range(5):
+            for c in range(5):
+                if r in (0, 4) or c in (0, 4):
+                    flat[r * cols + c] = int(Cell.SOLID)
+        flat[2 * cols + 1] = int(Cell.SOLID)
+        nbrs = SnakeBrain()._neighbors(rows, cols)
+        reach, area = SnakeBrain._reach_tail_after_move(flat, rows, cols, nbrs, 2, 2, 0, None)
+        self.assertFalse(reach)
+        self.assertEqual(area, 8)
 
 
 if __name__ == '__main__':

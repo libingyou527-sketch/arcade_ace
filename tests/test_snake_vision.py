@@ -392,25 +392,31 @@ class TestSnakeS30TemporalAndPerf(unittest.TestCase):
         frame = self._base()
         cv2.circle(frame, (int(5.5 * CELL), int(10.5 * CELL)), 9, _FOOD_YELLOW, -1)   # 金豆 (10,5)
         gray = (110, 110, 110)
-        # 靠近金豆的新占格：需连续 2 帧确认（防光晕残留单帧造墙）
-        frame[10 * 32 + 6:11 * 32 - 6, 6 * 32 + 6:7 * 32 - 6] = gray
+        # 0.3.9 S32：靠近金豆的强占格（≥40%，如敌蛇身体）首帧立即 SOLID，不等 2 帧
+        frame[11 * 32 + 4:12 * 32 - 4, 5 * 32 + 4:6 * 32 - 4] = gray
         # 远离金豆的占格：首帧立即 SOLID
         frame[2 * 32 + 6:3 * 32 - 6, 2 * 32 + 6:3 * 32 - 6] = gray
         v = SnakeVision()
         v._last_board = self._board()
         r1 = v.analyze(frame)
         self.assertEqual(r1.labels[2][2], 'SOLID')
-        self.assertEqual(r1.labels[10][6], 'EMPTY')
-        r2 = v.analyze(frame)
-        self.assertEqual(r2.labels[10][6], 'SOLID')
+        self.assertEqual(r1.labels[11][5], 'SOLID')   # S32 强占格首帧立即 SOLID
+        # 弱占格（22%~40%，可能是光晕残留）：纯逻辑层仍要连续 2 帧确认
+        vw = SnakeVision()
+        self.assertFalse(vw._solid_occupied(10, 6, 0.25, 0.25, near_anchor=True))
+        self.assertTrue(vw._solid_occupied(10, 6, 0.25, 0.25, near_anchor=True))
+        # 强占格（≥40%）：即使近金豆也首帧立即成立
+        vs = SnakeVision()
+        self.assertTrue(vs._solid_occupied(10, 6, palette.SNAKE_SOLID_STRONG_FRACTION + 0.02, 0.5,
+                                           near_anchor=True))
         # 消失：连续 2 帧空才释放 SOLID
         clean = self._base()
         cv2.circle(clean, (int(5.5 * CELL), int(10.5 * CELL)), 9, _FOOD_YELLOW, -1)
+        r2 = v.analyze(clean)
+        self.assertEqual(r2.labels[11][5], 'SOLID')
         r3 = v.analyze(clean)
-        self.assertEqual(r3.labels[10][6], 'SOLID')
-        r4 = v.analyze(clean)
-        self.assertEqual(r4.labels[10][6], 'EMPTY')
-        self.assertEqual(r4.labels[2][2], 'EMPTY')
+        self.assertEqual(r3.labels[11][5], 'EMPTY')
+        self.assertEqual(r3.labels[2][2], 'EMPTY')
 
     def test_solid_occupied_glow_ambiguity_never_creates_wall(self) -> None:
         v = SnakeVision()
@@ -418,6 +424,17 @@ class TestSnakeS30TemporalAndPerf(unittest.TestCase):
         self.assertFalse(v._solid_occupied(3, 3, 0.05, 0.60, near_anchor=True))
         v._solid_cells.add((3, 3))
         self.assertTrue(v._solid_occupied(3, 3, 0.05, 0.60, near_anchor=True))
+
+    def test_s31_glow_no_anchor_returns_empty_without_inrange(self) -> None:
+        # 0.3.9 S31-2a：当前帧无食物/道具锚点 → 直接空掩码（不因无锚点漏新食物：新食物已在 food_mask 里）
+        hsv = np.zeros((64, 64, 3), dtype=np.uint8)
+        hsv[10:30, 10:30] = (30, 30, 220)   # 即使整片都是光晕色
+        zeros = np.zeros((64, 64), dtype=np.uint8)
+        v = SnakeVision()
+        out = v._glow_background_cached(hsv, zeros, zeros, 32.0, 32.0)
+        self.assertEqual(int(np.count_nonzero(out)), 0)
+        self.assertEqual(out.shape[:2], hsv.shape[:2])
+        self.assertIsNone(v._glow_near_key)   # near 缓存也未被无谓重建
 
     @staticmethod
     def _board_frame(frame: np.ndarray) -> np.ndarray:

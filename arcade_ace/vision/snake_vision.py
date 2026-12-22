@@ -310,13 +310,13 @@ class SnakeVision:
 
     def _glow_background_cached(self, hsv: MatLike, food_mask: MatLike, power_mask: MatLike,
                                 cell_w: float, cell_h: float) -> MatLike:
-        """S30：光晕掩码 + near 邻域缓存（锚点分布不变时复用膨胀结果；只对 glow 像素做一次 and）。"""
+        """S30：光晕掩码 + near 邻域缓存；0.3.9 S31-2a：无食物/道具锚点直接返回空掩码（当前帧无新锚点，不会漏新食物）。"""
+        anchor = cv2.bitwise_or(food_mask, power_mask)
+        if cv2.countNonZero(anchor) == 0:
+            return np.zeros(hsv.shape[:2], dtype=np.uint8)
         glow = cv2.inRange(hsv, palette.SNAKE_GLOW_HSV[0], palette.SNAKE_GLOW_HSV[1])
         if cv2.countNonZero(glow) == 0:
             return glow
-        anchor = cv2.bitwise_or(food_mask, power_mask)
-        if cv2.countNonZero(anchor) == 0:
-            return np.zeros_like(glow)
         tiny = cv2.resize(anchor, (32, 32), interpolation=cv2.INTER_AREA)
         key = (hsv.shape[0], hsv.shape[1], int(round(cell_w * 100)), int(round(cell_h * 100)),
                tiny.tobytes())
@@ -365,7 +365,9 @@ class SnakeVision:
             self._solid_miss.pop(key, None)
             cnt = self._solid_seen.get(key, 0) + 1
             self._solid_seen[key] = cnt
-            if cnt >= palette.SNAKE_SOLID_CONFIRM_FRAMES or not near_anchor or key in self._solid_cells:
+            if (cnt >= palette.SNAKE_SOLID_CONFIRM_FRAMES or not near_anchor
+                    or key in self._solid_cells
+                    or occ_clean >= palette.SNAKE_SOLID_STRONG_FRACTION):
                 self._solid_cells.add(key)
                 return True
             return False

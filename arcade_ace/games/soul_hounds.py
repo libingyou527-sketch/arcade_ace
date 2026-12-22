@@ -91,6 +91,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._dog_cell_since: float = 0.0
         self._facing: int = int(Facing.NONE)
         self._energy: float | None = None
+        self._energy_at: float = 0.0   # H11：上次 OCR 能量读数的时间（两次 OCR 间按 1 秒/秒外推，避免 3s 读数滞后）
         self._lives: int | None = None
         self._depth: int = 0
         self._score: int = 0
@@ -231,6 +232,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         if self._depth >= HOUNDS_LAYER_DIAG_DEPTH:
             self._diag_layer(screen, grid, now)
 
+        energy_est = self._effective_energy(now)
         state = HoundsState(
             rows=raw.board.rows,
             cols=raw.board.cols,
@@ -238,7 +240,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
             dog_pos=dog,
             dog_facing=self._facing,
             stable=stable,
-            energy=self._energy,
+            energy=energy_est,
             lives=self._lives,
             depth=self._depth,
             laser_cols=raw.laser_cols,
@@ -292,8 +294,17 @@ class SoulHoundsOp(BaseArcadeGameOp):
         if now >= self._next_state_log_at:
             self._next_state_log_at = now + 3.0
             log.info('噬魂犬3：状态 狗=%s 稳定=%s 深度=%s 能量=%s 动作=%s(%s) 网格=%s',
-                     dog, stable, self._depth, self._energy, action.kind, action.reason,
+                     dog, stable, self._depth, self._effective_energy(now), action.kind, action.reason,
                      _grid_brief(raw.grid))
+
+    def _effective_energy(self, now: float) -> float | None:
+        """0.3.9 H11：HUD OCR 每 3s 采一次，两次之间按 1 秒/秒外推（下限 0），让低能量判断不再滞后 2~3 秒。"""
+        if self._energy is None:
+            return None
+        if self._energy_at <= 0:
+            return self._energy
+        elapsed = max(0.0, now - self._energy_at)
+        return max(0.0, float(self._energy) - elapsed)
 
     # ------------------------------------------------------------ H1：非紧急动作的稳定门控
     @staticmethod
@@ -416,7 +427,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
             return
         hud = parse_hounds_hud(words)
         if hud.energy is not None:
-            self._energy = hud.energy
+            self._energy = float(hud.energy)
+            self._energy_at = now if now is not None else time.time()
         if hud.lives is not None:
             new_lives = hud.lives
             if self._lives is not None and new_lives < self._lives:

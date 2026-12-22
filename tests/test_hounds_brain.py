@@ -435,5 +435,94 @@ class TestHoundsM31Misc(unittest.TestCase):
         self.assertEqual(a2.kind, 'wait')
 
 
+class TestHoundsH11ScrollSupportExplore(unittest.TestCase):
+    """0.3.9 H11：滚屏清缓存 / 破支撑让石榴掉落 / 低能量主动挖路。"""
+
+    def test_scroll_resets_exhausted_and_move_blocks(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            'SD.....',
+            'GHHHHHH',
+            'PPPBBBP',
+            'PBPSPBB',
+            'BBPPHBB',
+        ]
+        brain = HoundsBrain('depth')
+        brain.decide(make_state(rows, dog=(4, 1)))
+        brain.note_dig_executed(4, 0, int(HoundCell.SPARTAN))
+        brain._exhausted.add((4, 0))
+        brain._move_block_until[(4, 1, 'move_left')] = 1e18
+        # 滚屏后多格变化（新盘面与旧盘面差异 ≥4 格）→ 旧屏坐标拉黑全部作废
+        scrolled = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            'SD.....',
+            'PSHHHHB',
+            'PBBPR.R',
+            'WPBWP.S',
+            'RSSSRRR',
+        ]
+        brain.decide(make_state(scrolled, dog=(4, 1)))
+        self.assertEqual(brain._exhausted, set())
+        self.assertEqual(brain._move_block_until, {})
+
+    def test_break_support_block_under_fruit_drops_fruit(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '...G...',
+            '..DB...',
+            '..HH...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        brain = HoundsBrain('depth')
+        act = brain.decide(make_state(rows, dog=(4, 2), energy=10.0))
+        self.assertEqual((act.kind, act.reason), ('dig_right', 'break_fruit_support'))
+
+    def test_low_energy_no_path_digs_soft_block_below(self) -> None:
+        rows = [
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HH.DHHH',
+            'HHHBHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+        ]
+        brain = HoundsBrain('depth')
+        act = brain.decide(make_state(rows, dog=(3, 3), energy=5.0))
+        self.assertEqual(act.kind, 'dig_down')
+        self.assertIn(act.reason, ('energy_dig', 'explore_dig_down'))
+
+    def test_walk_in_unsafe_fruit_not_chased_under_hanging_block(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '...P...',
+            '...G...',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        brain = HoundsBrain('depth')
+        # 石榴格 (4,3) 正上方有悬块 P → 不允许直接走进去
+        st = make_state(rows, dog=(4, 2), energy=10.0)
+        self.assertFalse(brain._walk_in_safe(st, 4, 3))
+        act = brain.decide(st)
+        self.assertNotEqual(act.kind, 'move_right')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -72,6 +72,7 @@ HOT_RESEND_S = 0.09            # 紧急/预警时，同一格内允许隔这么�
 # 0.3.8 S4：同 (头, 方向) 最多补发这么多次（真机彩虹态 1.93s 狂发 20 条补发）；另有全局补发频率上限
 HOT_RESEND_MAX = 3
 HOT_RESEND_GLOBAL_S = 0.30     # 两次 hot 补发之间的全局最小间隔
+EMERG_DEDUP_S = 0.10           # 0.3.9 S31-5：同 (格,方向) 紧急补发去重窗口（下一步会撞时不抑制）
 VISION_SAFETY_DEDUP_S = 0.12   # 0.3.7 C7：视觉兜底同一 (头,逃命方向) 去重窗口（100~150ms，窗口外可补发）
 LEAD_PENDING_TTL_S = 1.2       # 0.3.9 S21：提前一格决策的「待生效转向」最长保留时间（超过视为已失效）
 BOOST_REON_COOLDOWN_S = 0.15   # 0.3.9 修复：加速 OFF 后至少隔这么久才允许再 ON（12-21 14:13 局 4.5s 内 J 键 ON/OFF 抖了 10+ 次）
@@ -142,6 +143,20 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._hot_resend_key: tuple[int, int, int] | None = None
         self._hot_resend_count: int = 0
         self._last_hot_resend_at: float = -1e9
+        # 0.3.9 S31-5：紧急转向发送去重/日志区分（同格同向 0.10s 内只发一次；下一步会撞时不抑制）
+        self._last_emerg_key: tuple[int, int, int] | None = None
+        self._last_emerg_at: float = -1e9
+        self._emerg_decide: int = 0
+        self._emerg_resend: int = 0
+        self._emerg_suppressed: int = 0
+        # 0.3.9 S31 shadow 统计（6a 尾部可达性 / 6b 加速建议状态；只记录）
+        self._last_boost_shadow: bool | None = None
+        self._last_tail_shadow_risk: bool | None = None
+        self._shadow_frames: int = 0
+        self._boost_shadow_frames: int = 0
+        self._boost_shadow_mismatch_frames: int = 0
+        self._tail_shadow_frames: int = 0
+        self._tail_shadow_risk_frames: int = 0
         self._stale_frames: int = 0
         self._inv_uncertain_frames: int = 0
         self._blind_frames: int = 0          # 0.3.9 S26：盲帧（raw.head_cell=None）保守沿用帧数（诊断）
@@ -285,6 +300,18 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._last_action_target = None
         self._boost_switches = 0
         self._boost_switched_at = -1e9
+        self._last_emerg_key = None
+        self._last_emerg_at = -1e9
+        self._emerg_decide = 0
+        self._emerg_resend = 0
+        self._emerg_suppressed = 0
+        self._last_boost_shadow = None
+        self._last_tail_shadow_risk = None
+        self._shadow_frames = 0
+        self._boost_shadow_frames = 0
+        self._boost_shadow_mismatch_frames = 0
+        self._tail_shadow_frames = 0
+        self._tail_shadow_risk_frames = 0
         self._cell_samples_slow = []
         self._cell_samples_fast = []
         self._cell_dt_slow = 0.0
@@ -436,7 +463,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             log.info('蛇对蛇：%.1fs 蛇头=%s 朝向=%s 长度=%d 帧率=%.1ffps（取帧 %.0fms / 视觉 %.0fms[分段 %.1f/%.1f/%.1f/%.1f/%.1f/%.1f ×%.2f] / 决策 %.1fms）'
                      ' 格周期=%.0fms(缓%.0f/快%.0f) 视觉=%s 紧急=%d 跨帧=%d 加速开合=%d 同步=%.0f%% 冻结=%d 不确定=%d'
                      ' 拒头=%d(食%d/力%d/固%d) 门控拒=%d 冻结拒=%d 兜底=%d 重同步=%d(拒头%d) 头龄=%.2fs 寻回=%d'
-                     ' 目标=%s %s',
+                     ' 建议加速=%d%%(不一致%d) 尾风险=%d/%d 紧急D%d/R%d/S%d 目标=%s %s',
                      now - self._play_started_at, _fmt_cell(head), DIR_NAMES[state.direction],
                      len(state.player_body), (1000.0 / dt_ms) if dt_ms > 0 else 0.0,
                      self._grab_ms_ema, self._analyze_ms_ema,
@@ -452,6 +479,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
                      self.tracker.rejects, self.tracker.stale_rejects,
                      self._vision_safety_turns, self.tracker.resyncs, self.tracker.rejected_resyncs,
                      self.tracker.head_age(now), self._stall_frames,
+                     int(round(100.0 * self._boost_shadow_frames / self._shadow_frames)) if self._shadow_frames else 0,
+                     self._boost_shadow_mismatch_frames,
+                     self._tail_shadow_risk_frames, self._tail_shadow_frames,
+                     self._emerg_decide, self._emerg_resend, self._emerg_suppressed,
                      _fmt_cell(self._last_action_target) if self._last_action_target is not None else '无',
                      self._ocr_panel.stat())
 
@@ -632,6 +663,21 @@ class SnakeDuelOp(BaseArcadeGameOp):
         dec_ms = (time.monotonic() - t_dec) * 1000.0
         self._decide_ms_ema = dec_ms if self._decide_ms_ema <= 0 else (self._decide_ms_ema * 0.85 + dec_ms * 0.15)
         self._last_action_target = getattr(action, 'target', None)
+        # 0.3.9 S31 shadow：只记录 brain 的建议加速状态 / 长度 20+ 尾部可达风险，不改变决策
+        b_shadow = getattr(action, 'boost_shadow', None)
+        t_risk = getattr(action, 'tail_shadow_risk', None)
+        self._last_boost_shadow = b_shadow
+        self._last_tail_shadow_risk = t_risk
+        if b_shadow is not None:
+            self._shadow_frames += 1
+            if bool(b_shadow):
+                self._boost_shadow_frames += 1
+            if bool(b_shadow) != bool(self._boost_down):
+                self._boost_shadow_mismatch_frames += 1
+        if t_risk is not None:
+            self._tail_shadow_frames += 1
+            if bool(t_risk):
+                self._tail_shadow_risk_frames += 1
         desired = int(action.turn_to) if action.turn_to is not None else cur_dir
 
         # 硬护栏：下一格是墙/障碍/敌蛇/自己身体 → 必须换道（brain 已排除不可入格；这里再兜底一次）
@@ -687,7 +733,29 @@ class SnakeDuelOp(BaseArcadeGameOp):
         if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
             return
 
+        emerg_tag = ''
         if hot:
+            if urgent:
+                ekey = (head_r, head_c, int(desired))
+                next_crash = wall_blocked(plan, cur_dir) if wall_only else next_cell_blocked(plan, cur_dir)
+                if (self._last_emerg_key == ekey
+                        and (now - self._last_emerg_at) < EMERG_DEDUP_S
+                        and not next_crash):
+                    # 0.3.9 S31-5：同格同向 0.10s 内重复的紧急补发抑制；下一步会撞时仍放行（安全兜底）
+                    self._emerg_suppressed += 1
+                    log.info('蛇对蛇：EMERG_SUPPRESSED %.2fs 蛇头(%d,%d) %s→%s（距上次 %.0fms，下一步安全）',
+                             now - self._play_started_at, head_r, head_c,
+                             DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
+                             (now - self._last_emerg_at) * 1000.0)
+                    return
+                if self._last_emerg_key == ekey and same_cell:
+                    self._emerg_resend += 1
+                    emerg_tag = '，EMERG_RESEND'
+                else:
+                    self._emerg_decide += 1
+                    emerg_tag = '，EMERG_DECIDE'
+                self._last_emerg_key = ekey
+                self._last_emerg_at = now
             self._urgent_turns += 1
             if same_cell:
                 self._hot_resend_count += 1
@@ -711,11 +779,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
         else:
             tag = ''
         obs_tag = '' if (obs_r, obs_c) == (head_r, head_c) else f'，观察头({obs_r},{obs_c})'
-        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s%s）',
+        log.info('蛇对蛇：%.2fs 蛇头(%d,%d) %s→%s（长度 %d，相位 %+.2f，%s%s%s%s）',
                  now - self._play_started_at, head_r, head_c,
                  DIR_NAMES[cur_dir].upper(), DIR_NAMES[desired].upper(),
                  len(plan.player_body), phase * 2.0 - 1.0, '加速中' if self._boost_down else '常速',
-                 obs_tag, tag)
+                 obs_tag, tag, emerg_tag)
 
     def _effective_dir(self, obs: tuple[int, int], obs_dir: int, now: float) -> int:
         """0.3.9 S21：当前观察格的有效朝向 = 上一格观察时发出的待生效转向（若已到生效格）否则观测朝向。"""
@@ -1013,6 +1081,14 @@ class SnakeDuelOp(BaseArcadeGameOp):
                         break
                 # 0.3.9 S19：刺球格与食物/道具格都进环缓冲，方便实机逐帧核对位置
                 spike_cells = [[int(r), int(c)] for (r, c) in (raw.spike_cells or [])]
+            # 0.3.9 S32：把蛇头 3 格内的 SOLID 格写进 ring（含敌蛇身体/障碍），死亡复盘可直接对照是否漏墙
+            solid_near: list[list[int]] = []
+            if raw is not None and raw.labels and state.player_body:
+                hr0, hc0 = state.player_body[0]
+                for rr in range(len(raw.labels)):
+                    for cc in range(len(raw.labels[rr])):
+                        if raw.labels[rr][cc] == 'SOLID' and abs(rr - hr0) + abs(cc - hc0) <= 3:
+                            solid_near.append([int(rr), int(cc)])
             age = self.tracker.head_age(now)
             rec = {
                 't': round(now - self._play_started_at, 3),
@@ -1030,6 +1106,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 'food': food_cells,
                 'power': power_cells,
                 'spike': spike_cells,
+                'solid_near': solid_near,
                 'rej_head': list(self._last_rejected_head) if self._last_rejected_head is not None else None,
                 'rej_why': self._last_rejected_reason,
                 'age': round(age, 3),
@@ -1047,6 +1124,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
                     'stalled': bool(self.tracker.stalled(now)),
                 },
                 'boost': bool(self._boost_down),
+                'boost_shadow': self._last_boost_shadow,
+                'tail_risk': self._last_tail_shadow_risk,
                 'cmd': self._last_cmd,
                 'target': list(self._last_action_target) if self._last_action_target is not None else None,
             }

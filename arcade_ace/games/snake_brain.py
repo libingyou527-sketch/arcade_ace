@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from enum import IntEnum
+import time
 
 
 class Cell(IntEnum):
@@ -66,6 +67,11 @@ TARGET_AVOID_CALLS = 50
 # 就给该转向扣上与直接进死口袋同量级的罚分，逼它先直行、下一格再重新决策。
 LATE_TURN_TRAP_BASE_PENALTY = 140.0
 LATE_TURN_TRAP_PER_CELL = 10.0
+# 0.3.9 S31 shadow（只记录不决策）：6a 长度≥20 尾部可达性；6b 加速建议状态迟滞
+TAIL_SHADOW_MIN_LEN = 20
+TAIL_SHADOW_SPACE_FACTOR = 1.5
+SHADOW_BOOST_MIN_ON_S = 0.20
+SHADOW_BOOST_MIN_OFF_S = 0.15
 
 
 @dataclass
@@ -105,6 +111,9 @@ class SnakeAction:
     boost: bool = False
     target: tuple[int, int] | None = None
     reason: str = ''
+    # 0.3.9 S31 shadow：仅记录，不参与决策
+    boost_shadow: bool | None = None
+    tail_shadow_risk: bool | None = None
 
 
 def _in_bounds(rows: int, cols: int, r: int, c: int) -> bool:
@@ -403,6 +412,9 @@ class SnakeBrain:
         self._boost_on: bool = False
         self._boost_want_streak: int = 0
         self._boost_hold_frames: int = 0
+        # 0.3.9 S31-6b shadow 加速建议状态（只记录，不切换实际加速）
+        self._boost_shadow_on: bool = False
+        self._boost_shadow_changed_at: float = -1e9
         # 追球防死盯
         self._decide_calls: int = 0
         self._target_best_dist: int = 10 ** 6
@@ -415,6 +427,8 @@ class SnakeBrain:
         self._boost_on = False
         self._boost_want_streak = 0
         self._boost_hold_frames = 0
+        self._boost_shadow_on = False
+        self._boost_shadow_changed_at = -1e9
         self._decide_calls = 0
         self._target_best_dist = 10 ** 6
         self._target_stall = 0
@@ -481,6 +495,34 @@ class SnakeBrain:
                 seen[nb] = stamp
                 q.append(nb)
         return cnt
+
+    @staticmethod
+    def _reach_tail_after_move(flat: list[int], rows: int, cols: int,
+                               nbrs: tuple[tuple[int, ...], ...], sr: int, sc: int,
+                               tail_idx: int, tail_freed: int | None) -> tuple[bool, int]:
+        """0.3.9 S31-6a shadow：从下一格洪泛，返回 (是否能到达蛇尾格, 可达格数)。"""
+        if not _in_bounds(rows, cols, sr, sc):
+            return False, 0
+        start = sr * cols + sc
+        seen = {start}
+        q = [start]
+        qi = 0
+        solid = int(Cell.SOLID)
+        player = int(Cell.PLAYER)
+        while qi < len(q):
+            idx = q[qi]
+            qi += 1
+            for nb in nbrs[idx]:
+                if nb in seen:
+                    continue
+                cell = flat[nb]
+                if cell == solid:
+                    continue
+                if cell == player and nb != tail_freed:
+                    continue
+                seen.add(nb)
+                q.append(nb)
+        return tail_idx in seen, len(seen)
 
     def _late_turn_trap_penalty(self, flat: list[int], rows: int, cols: int,
                                 nbrs: tuple[tuple[int, ...], ...],
@@ -739,11 +781,49 @@ class SnakeBrain:
                          and best_space >= max(3 * length + 8, 16)
                          and self._boost_ray_clear(state, head, cur_dir, BOOST_RAY_STEPS))
         boost = self._boost_gate(bool(boost), safe_step, state)
+
+        # 0.3.9 S31 shadow（只记录，不参与决策）：
+        # 6b 加速建议状态机：直行安全距离≥3格 且 连续同向≥2格 才建议加速；最小保持 0.20s / 最小关闭 0.15s 防抖。
+        same_dir_run = 1
+        dir_vec = DIR_VEC[cur_dir]
+        body = state.player_body
+        for i in range(len(body) - 1):
+            if (body[i][0] - body[i + 1][0], body[i][1] - body[i + 1][1]) == dir_vec:
+                same_dir_run += 1
+            else:
+                break
+        s_r, s_c = head[0] + dir_vec[0], head[1] + dir_vec[1]
+        run_ahead = self._run_len(flat, rows, cols, s_r, s_c, cur_dir) if _in_bounds(rows, cols, s_r, s_c) else 0
+        shadow_want = (best_dir == cur_dir and not state.invincible
+                       and run_ahead >= 3 and same_dir_run >= 2)
+        now_mono = time.monotonic()
+        if self._boost_shadow_on:
+            if not shadow_want and (now_mono - self._boost_shadow_changed_at) >= SHADOW_BOOST_MIN_ON_S:
+                self._boost_shadow_on = False
+                self._boost_shadow_changed_at = now_mono
+        else:
+            if shadow_want and (now_mono - self._boost_shadow_changed_at) >= SHADOW_BOOST_MIN_OFF_S:
+                self._boost_shadow_on = True
+                self._boost_shadow_changed_at = now_mono
+
+        # 6a 长度≥20 尾部可达性 shadow：候选下一步可达区域是否包含蛇尾、是否 ≥ 长度×1.5；只记录不降权。
+        tail_shadow_risk: bool | None = None
+        if length >= TAIL_SHADOW_MIN_LEN:
+            bd = DIR_VEC[best_dir]
+            br, bc = head[0] + bd[0], head[1] + bd[1]
+            bcell = flat[br * cols + bc] if _in_bounds(rows, cols, br, bc) else int(Cell.SOLID)
+            freed = None if bcell in (int(Cell.FOOD), int(Cell.POWER)) else tail_idx
+            tail_reach, reach_area = self._reach_tail_after_move(
+                flat, rows, cols, nbrs, br, bc, tail_idx, freed)
+            tail_shadow_risk = (not tail_reach) or (reach_area < length * TAIL_SHADOW_SPACE_FACTOR)
+
         return SnakeAction(
             turn_to=None if best_dir == cur_dir else best_dir,
             boost=boost,
             target=target,
             reason='ok',
+            boost_shadow=self._boost_shadow_on,
+            tail_shadow_risk=tail_shadow_risk,
         )
 
     def _boost_gate(self, want: bool, safe_step: bool, state: SnakeState) -> bool:

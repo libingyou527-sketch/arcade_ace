@@ -324,11 +324,14 @@ class Mach25Vision:
             key = (round(x_ratio * 50) / 50.0, round(y_ratio * 50) / 50.0)
             entries.append((key, Hazard(lane=abs_lane, y=y_ratio, kind='cone')))
         hazards = self._drop_static(entries)
-        # 同车道近距离合并（保留更近的一个）
+        # 0.3.9 M32：同车道近距离合并（保留更近的一个）。旧版沿用 0.75 车道容差，把并排两锥合并成
+# 中间假车道，导致本车道锥消失；改用独立 0.32 容差，只合并同一锥的重复斑块。
         hazards.sort(key=lambda z: -z.y)
+        merge_lane = float(getattr(palette, 'MACH25_HAZARD_MERGE_LANE_TOL', 0.32))
+        merge_y = float(getattr(palette, 'MACH25_HAZARD_MERGE_Y_TOL', 0.04))
         merged: list[Hazard] = []
         for hz in hazards:
-            if any(abs(hz.lane - m.lane) < palette.MACH25_HAZARD_LANE_TOLERANCE and abs(hz.y - m.y) < 0.06 for m in merged):
+            if any(abs(hz.lane - m.lane) < merge_lane and abs(hz.y - m.y) < merge_y for m in merged):
                 continue
             merged.append(hz)
         return merged
