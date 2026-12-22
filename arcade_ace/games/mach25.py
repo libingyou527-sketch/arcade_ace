@@ -105,8 +105,8 @@ from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
 from .mach25_brain import (ROAD_CENTER_MAX, ROAD_CENTER_MIN, ROAD_LANE_MAX, ROAD_LANE_MIN, Mach25Action, Mach25Brain, Mach25State,
-                           ocr_defer_for_steer, steer_arrived_predictive, steer_edge_blocked,
-                           steer_release_reason, steer_should_extend, steer_step_target,
+                           anchor_lost_expired, ocr_defer_for_steer, steer_arrived_predictive, steer_edge_blocked,
+                           steer_motion_against, steer_release_reason, steer_should_extend, steer_step_target,
                            steer_wall_overshoot, tap_hold_bounds)
 from .score_parse import extract_round_score_from_words
 
@@ -189,6 +189,13 @@ class Mach25Op(BaseArcadeGameOp):
         self._steer_start_car_x: float = 0.0
         self._steer_warned: bool = False
         self._last_anchor_ok: bool = False        # 0.3.9 M19：最近一帧车锚是否有效（闭环松手定时器读）
+        self._anchor_lost_since: float | None = None  # 0.3.17 M48：连续丢锚起点（主循环每帧更新）
+        self._last_release_against: bool = False  # 0.3.17 M47：最近松手时是否处于反向滑行
+        self._steer_against_logged: bool = False  # 0.3.17 M46：本次按住已记录「反向滑行不延长」
+        self._m47_last_log_mono: float = -1e9
+        self._m49_shadow: Mach25Action | None = None
+        self._m49_last_key: tuple | None = None
+        self._m49_last_log_mono: float = -1e9
         # 0.3.9 M20：本局诊断环形缓冲（每帧车道/车锚/全部锥/道具/动作），结束时落盘 mach25_ring_*.json
         self._ring: list[dict] = []
         self._ring_dumped: bool = False
@@ -335,6 +342,7 @@ class Mach25Op(BaseArcadeGameOp):
             frame_id=raw.frame_id,
             speed=self._speed_est,
             clocks_collected=self._clocks_collected,
+            lane_vel=self._lane_vel,
         )
         # 0.3.10 M38-beta：先跑防守选道（提前一格、比较纵向剩余时间/横移时间/走廊），
         # 无威胁时才交给 value DP 决定吃道具/远目标；不再使用旧 safety_dodge 的贴脸覆盖。
@@ -365,6 +373,10 @@ class Mach25Op(BaseArcadeGameOp):
             and Mach25Brain.threat_at(int(round(clamp(self._lane, self._steer_lo, self._steer_hi))), raw.hazards) >= 0.55)
         self._poll_steer(raw)                 # 先看正在按住的方向是否到位/超时 → 松手
         self._apply_steer(action.steer, raw, target_lane=action.target_lane, urgent=urgent)
+        # 0.3.17 M49：轨迹选道只做 shadow 日志/ring，不接入控制（先收集 1~2 局数据再决定）
+        self._m49_shadow = (self.brain.trajectory_recommend(state, y_rate=self._hazard_y_rate)
+                            if self._m3_enabled and not invincible else None)
+        self._log_m49_shadow(action, self._m49_shadow, now)
         self._diagnose(screen, raw, action, now, invincible)
         self._record_ring(raw, action, now, invincible)
 
@@ -625,6 +637,27 @@ class Mach25Op(BaseArcadeGameOp):
         return Mach25Brain.switch_path_safe(self._lane, target, list(raw.hazards))
 
     # ------------------------------------------------------------ 诊断
+    def _log_m49_shadow(self, action: Mach25Action, shadow: Mach25Action | None, now: float) -> None:
+        """0.3.17 M49：仅记录轨迹采样「建议」，不实际执行；推荐与当前计划不同才打日志（防刷屏）。"""
+        if shadow is None:
+            return
+        a_t = None if action.target_lane is None else round(float(action.target_lane), 2)
+        s_t = None if shadow.target_lane is None else round(float(shadow.target_lane), 2)
+        diff = (int(shadow.steer) != int(action.steer)
+                or str(shadow.reason) == 'm49_no_safe'
+                or (str(shadow.reason) == 'm49_shadow' and s_t != a_t))
+        key = (int(action.steer), a_t, int(shadow.steer), s_t, str(shadow.reason))
+        if not diff:
+            return
+        if key == self._m49_last_key and now - self._m49_last_log_mono < 0.6:
+            return
+        self._m49_last_key = key
+        self._m49_last_log_mono = now
+        log.info('25马赫：M49_SHADOW 当前=%s(%+d→%s) 推荐=%s(%+d→%s) 车道=%.2f 横速=%+.2f 锥速=%.2f/s',
+                 action.reason, int(action.steer), a_t,
+                 shadow.reason, int(shadow.steer), s_t,
+                 self._lane, self._lane_vel, self._hazard_y_rate)
+
     def _diagnose(self, screen: Any, raw: Any, action: Any, now: float, invincible: bool) -> None:
         """可观测性：首帧存图 + 每 2s 一条状态 + 动作变化即时打日志 + 长时间无锥告警。"""
         if not self._debug_saved:
@@ -697,6 +730,10 @@ class Mach25Op(BaseArcadeGameOp):
                 'grab_ms': round(self._last_grab_ms, 1),
                 'vision_ms': round(self._last_vision_ms, 1),
                 'y_rate': round(self._hazard_y_rate, 2),
+                'm49': (None if self._m49_shadow is None else
+                        [int(self._m49_shadow.steer), str(self._m49_shadow.reason),
+                         None if self._m49_shadow.target_lane is None
+                         else round(float(self._m49_shadow.target_lane), 2)]),
             }
             self._ring.append(rec)
             cutoff = rec['t'] - _RING_SECONDS
@@ -782,8 +819,11 @@ class Mach25Op(BaseArcadeGameOp):
         anchor_ok = bool(getattr(raw, 'anchor_ok', False))
         self._last_anchor_ok = anchor_ok
         if not anchor_ok:
+            if self._anchor_lost_since is None:
+                self._anchor_lost_since = time.monotonic()
             self._anchor_fallback_frames += 1
             return
+        self._anchor_lost_since = None
         self._anchor_fallback_frames = 0
         raw_measured = lane_from_car_x(float(raw.car_x), float(getattr(raw, 'car_y', 0.0)) or None)
         guard = float(getattr(palette, 'MACH25_LANE_ANCHOR_GUARD', 3.2))
@@ -825,6 +865,10 @@ class Mach25Op(BaseArcadeGameOp):
         max_s = float(getattr(self, '_steer_max_s', palette.MACH25_STEER_HOLD_MAX_S))
         held = time.monotonic() - self._steer_started_mono
         anchor_ok = bool(getattr(raw, 'anchor_ok', False))
+        if anchor_lost_expired(anchor_ok, self._anchor_lost_since, time.monotonic(),
+                               float(palette.MACH25_ANCHOR_LOST_RELEASE_S)):
+            self._release_steer('车锚丢失', raw)
+            return
         tol, tau = self._arrive_params()
         arrived = anchor_ok and steer_arrived_predictive(
             self._lane, self._lane_vel, self._steer_target_lane, self._steer_dir, tol, tau)
@@ -846,17 +890,27 @@ class Mach25Op(BaseArcadeGameOp):
         return (float(palette.MACH25_STEER_ARRIVE_TOL), float(palette.MACH25_STEER_COAST_TAU_S))
 
     def _steer_should_extend(self, anchor_ok: bool, arrived: bool, held: float, max_s: float,
-                             lane: float, target: float, steer_dir: int) -> bool:
-        """0.3.14 M43：按满 MAX 但沿转向方向几乎没位移 → 保持按住继续等（不松手重按）。
+                             lane: float, target: float, steer_dir: int,
+                             lane_vel: float | None = None) -> bool:
+        """0.3.14 M43 / 0.3.17 M46：按满 MAX 但沿转向方向几乎没位移 → 延长；反向滑行绝不延长。
 
         15:59 局 398KM/H：lane1.5→1.6 之间连续 3 次右打 0.28~0.30s 位移 -0.08/-0.07/-0.10，
         松手冷却重按只会每次重新吃 80ms 死区；连续按到车恢复响应为止。总时长上限 max_s+EXTEND。
         """
         ext = float(palette.MACH25_STEER_STALL_EXTEND_S)
+        vel = self._lane_vel if lane_vel is None else float(lane_vel)
+        if steer_motion_against(lane, vel, self._steer_start_lane, steer_dir):
+            if not self._steer_against_logged:
+                self._steer_against_logged = True
+                moved = (float(lane) - float(self._steer_start_lane)) * int(steer_dir)
+                log.info('25马赫：M46 反向滑行不延长 %s（位移%+.2f道，横向速度%+.2f道/秒）',
+                         'right' if steer_dir > 0 else 'left', moved, vel)
+            return False
         ok = steer_should_extend(
             anchor_ok, arrived, held, max_s, lane, target, steer_dir,
             self._steer_start_lane, self._steer_extended,
-            extend_s=ext, progress=float(palette.MACH25_STEER_STALL_PROGRESS))
+            extend_s=ext, progress=float(palette.MACH25_STEER_STALL_PROGRESS),
+            lane_vel=vel)
         if ok and not self._steer_extended:
             self._steer_extended = True
             moved = (float(lane) - float(self._steer_start_lane)) * int(steer_dir)
@@ -872,6 +926,8 @@ class Mach25Op(BaseArcadeGameOp):
             if direction is None:
                 return
             steer_dir = self._steer_dir
+            against = steer_motion_against(self._lane, self._lane_vel,
+                                           self._steer_start_lane, steer_dir)
             self._steer_token += 1          # 作废可能还在排队的定时器
             try:
                 self.release_dir(direction)
@@ -880,6 +936,7 @@ class Mach25Op(BaseArcadeGameOp):
             self._steering = None
             self._steer_dir = 0
             self._last_released_dir = steer_dir
+            self._last_release_against = bool(against)
             self._steer_released_mono = time.monotonic()
             held = self._steer_released_mono - self._steer_started_mono
         self._log_steer_release(direction, held, steer_dir, raw, why=why)
@@ -903,16 +960,25 @@ class Mach25Op(BaseArcadeGameOp):
                 lane = self._lane
                 lane_vel = self._lane_vel
                 anchor_ok = self._last_anchor_ok
-            tol, tau = self._arrive_params()
-            arrived = bool(anchor_ok) and steer_arrived_predictive(
-                lane, lane_vel, target, steer_dir, tol, tau)
-            wall_guard = bool(anchor_ok) and steer_wall_overshoot(
-                lane, lane_vel, steer_dir, self._steer_lo, self._steer_hi, tau, 0.04)
-            why = '贴边防过冲' if wall_guard else steer_release_reason(held, hold_s, max_s, arrived)
-            if (why == '超时' and self._steer_should_extend(
-                    bool(anchor_ok), arrived, held, max_s, lane, target, steer_dir)):
-                why = None
+                start_lane = self._steer_start_lane
+                lost_since = self._anchor_lost_since
+            now_mono = time.monotonic()
+            if anchor_lost_expired(bool(anchor_ok), lost_since, now_mono,
+                                   float(palette.MACH25_ANCHOR_LOST_RELEASE_S)):
+                why = '车锚丢失'
+            else:
+                tol, tau = self._arrive_params()
+                arrived = bool(anchor_ok) and steer_arrived_predictive(
+                    lane, lane_vel, target, steer_dir, tol, tau)
+                wall_guard = bool(anchor_ok) and steer_wall_overshoot(
+                    lane, lane_vel, steer_dir, self._steer_lo, self._steer_hi, tau, 0.04)
+                why = '贴边防过冲' if wall_guard else steer_release_reason(held, hold_s, max_s, arrived)
+                if (why == '超时' and self._steer_should_extend(
+                        bool(anchor_ok), arrived, held, max_s, lane, target, steer_dir,
+                        lane_vel=lane_vel)):
+                    why = None
             if why is not None:
+                against = steer_motion_against(lane, lane_vel, start_lane, steer_dir)
                 with self._steer_lock:
                     if token != self._steer_token or self._steering is None:
                         return
@@ -926,6 +992,7 @@ class Mach25Op(BaseArcadeGameOp):
                     self._steering = None
                     self._steer_dir = 0
                     self._last_released_dir = sdir
+                    self._last_release_against = bool(against)
                     self._steer_released_mono = now_mono
                     self._timer_released = (direction, now_mono - self._steer_started_mono, sdir, why)
                 return
@@ -990,6 +1057,21 @@ class Mach25Op(BaseArcadeGameOp):
                 return
             mono = time.monotonic()
             since_release = mono - self._steer_released_mono
+            if (self._last_released_dir != 0 and steer == -self._last_released_dir
+                    and self._last_release_against
+                    and since_release < float(palette.MACH25_STEER_REVERSE_CANCEL_S)):
+                # 0.3.17 M47：反向滑行刚松手后不立刻反打（锥已贴脸 y≥0.78 的紧急避让仍放行）
+                hz = list(getattr(raw, 'hazards', []) or [])
+                cur_t = max((float(h.y) for h in hz
+                             if abs(float(h.lane) - self._lane)
+                             < float(palette.MACH25_SAFETY_LANE_HALF)), default=0.0)
+                if cur_t < float(palette.MACH25_SAFETY_REVERSE_OVERRIDE_Y):
+                    if mono - self._m47_last_log_mono >= 0.30:
+                        self._m47_last_log_mono = mono
+                        log.info('25马赫：M47_SUPPRESS 反向滑行刚松手 %.0fms 内不立刻反打 %s（实测车道 %.2f 横速 %+.2f）',
+                                 since_release * 1000.0, 'right' if steer > 0 else 'left',
+                                 self._lane, self._lane_vel)
+                    return
             if since_release < float(palette.MACH25_STEER_REPRESS_GAP_S):
                 return  # 0.3.9 M27：松手后留 80ms 空档再按（急闪也一样）—— 同方向 2ms 重按会被游戏丢键
             if (not urgent) and since_release < float(palette.MACH25_STEER_COOLDOWN_S):
@@ -1038,6 +1120,7 @@ class Mach25Op(BaseArcadeGameOp):
             self._steer_start_car_x = float(raw.car_x)
             self._steer_warned = False
             self._steer_extended = False
+            self._steer_against_logged = False
             self._steer_token += 1
             token = self._steer_token
             timer = threading.Timer(0.0, self._timer_release, args=(token,))

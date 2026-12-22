@@ -50,6 +50,9 @@ DODGE_Y = 0.55               # 当前车道锥 y ≥ 这个值 → 变道原因�
 SWITCH_WINDOW_Y = (0.58, 0.90)   # 换道窗口：目标车道在这个 y 带里有锥就不换
 ROW_SMALL_GAP = 0.05         # 两行锥 y 间距 < 这个值 → 来不及横移（step=0）
 ROW_DOUBLE_GAP = 0.16        # 两行锥 y 间距 ≥ 这个值 → 允许一次横移 2 格
+# 0.3.17 M46：反向滑行判定（负位移不是「按键没生效」；位移/横向速度任一明显逆转向即判）
+STEER_AGAINST_PROGRESS = 0.03
+STEER_AGAINST_VEL = 0.5
 
 
 def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -> bool:
@@ -72,25 +75,42 @@ def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -
 
 def steer_arrived_predictive(lane: float, lane_vel: float, target_lane: float, direction: int,
                              tol: float, coast_tau: float) -> bool:
-    """0.3.10 M35：把横向惯性算进松手判定。
+    """0.3.10 M35 / 0.3.17 M46：把横向惯性（含反向滑行）算进松手判定。
 
-    12-22 13:12 局 ring 实证：松手后车还继续横移 0.27s（0.49→0.66 松手后滑到 1.40；另一段
-    1.91 松手后滑到 0.13，跨 1.8 道）。只看当前 lane 会在高速时松太晚 → 过冲/跨道。
-    预测停点 = lane + lane_vel × coast_tau；沿转向方向预测停点进入「目标 ± tol」即松手。
-    lane_vel 方向与目标相反时预测停点更远，会继续按住（用于反向惯性刹车），不会提前松。
+    预测停点 = lane + lane_vel × coast_tau（带符号）。已越过目标直接算到位（单向过冲口径）；
+    尚未到目标时，只有预测停点进入「目标 ± tol」才松手——反向惯性时停点离目标更远，
+    必须继续按住刹车，既不会提前松，也不会在车还在反方向滑时误判到位。
     """
     lane = float(lane)
     target = float(target_lane)
     tau = max(0.0, float(coast_tau))
     vel = float(lane_vel)
-    # 只让「沿转向方向」的速度分量参与提前松手；反向速度仍通过 raw lane 的滞后自然延长按住
+    stop = lane + vel * tau
     if direction > 0:
-        eff = lane + max(0.0, vel) * tau
-    elif direction < 0:
-        eff = lane + min(0.0, vel) * tau
-    else:
-        eff = lane
-    return steer_arrived(eff, target, direction, tol)
+        if lane >= target:
+            return True
+        return stop >= target - float(tol)
+    if direction < 0:
+        if lane <= target:
+            return True
+        return stop <= target + float(tol)
+    return abs(stop - target) <= float(tol)
+
+
+def steer_motion_against(lane: float, lane_vel: float, start_lane: float, steer_dir: int) -> bool:
+    """0.3.17 M46：车是否正在朝转向的反方向移动/滑行。
+
+    12-22 17:07 局 40.569s 左打时 lane 1.23→1.42（moved=-0.19）、横向速度仍向右；
+    旧 M43 只看 moved<0.05 就当成「没生效」延长到 0.32s，反向滑行被拖成过冲。负位移/反向速度
+    必须与「按键没生效」(位移≈0 且速度≈0) 区分开。
+    """
+    d = int(steer_dir)
+    if d == 0:
+        return False
+    moved = (float(lane) - float(start_lane)) * d
+    if moved < -STEER_AGAINST_PROGRESS:
+        return True
+    return float(lane_vel) * d < -STEER_AGAINST_VEL
 
 
 def steer_step_target(lane: float, steer: int, target_lane: float | None, lo: float, hi: float) -> float:
@@ -107,6 +127,13 @@ def steer_step_target(lane: float, steer: int, target_lane: float | None, lo: fl
         if abs(tl - lane_f) < abs(raw - lane_f) - 1e-9:
             return tl
     return raw
+
+
+def anchor_lost_expired(anchor_ok: bool, lost_since: float | None, now: float, limit: float) -> bool:
+    """0.3.17 M48：车锚连续丢失超过 limit 秒 → 应立刻松手（纯函数，便于单测）。"""
+    if anchor_ok or lost_since is None:
+        return False
+    return (float(now) - float(lost_since)) >= max(0.0, float(limit))
 
 
 def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool) -> str | None:
@@ -170,12 +197,15 @@ def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float)
 
 def steer_should_extend(anchor_ok: bool, arrived: bool, held: float, max_s: float,
                         lane: float, target: float, steer_dir: int, start_lane: float,
-                        extended: bool, extend_s: float = 0.32, progress: float = 0.05) -> bool:
-    """0.3.14 M43：按满 MAX 仍沿转向方向几乎没位移 → 保持按住延长（纯函数，便于单测）。"""
+                        extended: bool, extend_s: float = 0.32, progress: float = 0.05,
+                        lane_vel: float = 0.0) -> bool:
+    """0.3.14 M43 / 0.3.17 M46：按满 MAX 且沿转向方向几乎没位移 → 延长按住；反向滑行绝不延长。"""
     if not anchor_ok or arrived:
         return False
     if held >= max_s + extend_s - 1e-6:
         return False
+    if steer_motion_against(lane, lane_vel, start_lane, steer_dir):
+        return False  # M46：负位移/反向速度是反向滑行，不是按键没生效
     moved = (float(lane) - float(start_lane)) * int(steer_dir)
     if moved >= progress:
         return False
@@ -250,6 +280,7 @@ class Mach25State:
     frame_id: int = 0
     speed: float = 1.0                 # 相对车速（加速道具后 >1）
     clocks_collected: int = 0         # 距离触发无敌已吃的时钟数（0/1/2）
+    lane_vel: float = 0.0             # 0.3.17 M46/M49：实测横向速度（道/秒，带符号）
 
 
 @dataclass
@@ -703,6 +734,77 @@ class Mach25Brain:
         if best_dist < 0.15 or best_cost >= stay_cost - 0.35:
             return Mach25Action(0, 'lane_plan_keep', round(max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw)), 2))
         return Mach25Action(1 if best > cur else -1, 'lane_plan', round(best, 2))
+
+    # ------------------------------------------------------------ 0.3.17 M49 轨迹选道（先 shadow）
+    @staticmethod
+    def simulate_lane_path(lane: float, lane_vel: float, steer: int, target: float,
+                           horizon: float = 0.60, dt: float = 0.05) -> list[float]:
+        """M49：按初始横向速度/转向方向粗模拟未来 0.6s 的车道位置（只用于 shadow 对比，不参与控制）。"""
+        x = float(lane)
+        v = float(lane_vel)
+        s = int(steer)
+        xs = [x]
+        steps = max(1, int(round(float(horizon) / float(dt))))
+        for _ in range(steps):
+            if s == 0:
+                a = -v / 0.25          # 松手后惯性衰减
+            elif (float(target) - x) * s <= 0.05:
+                a = -v / 0.18          # 已到目标附近，避免继续加速
+            else:
+                a = s * 18.0           # 朝目标方向加速/反向刹车
+            v += a * float(dt)
+            if s == 0:
+                v = max(-6.0, min(6.0, v))
+            elif v * s > 5.5:
+                v = s * 5.5
+            x += v * float(dt)
+            xs.append(x)
+        return xs
+
+    @staticmethod
+    def trajectory_collides(xs: list[float], hazards: list[Hazard], y_rate: float = 0.35,
+                            dt: float = 0.05) -> bool:
+        """M49：用锥的纵向逼近速率估算撞击时刻，查模拟轨迹是否与任一锥/边墙相撞。"""
+        rate = max(0.14, min(1.2, float(y_rate or 0.35)))
+        max_t = (len(xs) - 1) * float(dt)
+        half = float(SAFETY_LANE_HALF)
+        for h in hazards:
+            hy = float(h.y)
+            if hy < 0.35 or hy > 0.86:
+                continue
+            t_hit = max(0.0, (0.84 - hy) / rate)
+            if t_hit > max_t:
+                continue
+            idx = max(0, min(len(xs) - 1, int(round(t_hit / dt))))
+            if abs(float(xs[idx]) - float(h.lane)) < half:
+                return True
+        for x in xs:
+            if x < ROAD_CENTER_MIN - 0.05 or x > ROAD_CENTER_MAX + 0.05:
+                return True
+        return False
+
+    def trajectory_recommend(self, state: Mach25State, y_rate: float = 0.35) -> Mach25Action | None:
+        """M49 轨迹采样推荐：当前保持/左/右各模拟 0.6s，当前路径安全→keep，否则给安全侧；仅 shadow 日志。"""
+        if self.profile == 'first_crash' or state.invincible or not state.hazards:
+            return None
+        cur = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(state.lane)))
+        keep_xs = self.simulate_lane_path(cur, state.lane_vel, 0, cur)
+        if not self.trajectory_collides(keep_xs, state.hazards, y_rate):
+            return Mach25Action(0, 'm49_shadow_keep', round(cur, 2))
+        safe: list[tuple[float, float, int, float]] = []
+        for s in (-1, 1):
+            target = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX,
+                                              steer_step_target(cur, s, None, ROAD_CENTER_MIN, ROAD_CENTER_MAX)))
+            if abs(target - cur) < 0.08:
+                continue
+            xs = self.simulate_lane_path(cur, state.lane_vel, s, target)
+            if not self.trajectory_collides(xs, state.hazards, y_rate):
+                safe.append((abs(target - cur), abs(target), s, target))
+        if safe:
+            safe.sort()
+            _, _, s, target = safe[0]
+            return Mach25Action(s, 'm49_shadow', round(target, 2))
+        return Mach25Action(0, 'm49_no_safe', round(cur, 2))
 
     # ------------------------------------------------------------ 主决策
     def decide(self, state: Mach25State) -> Mach25Action:

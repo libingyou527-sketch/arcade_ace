@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, ocr_defer_for_steer,
-                                            steer_arrived, steer_arrived_predictive, steer_edge_blocked,
-                                            steer_release_reason, steer_step_target, steer_wall_overshoot,
+from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, anchor_lost_expired,
+                                            ocr_defer_for_steer, steer_arrived, steer_arrived_predictive,
+                                            steer_edge_blocked, steer_motion_against, steer_release_reason,
+                                            steer_should_extend, steer_step_target, steer_wall_overshoot,
                                             tap_hold_bounds)
 
 
@@ -455,6 +456,70 @@ class TestMach25M42M44CenterBoundsAndStall(unittest.TestCase):
         self.assertTrue(steer_should_extend(True, False, 0.30, 0.30, 1.00, 1.28, 1, 0.97, False))
         self.assertFalse(steer_should_extend(True, False, 0.30, 0.30, 1.15, 1.28, 1, 1.00, False))
         self.assertFalse(steer_should_extend(True, False, 0.62, 0.30, 1.00, 1.28, 1, 0.97, False))
+
+
+class TestMach25M46M49(unittest.TestCase):
+    """0.3.17：反向滑行不延长 + 预测停点带符号 + M49 shadow 轨迹建议。"""
+
+    def test_moving_against_detects_negative_progress_and_velocity(self) -> None:
+        # 17:07 局 40.569s：左打 start1.23→1.42（moved=-0.19）且横向速度仍 +6.6
+        self.assertTrue(steer_motion_against(1.42, 6.6, 1.23, -1))
+        self.assertTrue(steer_motion_against(1.23, 6.6, 1.23, -1))
+        # 真·按键没生效：位移≈0 且速度≈0
+        self.assertFalse(steer_motion_against(1.23, 0.0, 1.23, -1))
+        # 顺着转向方向正常移动不误判
+        self.assertFalse(steer_motion_against(1.00, -2.0, 1.23, -1))
+
+    def test_reverse_slide_never_extends_hold(self) -> None:
+        # 旧 M43 对负位移 -0.19 < 0.05 仍延长 0.32s；M46 禁止
+        self.assertFalse(steer_should_extend(True, False, 0.30, 0.30, 1.42, 1.00, -1, 1.23, False,
+                                             lane_vel=6.6))
+        # 位移 0 但反向速度大也不延长
+        self.assertFalse(steer_should_extend(True, False, 0.30, 0.30, 1.23, 1.00, -1, 1.23, False,
+                                             lane_vel=4.0))
+        # 真无响应（位移0且速度0）仍保留原 M43 延长行为
+        self.assertTrue(steer_should_extend(True, False, 0.30, 0.30, 1.00, 1.28, 1, 0.97, False,
+                                            lane_vel=0.0))
+
+    def test_predictive_stop_uses_signed_velocity(self) -> None:
+        # 左打但车还在向右滑 +6.6：预测停点 3.27 远未到位，不能提前松
+        self.assertFalse(steer_arrived_predictive(1.42, 6.6, 1.0, -1, 0.22, 0.28))
+        # 已越过目标（右转 lane1.30 > target1.0 且往回滑）：按单向过冲口径算到位，不继续按右
+        self.assertTrue(steer_arrived_predictive(1.30, -3.0, 1.0, 1, 0.22, 0.28))
+        # 接近目标且反向滑：不能提前松（旧 max(0,vel) 会只看当前 lane）
+        self.assertFalse(steer_arrived_predictive(1.25, 4.0, 1.0, -1, 0.22, 0.28))
+
+    def test_m49_shadow_keep_and_collision_prediction(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 当前道前方近锥 + 向左滑：keep 轨迹会撞，至少不应推荐 keep
+        st = Mach25State(lane=0.44, lane_vel=-1.29, lane_count=5,
+                         hazards=[Hazard(-0.01, 0.58), Hazard(0.97, 0.52), Hazard(0.73, 0.44)])
+        act = b.trajectory_recommend(st, y_rate=1.17)
+        self.assertIsNotNone(act)
+        self.assertTrue(act.reason.startswith('m49_'))
+        self.assertFalse(act.reason == 'm49_shadow_keep')
+        # 前方无锥：keep 安全
+        st_ok = Mach25State(lane=0.0, lane_vel=0.0, lane_count=5, hazards=[Hazard(2.0, 0.40)])
+        act_ok = b.trajectory_recommend(st_ok, y_rate=0.35)
+        self.assertIsNotNone(act_ok)
+        self.assertEqual(act_ok.reason, 'm49_shadow_keep')
+
+    def test_m49_shadow_respects_m45_bounds(self) -> None:
+        from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX, ROAD_CENTER_MIN
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=1.20, lane_vel=1.0, lane_count=5, hazards=[Hazard(1.20, 0.70)])
+        act = b.trajectory_recommend(st, y_rate=1.0)
+        self.assertIsNotNone(act)
+        self.assertIsNotNone(act.target_lane)
+        self.assertGreaterEqual(act.target_lane, ROAD_CENTER_MIN)
+        self.assertLessEqual(act.target_lane, ROAD_CENTER_MAX)
+
+    def test_anchor_lost_release_after_threshold(self) -> None:
+        # 0.3.17 M48：连续丢锚 0.12s 才松手；单帧抖动不松手，恢复锚点立刻解除
+        self.assertFalse(anchor_lost_expired(True, 10.0, 10.5, 0.12))
+        self.assertFalse(anchor_lost_expired(False, None, 10.5, 0.12))
+        self.assertFalse(anchor_lost_expired(False, 10.0, 10.10, 0.12))
+        self.assertTrue(anchor_lost_expired(False, 10.0, 10.13, 0.12))
 
 
 if __name__ == '__main__':

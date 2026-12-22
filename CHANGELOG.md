@@ -2,6 +2,22 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.17（测试版 / beta）
+
+> 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
+
+### 25马赫 M46–M49（自检后分阶段落地：先执行层防反向滑行/锚丢失，M49 轨迹选道先 shadow）
+
+- 证据（17:07 局 `mach25_ring_1797930463401.json` 111 帧）：t=7.41 右打 target1 松手后惯性到 1.42；t=7.74 左打刹车时先 1.23→1.42（moved=-0.19）仍被旧 M43 `moved<0.05` 当成「没生效」延长 0.32s；t=7.98 lane1.24 v=-0.94，t=8.11 已滑到 0.44 v=-5.12，随后右打只在原地刹停（0.44 v -5.12→-1.29），t=8.32 `anchor_ok=False` 撞锥。不是单纯按键时长，是反向惯性/松手模型与锚丢失处理问题。
+- **M46（反向滑行不延长 + 带符号预测停点）**：
+  - 新增 `steer_motion_against(lane, lane_vel, start_lane, steer_dir)`：`(lane-start)*dir < -0.03` 或 `lane_vel*dir < -0.5` 判反向滑行；`steer_should_extend` 明确禁止反向延长，只保留真正「位移≈0 且速度≈0」的无响应延长（旧 M43 保留）。
+  - `steer_arrived_predictive` 改为带符号停点 `lane + lane_vel*tau`：已越过目标仍按单向过冲算到位；未到目标时反向惯性不提前松。保留 M44 高速同向提前松手参数。
+  - 日志 `M46 反向滑行不延长`。
+- **M47（反向滑行松手后短窗不立刻反打）**：`_last_release_against` 记录松手时是否反向滑行；`_apply_steer` 对刚松手 140ms 内的反方向请求打 `M47_SUPPRESS` 日志并跳过，锥贴脸 y≥0.78 的紧急避让仍放行（保留 M21 急闪优先级）。
+- **M48（锚丢失 0.12s 立刻松手）**：`anchor_lost_expired` 纯函数；`_anchor_lost_since` 在主循环记录，`_poll_steer` 与 `_timer_release` 在 anchor_ok 连续丢失≥`MACH25_ANCHOR_LOST_RELEASE_S` 后以 `车锚丢失` 松手，不再按冻结 lane 等到 max_s；保留 M43「无锚不延长」。
+- **M49（轨迹采样选道，先 shadow 不控制）**：新增 `simulate_lane_path` / `trajectory_collides` / `trajectory_recommend`，对保持/左/右各模拟 0.6s（含带符号横向速度 18 道/s² 刹车/加速），用锥纵向逼近速率查碰撞，候选目标夹在 M45 `ROAD_CENTER_MIN/MAX=-1.40/1.28` 内；主循环只记 `M49_SHADOW` 日志与 ring `m49` 字段，不改变实际 action。
+- 回归：`TestMach25M46M49`（反向滑行判定、M43 反向不延长、带符号停点、M48 0.12s 阈值、M49 夹边界）；M42–M45 原测试全部保留通过。
+
 ## v0.3.16（测试版 / beta）
 
 > 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
