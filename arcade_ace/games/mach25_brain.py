@@ -117,6 +117,25 @@ def steer_release_reason(held: float, hold_s: float, max_s: float, arrived: bool
     return None
 
 
+def tap_hold_bounds(dist_lanes: float, speed_ratio: float = 1.0) -> tuple[float, float]:
+    """0.3.10 M38-beta：按键时长 ↔ 横向位移经验模型，返回本次最短/最长按住秒数。
+
+    用 12-22 13:49 局 60fps 录屏逐帧实测车锚（250 KM/H）标定：
+      起点 200.06s 按右，200.33s 松开（0.28s）后车锚 x=0.500→0.705（约 2 道，贴右沿被钳住）；
+      按下前 ~0.05s 为输入/起步延迟，按住阶段近似匀加速，松手后以 τ≈0.13s 继续滑行。
+      拟合 1 道总位移（含滑行）对应按住 ≈0.145s；0.5 道 ≈0.115s；2 道 ≈0.20s。
+    所以不再固定 0.20~0.30s：按目标距离给中心值，速度越快按得越短，下限防「按了没反应」，
+    上限防「按过头跨 2~3 道」。闭环见 `_apply_steer/_poll_steer`；本函数只给时长护栏。
+    """
+    d = max(0.25, float(abs(dist_lanes)))
+    sr = max(0.80, min(1.45, float(speed_ratio or 1.0)))
+    center = (0.090 + 0.055 * d) / sr
+    center = max(0.075, min(0.205, center))
+    min_hold = max(0.045, center - 0.025)
+    max_hold = min(0.245, max(min_hold + 0.035, center + 0.045))
+    return round(min_hold, 3), round(max_hold, 3)
+
+
 def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float) -> bool:
     """0.3.9 M18 贴边保护（重写）：只有车已进入最外侧车道外半区，才禁止继续往外打。
 
@@ -516,6 +535,84 @@ class Mach25Brain:
             return memo[key]
 
         return solve(0, cur)
+
+    # ------------------------------------------------------------ 0.3.10 M38-beta 防守车道规划
+    def plan_lane(self, state: Mach25State, y_rate: float = 0.35) -> Mach25Action | None:
+        """先保命、再谈吃道具的「提前一格」防守选道（返回 None = 当前无威胁，交给 decide 做收益规划）。
+
+        与旧 safety_dodge 的区别：
+        1. 从 y≥0.36 就评估（旧 safety 要 y≥0.55 才触发，250KM/H 只剩 ~0.5s，常常来不及）；
+        2. 同时看「纵向剩余时间 margin」与「横移所需时间」：t_hit=(0.84-y)/y_rate，
+           t_need=0.12+0.12*dist；margin 小的车道重罚，已经来不及变道的锥道直接 100+ 罚分；
+        3. 评估横移走廊：目标车道本身或扫过路径上有近处锥都罚，避免从两道锥中间斜穿/切进邻锥道；
+        4. 只要当前实际车道（浮点 lane）被任何 y∈[0.36,0.84] 的锥覆盖，stay_cost 至少 8 分，
+           即使很远也提前选边（换道是提前动作，不是贴脸闪现）；所有候选都被占才 keep。
+        5. 候选按 (cost, 距离, 靠中) 稳定排序，同一局面不会左右抖动；外侧道加 0.20 分轻微靠中。
+        """
+        if self.profile == 'first_crash' or state.invincible:
+            return None
+        if not state.hazards:
+            return None
+        lo, hi = self.lane_bounds(state.lane_count)
+        cur = float(state.lane)
+        car_y = 0.84
+        half = 0.82
+        rate = max(0.14, min(1.2, float(y_rate or 0.35)))
+        hazards = [h for h in state.hazards if 0.30 <= float(h.y) <= car_y + 0.03]
+        if not hazards:
+            return None
+
+        def lane_cost(cand: float, is_stay: bool) -> float:
+            cost = 0.0
+            dist = abs(float(cand) - cur)
+            need_t = 0.0 if is_stay else 0.12 + 0.12 * dist
+            for h in hazards:
+                hy = float(h.y)
+                if hy < 0.36:
+                    continue
+                if abs(float(h.lane) - float(cand)) < half:
+                    t_hit = max(0.0, car_y - hy) / rate
+                    margin = t_hit - need_t
+                    cost += 8.0
+                    if margin <= 0.0:
+                        cost += 120.0 + 60.0 * (0.15 - margin)
+                    elif margin < 0.50:
+                        cost += 24.0 * (0.50 - margin) / 0.50
+                    elif margin < 1.00:
+                        cost += 3.0 * (1.00 - margin)
+            if not is_stay:
+                x_lo = min(cur, float(cand)) - 0.62
+                x_hi = max(cur, float(cand)) + 0.62
+                for h in hazards:
+                    hy = float(h.y)
+                    if hy < 0.38 or abs(float(h.lane) - float(cand)) >= half:
+                        continue
+                    if x_lo < float(h.lane) < x_hi:
+                        t_hit = max(0.0, car_y - hy) / rate
+                        if t_hit < need_t + 0.12:
+                            cost += 35.0
+                cost += 0.70 * dist + 0.20 * abs(float(cand))
+            return cost
+
+        stay_cost = lane_cost(cur, True)
+        if stay_cost <= 0.0:
+            return None
+        cands = [c for c in range(lo, hi + 1) if abs(float(c) - cur) <= 2.01]
+        if not cands:
+            return None
+        scored: list[tuple[float, float, float, int]] = []
+        for c in cands:
+            # 当前就在该整数道中心附近 → 同一位置不算「换道」
+            if abs(float(c) - cur) < 0.35:
+                cost = stay_cost
+            else:
+                cost = lane_cost(float(c), False)
+            scored.append((cost, abs(float(c) - cur), abs(float(c)), c))
+        scored.sort()
+        best_cost, best_dist, _, best = scored[0]
+        if best_dist < 0.35 or best_cost >= stay_cost - 0.35:
+            return Mach25Action(0, 'lane_plan_keep', int(round(max(lo, min(hi, cur)))))
+        return Mach25Action(1 if best > cur else -1, 'lane_plan', int(best))
 
     # ------------------------------------------------------------ 主决策
     def decide(self, state: Mach25State) -> Mach25Action:

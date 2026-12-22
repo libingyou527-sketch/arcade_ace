@@ -72,6 +72,20 @@ TAIL_SHADOW_MIN_LEN = 20
 TAIL_SHADOW_SPACE_FACTOR = 1.5
 SHADOW_BOOST_MIN_ON_S = 0.20
 SHADOW_BOOST_MIN_OFF_S = 0.15
+# 0.3.10 S35（12-22 13:46 局撞敌蛇复盘）：存活优先于吃豆。
+# 根因：食物 (4,15) 紧贴敌蛇（solid_near 4,16/4,17），目标分把蛇头一路拉过去；UP 格 (4,18)
+# 与敌蛇身体对角相邻只扣 0.75，压不住追豆分 → 主动拐进敌蛇身体。改为：
+# ① 任何 SOLID（含数帧前见过的 SOLID 记忆，防敌蛇移动/漏检瞬间）视为危险源，目标在危险源 2 格内直接弃目标；
+# ② 候选格邻接 SOLID 重罚（对角也算），离 SOLID 1~2 格再扣；敌蛇头预测格重罚；
+# ③ 3 格内有 SOLID / 4 格内有敌蛇头 → 进入 survival 模式：关闭加速、不追目标、优先开阔且远离危险。
+ENEMY_RISK_RADIUS = 3
+SOLID_MEMORY_S = 0.20
+TARGET_SOLID_AVOID = 2
+TARGET_HEAD_AVOID = 1
+SOLID_ADJ_PENALTY = 160.0
+SOLID_NEAR2_PENALTY = 10.0
+ENEMY_CELL_PENALTY = 620.0
+ENEMY_NEAR_PENALTY = 90.0
 
 
 @dataclass
@@ -420,6 +434,8 @@ class SnakeBrain:
         self._target_best_dist: int = 10 ** 6
         self._target_stall: int = 0
         self._avoid_targets: dict[int, int] = {}
+        # S35：近期「敌蛇类 SOLID」（4 连通 ≥3 格的蛇身链，或紧邻敌蛇头）占格记忆 {(r,c): 最后见到时刻}
+        self._enemy_memory: dict[tuple[int, int], float] = {}
 
     def reset(self) -> None:
         """新一局开始：清掉跨局的目标粘滞（避免追上一局的位置）。"""
@@ -433,6 +449,7 @@ class SnakeBrain:
         self._target_best_dist = 10 ** 6
         self._target_stall = 0
         self._avoid_targets = {}
+        self._enemy_memory = {}
 
     def _neighbors(self, rows: int, cols: int) -> tuple[tuple[int, ...], ...]:
         key = (rows, cols)
@@ -622,7 +639,48 @@ class SnakeBrain:
         if target is not None and dist_map_to_target is not None:
             base_dist = dist_map_to_target[head_idx]
 
+        # S35：更新「敌蛇类 SOLID」记忆（只保留最近 SOLID_MEMORY_S 秒；长条形连通块 = 敌蛇身体，单点/两点 = 刺球/砖块等静态障碍）
+        now_mem = time.monotonic()
+        self._enemy_memory = {
+            pos: ts for pos, ts in self._enemy_memory.items() if now_mem - ts <= SOLID_MEMORY_S
+        }
+        enemy_like = self._enemy_solid_cells(flat, rows, cols)
+        for pos in enemy_like:
+            self._enemy_memory[pos] = now_mem
+        for item in state.enemy_heads or []:
+            if len(item) >= 2:
+                er, ec = int(item[0]), int(item[1])
+                if _in_bounds(rows, cols, er, ec) and flat[er * cols + ec] == int(Cell.SOLID):
+                    self._enemy_memory[(er, ec)] = now_mem
+        recent_solid = set(self._enemy_memory)
+
         enemy_danger = self._enemy_danger_cells(state) if not state.invincible else set()
+        # S35：目标在 SOLID/敌蛇头附近 → 这口豆是诱饵，直接放弃目标（存活优先）
+        risky_spot: tuple[int, int] | None = None
+        if target is not None and not state.invincible and self._target_risky(
+                target, recent_solid, enemy_danger, rows, cols):
+            risky_spot = target
+            self._avoid_targets[target[0] * cols + target[1]] = self._decide_calls + TARGET_AVOID_CALLS
+            target = None
+            target_weight = 0.0
+            dist_map_to_target = None
+            base_dist = None
+        # S35：蛇头附近有敌人/障碍 → survival 模式：关加速、不追目标、优先开阔与远离危险
+        enemy_near_head = False
+        if not state.invincible:
+            for (sr, sc) in recent_solid:
+                if max(abs(sr - head[0]), abs(sc - head[1])) <= ENEMY_RISK_RADIUS:
+                    enemy_near_head = True
+                    break
+            if not enemy_near_head:
+                for item in state.enemy_heads or []:
+                    if item and abs(int(item[0]) - head[0]) + abs(int(item[1]) - head[1]) <= ENEMY_RISK_RADIUS + 1:
+                        enemy_near_head = True
+                        break
+        if enemy_near_head:
+            target_weight = 0.0
+            dist_map_to_target = None
+            base_dist = None
 
         # 0.3.9 S18：预计算「直行 1 格」是否合法且洪泛空间 ≥ 身长；只有直行安全时才对「晚一格转向」罚分
         cur_dr, cur_dc = DIR_VEC[cur_dir]
@@ -657,6 +715,9 @@ class SnakeBrain:
                 is_tail = (nr, nc) == tail and length > 2
                 if not is_tail:
                     continue
+            # S35：这一格当前帧读成空地、但最近 0.20s 内是敌蛇身体（移动/漏检）→ 不可进入
+            if cell != int(Cell.SOLID) and (nr, nc) in recent_solid and not state.invincible:
+                continue
             eat = cell in (int(Cell.FOOD), int(Cell.POWER))
 
             # 1) 可达空间（洪泛，扣除本步将腾出的尾格）
@@ -742,21 +803,47 @@ class SnakeBrain:
                     elif d_target > base_dist:
                         score -= 0.35 * target_weight / 3.0
 
-            # 4) 危险邻接 + 敌方蛇头预判（无敌态也不冲 SOLID；只降低贴障碍/贴蛇头的倾向）
-            adj_solid = 0
-            for ddr in (-1, 0, 1):
-                for ddc in (-1, 0, 1):
-                    if ddr == 0 and ddc == 0:
-                        continue
+            # 4) S35 危险邻接 + 敌方蛇头预判（无敌态也不进当前 SOLID；存活优先）
+            adj_static = 0
+            adj_enemy = 0
+            near2_enemy = 0
+            nearest_enemy = 99
+            for ddr in range(-2, 3):
+                for ddc in range(-2, 3):
                     ar, ac = nr + ddr, nc + ddc
-                    if _in_bounds(rows, cols, ar, ac) and int(grid[ar][ac]) == int(Cell.SOLID):
-                        adj_solid += 1
+                    if not _in_bounds(rows, cols, ar, ac):
+                        continue
+                    is_solid = int(grid[ar][ac]) == int(Cell.SOLID)
+                    is_enemy = ((ar, ac) in recent_solid) or (is_solid and (ar, ac) in enemy_like)
+                    if not is_solid and not is_enemy:
+                        continue
+                    dist = max(abs(ddr), abs(ddc))
+                    if is_enemy:
+                        # S35：敌蛇威胁按曼哈顿距离——正邻 1 格重罚；对角 2 格也扣，但比正邻轻
+                        md = abs(ddr) + abs(ddc)
+                        nearest_enemy = min(nearest_enemy, md)
+                        if md == 1:
+                            adj_enemy += 1
+                        elif md <= 3:
+                            near2_enemy += 1
+                    elif dist == 1:
+                        adj_static += 1
             if not state.invincible:
-                score -= 0.75 * adj_solid
+                score -= 0.75 * adj_static
+                score -= SOLID_ADJ_PENALTY * adj_enemy
+                score -= SOLID_NEAR2_PENALTY * near2_enemy
                 if (nr, nc) in enemy_danger:
-                    score -= 9.0
+                    score -= ENEMY_CELL_PENALTY
                 elif any(abs(nr - er) + abs(nc - ec) == 1 for er, ec in enemy_danger):
-                    score -= 2.2
+                    score -= ENEMY_NEAR_PENALTY
+                if enemy_near_head and nearest_enemy < 99:
+                    score += 4.0 * min(nearest_enemy, 6)
+                # S35：刚被判定为「诱饵」的目标就在敌蛇头旁，survival 下不许朝它靠近
+                if enemy_near_head and risky_spot is not None:
+                    cur_d = abs(head[0] - risky_spot[0]) + abs(head[1] - risky_spot[1])
+                    new_d = abs(nr - risky_spot[0]) + abs(nc - risky_spot[1])
+                    if new_d < cur_d:
+                        score -= 35.0
 
             # 5) 惯性 + 贴边环游（无目标时更倾向沿外圈巡航，留出中央回旋空间）
             if d == cur_dir:
@@ -778,7 +865,9 @@ class SnakeBrain:
         # 「转向的那一帧」也算 unsafe：加速档（≈90ms/格）里转向键落点只有一帧宽，必须立刻松键降回常速档
         safe_step = (best_dir == cur_dir)
         if best_dir == cur_dir:
-            if self.profile == 'boost_marathon':
+            if enemy_near_head:
+                boost = False
+            elif self.profile == 'boost_marathon':
                 boost = (safe_step and not state.invincible
                          and best_space >= max(length + 4, 8)
                          and self._boost_ray_clear(state, head, cur_dir, 4))
@@ -895,6 +984,57 @@ class SnakeBrain:
             if int(grid[r][c]) in (int(Cell.SOLID), int(Cell.PLAYER)):
                 return False
         return True
+
+    @staticmethod
+    def _enemy_solid_cells(flat: list[int], rows: int, cols: int) -> set[tuple[int, int]]:
+        """S35：4 连通 SOLID 块中长度 ≥3 的格子集合（敌蛇身体；静态刺球/砖块一般为 0~2 格孤点/对）。"""
+        solid_val = int(Cell.SOLID)
+        seen: set[int] = set()
+        result: set[tuple[int, int]] = set()
+        for r in range(rows):
+            for c in range(cols):
+                idx = r * cols + c
+                if flat[idx] != solid_val or idx in seen:
+                    continue
+                comp: list[tuple[int, int]] = []
+                stack = [(r, c)]
+                seen.add(idx)
+                while stack:
+                    cr, cc = stack.pop()
+                    comp.append((cr, cc))
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < rows and 0 <= nc < cols:
+                            ni = nr * cols + nc
+                            if ni not in seen and flat[ni] == solid_val:
+                                seen.add(ni)
+                                stack.append((nr, nc))
+                if len(comp) >= 3:
+                    result.update(comp)
+                    # S35：蛇身链两端沿轴向各外推 1 格（敌蛇头常被漏检，尤其正在移动的前端；
+                    # 12-22 13:46 局 32.45s 只看到 (5,17)(6,17)(7,17)，前端 (4,17) 漏检 → 外推补上）
+                    comp_set = set(comp)
+                    for cr, cc in comp:
+                        nb = [(cr + dr, cc + dc) for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                              if (cr + dr, cc + dc) in comp_set]
+                        if len(nb) == 1:
+                            er, ec = cr + (cr - nb[0][0]), cc + (cc - nb[0][1])
+                            if 0 <= er < rows and 0 <= ec < cols and flat[er * cols + ec] != int(Cell.SOLID):
+                                result.add((er, ec))
+        return result
+
+    @staticmethod
+    def _target_risky(target: tuple[int, int], recent_solid: set[tuple[int, int]],
+                      enemy_danger: set[tuple[int, int]], rows: int, cols: int) -> bool:
+        """S35：目标格是否贴着敌蛇身体/敌蛇头预测区（静态孤立障碍不算，避免误弃正常豆）。"""
+        tr, tc = target
+        for (sr, sc) in recent_solid:
+            if max(abs(sr - tr), abs(sc - tc)) <= TARGET_SOLID_AVOID:
+                return True
+        for (er, ec) in enemy_danger:
+            if max(abs(er - tr), abs(ec - tc)) <= TARGET_HEAD_AVOID:
+                return True
+        return False
 
     @staticmethod
     def _enemy_danger_cells(state: SnakeState) -> set[tuple[int, int]]:

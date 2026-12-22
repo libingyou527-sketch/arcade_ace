@@ -57,6 +57,7 @@ PROFILES: tuple[str, ...] = ('depth', 'pomegranate', 'safe')
 SPARTAN_HITS_TO_BREAK = 5
 LAYER_MAX_ATTEMPTS = 2
 INVINCIBLE_DIG_LIMIT = 6
+INVINCIBLE_TTL_S = 2.5   # 0.3.10 H14：撞 6 次没碎的无敌块 2.5s 后重探（旧版永久拉黑直到滚屏，导致原地卡 10s）
 SPARTAN_CONFIRM_FRAMES = 2
 # 同一横移连续发出这么多次狗格没变 → 短时拉黑该方向，让寻路换别的路
 MOVE_FAIL_LIMIT = 3
@@ -161,6 +162,7 @@ class HoundsBrain:
         self._dig_pos: tuple[int, int] | None = None
         self._dig_hits: int = 0
         self._invincible: set[tuple[int, int]] = set()
+        self._invincible_at: dict[tuple[int, int], float] = {}
         # 横移失败短时拉黑：{(dog_pos, kind): monotonic_until}
         self._move_block_until: dict[tuple[tuple[int, int], str], float] = {}
         self._last_dog_cell: tuple[int, int] | None = None
@@ -220,14 +222,14 @@ class HoundsBrain:
             self._prev_dir = 0
             return combo
 
-        # 3) 不稳定帧（方块下落动画）：除上面的紧急情况外一律等稳定，不再自创动作乱抖
-        if not state.stable:
-            return HoundsAction('wait', 'unstable')
-
+        # 3) 不稳定帧（方块下落动画）：紧急情况已在上面处理；下方可走格时继续按「下」加速下落/触发下落攻击
+        # （0.3.10 H14：旧版动画期间一律 wait，配合 H1 门控在白块下落动画里一站 0.9s+）
         below = self._cell_type(grid, rows, cols, r + 1, c)
         if r + 1 < rows and is_walkable(int(below)):
             self._prev_dir = 0
-            return HoundsAction('drop', 'falling')
+            return HoundsAction('drop', 'falling' if state.stable else 'falling_unstable')
+        if not state.stable:
+            return HoundsAction('wait', 'unstable')
 
         # 4) 能量偏低 / 石榴 profile：先走安全最短路去最近石榴
         # H12：「稳健推进」safe 把找石榴阈值放宽 1.5 倍（18s→27s），提前保能量；depth/pomegranate 不变
@@ -249,7 +251,7 @@ class HoundsBrain:
                 self._remember_lateral(drop_support)
                 return drop_support
             if (energy_critical and r + 1 < rows and is_diggable_once(int(below))
-                    and (r + 1, c) not in self._invincible):
+                    and not self._is_invincible((r + 1, c))):
                 self._prev_dir = 0
                 return HoundsAction('dig_down', 'energy_dig')
 
@@ -331,6 +333,7 @@ class HoundsBrain:
             self._exhausted.clear()
             self._blocked_layers.clear()
             self._invincible.clear()
+            self._invincible_at.clear()
             self._move_block_until.clear()
             # 0.3.10 H13：旧盘坐标上的斯巴达连击/百层/普通挖掘记账也必须清。
             # 12-22 13:10 Depth42→45 滚屏后新盘 (5,3) 又是斯巴达，但 _spartan_pos 仍是 (5,3)+hits=5，
@@ -466,10 +469,24 @@ class HoundsBrain:
             if self._move_block_until[key] <= now:
                 self._move_block_until.pop(key, None)
 
+    def _is_invincible(self, pos: tuple[int, int]) -> bool:
+        """0.3.10 H14：砍 6 下没碎的无敌块只拉黑 INVINCIBLE_TTL_S，过期后允许重新探测。"""
+        if pos not in self._invincible:
+            return False
+        if time.monotonic() - self._invincible_at.get(pos, 0.0) >= INVINCIBLE_TTL_S:
+            self._invincible.discard(pos)
+            self._invincible_at.pop(pos, None)
+            return False
+        return True
+
+    def _mark_invincible(self, pos: tuple[int, int]) -> None:
+        self._invincible.add(pos)
+        self._invincible_at[pos] = time.monotonic()
+
     def _dig_cost(self, state: HoundsState, pos: tuple[int, int], cell: int) -> float:
         """破坏该格需要的攻击次数；0 = 不可破坏/不可通行。"""
         cell = int(cell)
-        if pos in self._invincible:
+        if self._is_invincible(pos):
             return 0.0
         if is_soft(cell):
             return 1.0
@@ -836,15 +853,18 @@ class HoundsBrain:
                 self._dig_pos = None
                 self._dig_hits = 0
             elif self._dig_hits >= INVINCIBLE_DIG_LIMIT:
-                self._invincible.add(self._dig_pos)
+                self._mark_invincible(self._dig_pos)
                 self._dig_pos = None
                 self._dig_hits = 0
 
         if self._invincible:
+            now_inv = time.monotonic()
             self._invincible = {
                 pos for pos in self._invincible
                 if not is_walkable(self._cell_type(grid, rows, cols, *pos))
+                and (now_inv - self._invincible_at.get(pos, 0.0)) < INVINCIBLE_TTL_S
             }
+            self._invincible_at = {k: v for k, v in self._invincible_at.items() if k in self._invincible}
         if self._blocked_layers:
             self._blocked_layers = {
                 pos for pos in self._blocked_layers

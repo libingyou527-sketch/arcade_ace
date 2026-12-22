@@ -199,12 +199,16 @@ class TestHoundsM31Planner(unittest.TestCase):
         self.assertEqual(act.kind, 'drop')
         self.assertEqual(act.reason, 'falling')
 
-    def test_unstable_waits_instead_of_acting(self) -> None:
-        g = blank(); g[4][3] = 'D'; g[5][3] = '.'
-        st = make_state(to_rows(g), dog=(4, 3), stable=False)
-        act = HoundsBrain('depth').decide(st)
-        self.assertEqual(act.kind, 'wait')
-        self.assertEqual(act.reason, 'unstable')
+    def test_unstable_drop_when_below_empty_else_wait(self) -> None:
+        # 0.3.10 H14：不稳定帧下方可走 → 继续按「下」加速下落；下方有块才等待
+        g = blank(); g[5][3] = 'D'; g[6][3] = '.'
+        act = HoundsBrain('depth').decide(make_state(to_rows(g), dog=(5, 3), stable=False))
+        self.assertEqual(act.kind, 'drop')
+        self.assertEqual(act.reason, 'falling_unstable')
+        g2 = blank(); g2[5][3] = 'D'; g2[6][3] = 'B'
+        act2 = HoundsBrain('depth').decide(make_state(to_rows(g2), dog=(5, 3), stable=False))
+        self.assertEqual(act2.kind, 'wait')
+        self.assertEqual(act2.reason, 'unstable')
 
     def test_unstable_still_dodges_immediate_overhead(self) -> None:
         g = blank(); g[4][3] = 'D'; g[3][3] = 'B'
@@ -635,6 +639,21 @@ class TestHoundsH13ScrollResetAndRiskCommit(unittest.TestCase):
         st = make_state(rows, dog=(5, 3), energy=60.0)
         act = brain.decide(st)
         self.assertNotEqual(act.reason, 'dodge_drop')
+
+
+
+class TestHoundsH14InvincibleTTL(unittest.TestCase):
+
+    def test_invincible_block_expires(self) -> None:
+        g = blank(); g[4][3] = 'D'; g[5][3] = 'B'
+        st = make_state(to_rows(g), dog=(4, 3))
+        b = HoundsBrain('safe')
+        b._mark_invincible((5, 3))
+        self.assertTrue(b._is_invincible((5, 3)))
+        self.assertEqual(b._dig_cost(st, (5, 3), int(__import__('arcade_ace.games.hounds_brain', fromlist=['HoundCell']).HoundCell.BLOCK_BLUE)), 0.0)
+        b._invincible_at[(5, 3)] = 0.0
+        self.assertFalse(b._is_invincible((5, 3)))
+        self.assertGreater(b._dig_cost(st, (5, 3), int(__import__('arcade_ace.games.hounds_brain', fromlist=['HoundCell']).HoundCell.BLOCK_BLUE)), 0.0)
 
 
 if __name__ == '__main__':

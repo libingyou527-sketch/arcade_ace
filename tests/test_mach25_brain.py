@@ -10,7 +10,7 @@ import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, ocr_defer_for_steer,
                                             steer_arrived, steer_arrived_predictive, steer_edge_blocked,
-                                            steer_release_reason, steer_step_target)
+                                            steer_release_reason, steer_step_target, tap_hold_bounds)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -343,6 +343,49 @@ class TestMach25M34StepTarget(unittest.TestCase):
         # 普通相邻换道：lane 0.49 target=1 → 1；远目标 safety target=2 仍只做相邻 1 道
         self.assertEqual(steer_step_target(0.49, 1, 1.0, -2.0, 2.0), 1.0)
         self.assertEqual(steer_step_target(0.0, 1, 2.0, -2.0, 2.0), 1.0)
+
+
+
+class TestMach25M38Beta(unittest.TestCase):
+
+    def test_tap_hold_bounds_shorter_at_higher_speed_and_longer_distance(self) -> None:
+        mn1, mx1 = tap_hold_bounds(1.0, 1.0)
+        mn2, mx2 = tap_hold_bounds(1.0, 1.25)
+        mn3, mx3 = tap_hold_bounds(2.0, 1.0)
+        self.assertGreaterEqual(mn1, 0.10)
+        self.assertLessEqual(mx1, 0.22)
+        self.assertLess(mn2, mn1)
+        self.assertGreater(mn3, mn1)
+        self.assertLessEqual(mx3, 0.245)
+        self.assertTrue(mn1 < mx1 and mn3 < mx3)
+
+    def test_plan_lane_twin_cones_center_free(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=-0.01, hazards=[Hazard(-2.52, 0.49), Hazard(1.11, 0.48)],
+                         items=[TrackItem('boost', -0.25, 0.50)], lane_count=5)
+        self.assertIsNone(b.plan_lane(st))
+
+    def test_plan_lane_moves_early_one_lane_away(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.40)], lane_count=5)
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.reason, 'lane_plan')
+        self.assertEqual(act.steer, -1)
+        self.assertEqual(act.target_lane, -1)
+
+    def test_plan_lane_between_lanes_moves_away_from_cone_lane(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.59, hazards=[Hazard(0.99, 0.46)], lane_count=5)
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.steer, -1)
+        self.assertEqual(act.target_lane, 0)
+
+    def test_plan_lane_skips_invincible_and_no_hazard(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        self.assertIsNone(b.plan_lane(Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.50)], invincible=True)))
+        self.assertIsNone(b.plan_lane(Mach25State(lane=0.0, hazards=[])))
 
 
 if __name__ == '__main__':

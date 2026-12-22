@@ -81,7 +81,7 @@ class ArcadeAceSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._add(layout, CaptionLabel('通用', widget), '')
         self._add(layout, SwitchSettingCard(icon=FluentIcon.GAME, title='启用 蛇对蛇', content='自动游玩蛇对蛇'), 'enable_snake_duel')
         self._add(layout, SwitchSettingCard(icon=FluentIcon.GAME, title='启用 噬魂犬3', content='自动游玩噬魂犬3'), 'enable_soul_hounds')
-        self._add(layout, SwitchSettingCard(icon=FluentIcon.GAME, title='启用 25马赫', content='自动游玩25马赫'), 'enable_mach25')
+        self._add(layout, SwitchSettingCard(icon=FluentIcon.GAME, title='启用 25马赫（测试版）', content='自动游玩25马赫（测试版：最大帧率识别 + 防守提前选道 + 按键时长标定）'), 'enable_mach25')
         self._add(layout, SwitchSettingCard(icon=FluentIcon.GAME, title='启用 怪奇旅伴', content='自动游玩怪奇旅伴'), 'enable_bizarre_brigade')
         self._add(layout, SpinBoxSettingCard(icon=FluentIcon.HISTORY, title='每款游戏局数', content='按顺序每款游戏连续玩的局数（1-99）', step=1, minimum=1, maximum=99), 'rounds_per_game')
         self._add(layout, SwitchSettingCard(icon=FluentIcon.CHECKBOX, title='今日已完成则跳过', content='默认关闭以支持反复刷成就；开启后当天成功后跳过'), 'skip_if_done_today')

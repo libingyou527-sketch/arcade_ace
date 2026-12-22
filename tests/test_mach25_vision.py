@@ -119,11 +119,11 @@ class TestMach25M37HazardCarry(unittest.TestCase):
 class TestMach25SteerConstants(unittest.TestCase):
 
     def test_hold_constants(self) -> None:
-        # 0.3.10 M35（按 99 次真机转向日志重标）：最小按住 0.12s、预测松手 tau=0.16s、容差 0.25 道、冷却 0.30s
-        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.12)
-        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.30)
-        self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.25)
-        self.assertAlmostEqual(palette.MACH25_STEER_COAST_TAU_S, 0.16)
+        # 0.3.10 M38-beta：60fps 录屏逐帧实测（250KM/H 按 0.28s 冲到最外道）；上限压到 0.22s、tau 0.28s
+        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.10)
+        self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.22)
+        self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.28)
+        self.assertAlmostEqual(palette.MACH25_STEER_COAST_TAU_S, 0.28)
         self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.30)
         self.assertAlmostEqual(palette.MACH25_STEER_REVERSE_LOCK_S, 0.22)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)
@@ -334,6 +334,21 @@ class TestMach25M33CarY(unittest.TestCase):
         self.assertAlmostEqual(v.car_x, 0.5, places=3)
         self.assertAlmostEqual(v.car_y, (780.0) / 1080.0, places=3)
         self.assertAlmostEqual(v.car_y, 0.722, places=3)
+
+
+
+class TestMach25M38ItemHazardFilter(unittest.TestCase):
+
+    def test_hazard_on_boost_icon_rejected_but_real_cone_kept(self) -> None:
+        hazards = [Hazard(lane=-0.22, y=0.50), Hazard(lane=1.10, y=0.48)]
+        items = [TrackItem(kind='boost', lane=-0.25, y=0.50)]
+        out = Mach25Vision._reject_hazards_on_items(hazards, items)
+        self.assertEqual(len(out), 1)
+        self.assertAlmostEqual(out[0].lane, 1.10)
+
+    def test_no_items_keeps_all_hazards(self) -> None:
+        hazards = [Hazard(lane=0.0, y=0.45)]
+        self.assertEqual(Mach25Vision._reject_hazards_on_items(hazards, []), hazards)
 
 
 if __name__ == '__main__':

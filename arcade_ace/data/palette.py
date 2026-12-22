@@ -279,10 +279,10 @@ MACH25_CAR_ROW_Y = 0.722   # 车锚缺 car_y 时的兜底；运行期优先用 r
 #   继续死按到 0.30s 反而把横向速度攒大，松手后惯性再冲 0.4–1.9 道。
 # 新口径：HOLD_S=0.12 允许“刚到位就松”；松手判定改用「预测停点 = lane + vel×TAU」；tol 0.25；
 # MAX 仍 0.30（慢启动/反向刹车兜底）；COOLDOWN/REVERSE_LOCK 缩短，松手滑行中可及时反向刹车。
-MACH25_STEER_HOLD_S = 0.12       # 最小按住时长（0.20→0.12：允许高速横移时提前松手，不强制按满）
-MACH25_STEER_HOLD_MAX_S = 0.30   # 异常兜底上限（保留 0.30：慢启动/反向惯性需要时间）
-MACH25_STEER_ARRIVE_TOL = 0.25   # M35 单向到位容差（0.35→0.25：预测停点要更贴目标车道中心）
-MACH25_STEER_COAST_TAU_S = 0.16  # M35 松手后横向惯性滑行时间常数（由 ring 多段松手轨迹估算）
+MACH25_STEER_HOLD_S = 0.10       # 0.3.10 M38-beta 全局下限（实际每次按下按距离/速度由 tap_hold_bounds 给）
+MACH25_STEER_HOLD_MAX_S = 0.22   # 0.3.10 M38-beta：250KM/H 一次 0.28s 就冲到最外道；上限压到 0.22 防跨道
+MACH25_STEER_ARRIVE_TOL = 0.28   # 0.3.10 M38-beta 预测停点容差
+MACH25_STEER_COAST_TAU_S = 0.28  # 0.3.10 M38-beta：实测车锚松手后仍滑 0.2~0.3s，τ 由 0.16 调到 0.28 提前松手
 # 道路透视模型（扫描带遮罩用；相机不横向跟车，所以只用来限定「大致的路面走廊」，不做车道换算）
 MACH25_ROAD: dict[str, float] = {
     'y_horizon': 0.30,      # 灭点 y

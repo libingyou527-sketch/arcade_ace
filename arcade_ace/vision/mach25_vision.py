@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 import numpy as np
+import cv2
 import time
 from cv2.typing import MatLike
 
@@ -141,9 +142,14 @@ class Mach25Vision:
         oy_end = min(h, y_bottom + 12)
         hsv = to_hsv(rgb[oy:oy_end])
 
-        hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
-        hazards = self._carry_missed_hazards(hazards)
+        # 0.3.10 M38：先识别道具，再识别尖锥，并剔除落在道具本体上的「假锥」。
+        # 12-22 13:49 局实锤：绿色加速油桶上的紫色闪电图标被当成了本车道锥（y=.494→.582 一路跟着油桶走），
+        # 触发 safety_dodge 把本来从两锥中间安全通过的車打向左侧撞毁。
         items = self._detect_items(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
+        hazards = self._detect_hazards(hsv, h, w, y_top, y_bottom, min_area, oy, float(lane))
+        hazards = self._reject_hazards_on_items(hazards, items)
+        hazards = self._carry_missed_hazards(hazards)
+        hazards = self._reject_hazards_on_items(hazards, items)
         return Mach25RawFrame(hazards, items, self._frame_counter, True,
                               car_x=self._car_x, car_y=self._car_y, purple_screen=False, anchor_ok=anchor_ok)
 
@@ -283,6 +289,26 @@ class Mach25Vision:
         sub = morph_open(sub, 3)
         return [replace(b, x=b.x + x0, y=b.y + y0) for b in find_blobs(sub, min_area=min_area)]
 
+    @staticmethod
+    def _reject_hazards_on_items(hazards: list[Hazard], items: list[TrackItem]) -> list[Hazard]:
+        """0.3.10 M38：落在道具（油桶/怀表/减速牌）图标上的紫块不是尖锥。
+
+        判定：与任一已识别道具中心横向 <0.45 道且纵向 <0.065（同一物体高度）→ 丢弃。
+        真锥与道具不会叠在同一格；保留独立尖锥，只在空间重合时按假锥处理。
+        """
+        if not hazards or not items:
+            return hazards
+        kept: list[Hazard] = []
+        for h in hazards:
+            on_item = False
+            for it in items:
+                if abs(float(h.lane) - float(it.lane)) < 0.45 and abs(float(h.y) - float(it.y)) < 0.065:
+                    on_item = True
+                    break
+            if not on_item:
+                kept.append(h)
+        return kept
+
     def _carry_missed_hazards(self, current: list[Hazard]) -> list[Hazard]:
         """0.3.10 M37：单帧丢检保持。
 
@@ -413,17 +439,26 @@ class Mach25Vision:
         car_half, car_y = float(palette.MACH25_CAR_ZONE[0]), float(palette.MACH25_CAR_ZONE[1])
         item_car_half, item_car_y = palette.MACH25_ITEM_CAR_EXCLUDE
         item_min_area = int(min_area) * 4   # 17×12~17×24 的引擎盖/路面色阶碎片一律不算真道具（真油桶/时钟远景 ≥ 20×30）
+        # 0.3.10 M38 性能：道具都是远景大色块，半分辨率足够（3 套色域 inRange+形态学 13ms→约 4ms），
+        # 尖锥仍保持全分辨率不漏小锥。低分辨率测试帧不降采样。
+        ds = 2 if w >= 960 else 1
+        if ds == 2:
+            hsv_use = cv2.resize(hsv, (max(1, w // 2), max(1, hsv.shape[0] // 2)), interpolation=cv2.INTER_AREA)
+            band_use = band[::2, ::2]
+            area_use = max(2, item_min_area // 4)
+        else:
+            hsv_use, band_use, area_use = hsv, band, item_min_area
         for kind, hsv_range in (
             ('clock', palette.MACH25_CLOCK_HSV),
             ('boost', palette.MACH25_BOOST_HSV),
             ('slow_sign', palette.MACH25_SLOW_SIGN_HSV),   # M2：只记录，不进换道决策（brain 里价值 0）
         ):
-            m = make_mask(hsv, hsv_range)
-            for b in self._blobs_in_band(m, band, item_min_area, close_ksize=3):
-                if b.w > w * 0.18 or b.h > h * 0.22:
+            m = make_mask(hsv_use, hsv_range)
+            for b in self._blobs_in_band(m, band_use, area_use, close_ksize=3):
+                if b.w * ds > w * 0.18 or b.h * ds > h * 0.22:
                     continue  # 过大斑块多为界面/特效
-                x_ratio = b.cx / float(w)
-                y_ratio = min(0.99, (b.bottom + oy) / float(h))
+                x_ratio = (b.cx * ds) / float(w)
+                y_ratio = min(0.99, (b.bottom * ds + oy) / float(h))
                 # 0.3.9 M16：与尖锥同一套近场/车体过滤 + 车头遮挡区。12-21 18:50 局绿隧道把路面色阶/引擎盖
                 # 认成 boost×6/clock×2、把车尾灯认成 slow_sign×4（道具=8/12），无锥时把假道具当真目标诱导乱变道。
                 if y_ratio >= near_y:

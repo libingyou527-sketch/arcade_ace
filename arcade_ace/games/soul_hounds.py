@@ -51,11 +51,11 @@ HOUNDS_OTHER_THROTTLE_S = 0.35
 HOUNDS_MIN_CMD_GAP_S = 0.11    # 任意两次出招最小间隔：覆盖 90ms 横移按住后再留 20ms 空档
 # 0.3.8 H1：非紧急动作（dig / drop / switch_col / flash 类）必须等「网格 + 狗位连续 2 帧完全一致」才出招；
 # 闪避/打断类（dodge_drop / hit_spartan / break_spartan / spike_escape* / breakout* / laser）保留即时，不能被压。
-HOUNDS_STRICT_HOLD_MAX_S = 0.9   # 逃生阀：被压超过这么久仍不稳定就照常出招，避免动画永不停把狗站死
+HOUNDS_STRICT_HOLD_MAX_S = 0.35  # 0.3.10 H14：逃生阀 0.9→0.35s，动画久不停时不再把狗按死等待
 _HOUNDS_URGENT_REASONS = ('dodge_drop', 'hit_spartan', 'break_spartan', 'spike_escape', 'spike_escape_dig',
                           'spike_escape_up', 'spike_escape_jump', 'breakout_drop', 'breakout_dig',
                           'breakout_side', 'breakout_up', 'breakout_jump', 'laser')
-_HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up', 'drop')
+_HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up')  # H14：drop 立即发（下落加速/下落攻击安全且提速）
 # 0.3.8 H2：生命减少时把最近 1.5s 诊断环形缓冲落盘（限条数/大小，每局最多 3 次；不是每帧写盘）
 HOUNDS_RING_SECONDS = 1.5
 HOUNDS_RING_MAX_RECORDS = 120
