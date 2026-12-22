@@ -104,9 +104,9 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, ocr_defer_for_steer,
-                           steer_arrived_predictive, steer_edge_blocked, steer_release_reason, steer_step_target,
-                           steer_wall_overshoot, tap_hold_bounds)
+from .mach25_brain import (ROAD_LANE_MAX, ROAD_LANE_MIN, Mach25Action, Mach25Brain, Mach25State,
+                           ocr_defer_for_steer, steer_arrived_predictive, steer_edge_blocked,
+                           steer_release_reason, steer_step_target, steer_wall_overshoot, tap_hold_bounds)
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -682,7 +682,7 @@ class Mach25Op(BaseArcadeGameOp):
                 'items': [[str(getattr(it, 'kind', '')), round(float(it.lane), 2), round(float(it.y), 3)]
                           for it in raw.items],
                 'act': [int(action.steer), str(action.reason),
-                        None if action.target_lane is None else int(action.target_lane)],
+                        None if action.target_lane is None else round(float(action.target_lane), 2)],
                 'steer': self._steering,
                 'steer_dir': int(self._steer_dir),
                 'steer_from': round(self._steer_start_lane, 2),
@@ -964,6 +964,15 @@ class Mach25Op(BaseArcadeGameOp):
                              'right' if steer > 0 else 'left', self._lane,
                              self._hi if steer > 0 else self._lo,
                              float(palette.MACH25_STEER_EDGE_MARGIN))
+                return
+            # 0.3.13 M41：真实道路物理边界（实测左墙≈-1.41、右墙≈+2.65）；旧版外沿按 [-2,+2]，
+            # 车在 -1.41 仍被允许继续按左直到超时 0.28s（15:31 局 34.64s 空按）。
+            if ((steer < 0 and self._lane <= ROAD_LANE_MIN + 0.06)
+                    or (steer > 0 and self._lane >= ROAD_LANE_MAX - 0.06)):
+                if mono - self._last_edge_skip_at >= 0.5:
+                    self._last_edge_skip_at = mono
+                    log.info('25马赫：跳过 %s（已贴真实路墙：实测车道 %.2f，可行范围 %.2f~%.2f）',
+                             'right' if steer > 0 else 'left', self._lane, ROAD_LANE_MIN, ROAD_LANE_MAX)
                 return
             # 0.3.9 M22：到位判据一律针对相邻整数车道；远目标只给方向，不拿来做到位闭环。
             # 0.3.10 M34：先 round(lane)+steer 再 clamp 合法范围（true lane 2.8 向左右移 1 格 → 目标 2，

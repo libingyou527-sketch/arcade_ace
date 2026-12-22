@@ -28,6 +28,13 @@ SAFETY_AHEAD_EPS = 0.03      # 当前车身旁 ±此值内同格的锥算「已�
 SAFETY_WINDOW_Y = 0.40       # y≥此值的锥参与换道走廊判定（防往相邻锥道/穿锥方向打）
 SAFETY_NEAR_Y = 0.55         # 当前格有 y≥此值的锥才触发紧急闪避
 SAFETY_TOWARD_PENALTY = 0.40  # 往「锥所在偏移方向」打的附加罚分（车 -1.0 锥 -1.06 时同分选右）
+# 0.3.13 M41：实测可行驶物理边界（lane 坐标，车锚换算）。多局日志：左墙卡在 -1.41~-1.49，
+# 右墙约 +2.65~+2.71，明显不是对称的 [-2,+2]。旧版把 -2 当可到达安全道，车在 -0.12 遇左侧
+# -0.53 锥时选了 -2，结果被左墙拦在 -1.41，与锥只隔 0.92 道仍被判撞（15:31 局）。
+# 规划必须按真实可行驶范围 + 实际碰撞半宽（含擦碰 ≈0.92 道）来算，不能按理想 5 道格点。
+ROAD_LANE_MIN = -1.40
+ROAD_LANE_MAX = 2.65
+PLAN_LANE_HALF = 0.95         # 防守规划的实际安全半宽（车半宽+锥半宽+擦碰余量）
 ITEM_TOLERANCE = 0.60
 SWITCH_COST = 0.35
 MARGIN_DEFAULT = 0.12
@@ -233,7 +240,7 @@ class Mach25Action:
 
     steer: int = 0
     reason: str = ''
-    target_lane: int | None = None
+    target_lane: float | None = None
 
 
 @dataclass
@@ -351,9 +358,15 @@ class Mach25Brain:
         near = [h for h in hazards if abs(h.lane - lane) < SAFETY_LANE_HALF and h.y >= near_y]
         if not near:
             return 0
-        candidates = [c for c in range(lo, hi + 1) if abs(c - lane) >= 0.5]
+        # 0.3.13 M41：候选按真实道路边界 [-1.40,+2.65] 夹紧，别再把墙外 -2 当逃生道
+        candidates = []
+        for c in range(lo, hi + 1):
+            eff = max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, float(c)))
+            if abs(eff - float(lane)) >= 0.5:
+                candidates.append(eff)
         if not candidates:
-            candidates = [c for c in range(lo, hi + 1) if abs(c - lane) > 1e-6]
+            candidates = [max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, float(c)))
+                          for c in range(lo, hi + 1) if abs(float(c) - lane) > 1e-6]
         if not candidates:
             return 0
         best: tuple[float, float, int, int] | None = None  # (score, key, cand, direction)
@@ -584,9 +597,11 @@ class Mach25Brain:
         if not state.hazards:
             return None
         lo, hi = self.lane_bounds(state.lane_count)
-        cur = float(state.lane)
+        cur_raw = float(state.lane)
+        # 0.3.13 M41：规划只在真实可行驶物理边界内进行（实测左墙 -1.40 / 右墙 +2.65）
+        cur = max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, cur_raw))
         car_y = 0.84
-        half = 0.82
+        half = PLAN_LANE_HALF
         rate = max(0.14, min(1.2, float(y_rate or 0.35)))
         hazards = [h for h in state.hazards if 0.30 <= float(h.y) <= car_y + 0.03]
         if not hazards:
@@ -627,22 +642,49 @@ class Mach25Brain:
         stay_cost = lane_cost(cur, True)
         if stay_cost <= 0.0:
             return None
-        cands = [c for c in range(lo, hi + 1) if abs(float(c) - cur) <= 2.01]
-        if not cands:
-            return None
-        scored: list[tuple[float, float, float, int]] = []
-        for c in cands:
-            # 当前就在该整数道中心附近 → 同一位置不算「换道」
-            if abs(float(c) - cur) < 0.35:
+        # 候选不再只有 5 个整数车道：加入墙内可达整数道 + 相邻锥之间「安全空隙的中点」。
+        # 15:31 局锥在 -0.53 / +1.68，整数道全被 0.95 半宽覆盖，旧版只剩最左 -2（实际是墙外），
+        # 车被左墙卡在 -1.41 与锥擦撞；两锥间中点 +0.575 才是真正能过的连续车道。
+        cand_set: set[float] = {round(cur, 3)}
+        for c in range(lo, hi + 1):
+            ef = max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, float(c)))
+            if abs(ef - cur) <= 2.05:
+                cand_set.add(round(ef, 3))
+        blocked: list[tuple[float, float]] = []
+        for h in hazards:
+            if float(h.y) < 0.36:
+                continue
+            a = max(ROAD_LANE_MIN, float(h.lane) - half)
+            b = min(ROAD_LANE_MAX, float(h.lane) + half)
+            if b > a:
+                blocked.append((a, b))
+        blocked.sort()
+        merged: list[tuple[float, float]] = []
+        for a, b in blocked:
+            if merged and a <= merged[-1][1] + 1e-6:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        pos = ROAD_LANE_MIN
+        for a, b in merged + [(ROAD_LANE_MAX, ROAD_LANE_MAX)]:
+            if a - pos > 0.08:
+                mid = round((pos + a) / 2.0, 3)
+                if abs(mid - cur) <= 2.05:
+                    cand_set.add(mid)
+            pos = max(pos, b)
+        scored: list[tuple[float, float, float, float]] = []
+        for c in sorted(cand_set):
+            # 当前就在该位置附近 → 同一位置不算「换道」
+            if abs(float(c) - cur) < 0.08:
                 cost = stay_cost
             else:
                 cost = lane_cost(float(c), False)
-            scored.append((cost, abs(float(c) - cur), abs(float(c)), c))
+            scored.append((cost, abs(float(c) - cur), abs(float(c)), float(c)))
         scored.sort()
         best_cost, best_dist, _, best = scored[0]
-        if best_dist < 0.35 or best_cost >= stay_cost - 0.35:
-            return Mach25Action(0, 'lane_plan_keep', int(round(max(lo, min(hi, cur)))))
-        return Mach25Action(1 if best > cur else -1, 'lane_plan', int(best))
+        if best_dist < 0.15 or best_cost >= stay_cost - 0.35:
+            return Mach25Action(0, 'lane_plan_keep', int(round(max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, cur_raw)))))
+        return Mach25Action(1 if best > cur else -1, 'lane_plan', round(best, 2))
 
     # ------------------------------------------------------------ 主决策
     def decide(self, state: Mach25State) -> Mach25Action:

@@ -2,6 +2,24 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.13
+
+### 真机修复十五（12-22 15:28–15:31 局：蛇盲帧被投影跳过敌蛇；噬魂犬假石榴卡死 17.6s；25马赫选了墙外 -2 道）
+
+- 蛇对蛇 S38（盲帧护栏扫整条走廊 + 本帧新障碍）：
+  - 事故：15:29 局 36.985s 在 `(24,6)` 发 RIGHT；37.235s 后连续盲帧 >1.1s，tracker 冻结在 `(24,7)`；37.438s 起 `solid_near` 出现 `(24,8)`、37.532s `(24,9)`、37.735s `(24,10)`，敌蛇沿第 24 行迎面滑来。盲帧前 0.35s `blind_hold` 直接复用 `ref_state`，把新 SOLID 全丢掉；0.35s 后 `blind_safety_plan` 又把投影点 `(24,9)` 当成基准，只查投影点前方 `(24,10)` 还是空 → 返回 None；直到 37.73s `(24,10)` 变 SOLID 才发 DOWN，已撞。
+  - 结论：`blind_safety_plan` 不是常驻，只在盲帧 / `tracker.stale` 分支调用；保持「盲帧兜底」而非正常帧常驻（正常帧交给完整 brain 更安全），但兜底必须扫全走廊。
+  - 修复：`snake_brain.blind_safety_plan` 从最后确认头起逐格扫描 `1..steps+ahead_cells`（含投影落点本身），第一处障碍前一格即作为基准（不超过原投影步数）；`snake_duel._fresh_obstacle_grid` 用本帧 `raw.labels` 把新 SOLID/OCC/PLAYER 叠加到旧 grid（保留旧墙，不回删）；去重 key 改为 `(最后确认头, 朝向, 逃命方向)`，不随投影位移反复重发。
+- 噬魂犬 H17/H18（龟裂斯巴达误判成石榴 + 向上击块 + 横移失败计数）：
+  - 事故：15:30:00–14s 狗在 Depth67 `(4,3)` 卡 17.6s，能量 25→4→扣命。ring 网格第 4 行 `RWODSBB`：左侧 `(4,2)` 被识别成 `O` 石榴，狗反复 `move_left(switch_col_2)` 却纹丝不动；掉命后同格变成 `S` 斯巴达。根因：视觉石榴判据 `rf≥0.10 & wf≥0.03 & wf<0.15 & pf<0.07` 没有背景占比条件，**龟裂斯巴达**（满格块、bgf≈0.05、rf≈0.18）整段落进石榴分支；且 dog 每跳一次 `stuck_jump` 就把 `_same_send_count` 清零，`MOVE_FAIL_LIMIT=3` 永不触发。
+  - 修复视觉：`HOUNDS_POMEGRANATE_BG_MIN=0.18`，石榴必须 `bgf≥0.18`（悬在背景上的果子）；满格龟裂块继续落入其后 `SPARTAN` 分支。这也解释了「没找石榴意向」——它一直追的是假石榴，真石榴并未出现在该盘。
+  - 新增 H18：`_escape_overhead` 在左右无路、下方也躲不了时，若头顶紧贴 `gap==0` 且是普通软块（`is_soft`）→ 返回 `dig_up(overhead_break_up)`，主动打掉落石源头（斯巴达/硬块/地刺不走此分支）。
+  - 新增 H17 记账：`note_action` 的非横移动作（jump/wait/dig）不再重置横移失败计数，同格同向失败 3 次仍会在 0.8s 内拉黑该方向。
+- 25 马赫 M41（真实道路边界 + 连续空隙选道 + 贴墙不再空按）：
+  - 事故：15:31 局 11.91s 车 lane=-0.12，锥在 -0.53(y=.493) 与 +1.68(y=.446)；整数 5 道全被 0.82 半宽覆盖，旧 `plan_lane` 只剩最左 `-2` 道可选 → 打左；但实测左墙在 -1.41（多局实测 -1.41~-1.49），车卡墙后与 -0.49 的锥只隔 0.92 道，12.98s 锥到 y=.811 擦撞 GAME OVER。ring 全程正确检出该锥（36 帧、帧率约 19fps、视觉 15~16ms），**不是距离识别问题**。
+  - 修复：`mach25_brain` 新增 `ROAD_LANE_MIN=-1.40 / ROAD_LANE_MAX=2.65 / PLAN_LANE_HALF=0.95`；`plan_lane` 候选改为「墙内整数道 + 锥占道区间之间的安全空隙中点」（float target），上述局会选两锥之间的 `≈+0.575` 向右，而不是墙外 -2；`safety_dodge_steer` 同样把候选夹进真实道路范围；`mach25._apply_steer` 增加真实路墙保护，车已在 -1.40 / +2.65 时不发向外按键（消除 34.64s 对墙空按 0.28s 超时告警）。`Mach25Action.target_lane` 改为 float，ring 记录保留 2 位小数。
+- 回归/测试：新增蛇 `test_blind_scan_catches_obstacle_skipped_by_projection`、犬 `test_overhead_break_up_when_triple_condition` / `TestHoundsH17MoveFailPersist`、25 马赫 `TestMach25M41RealRoadBounds`；全量单测 336 项 OK、AST、strict 校验见提交说明。改动后需彻底退出并重启 ZZZ-OD。
+
 ## v0.3.12
 
 ### 真机修复十四（12-22 14:57–15:01 局：蛇盲帧撞墙；噬魂犬误判结束；25马赫平移过冲撞外墙）

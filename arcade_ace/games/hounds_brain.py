@@ -463,6 +463,11 @@ class HoundsBrain:
             if cost > 0.0 and cost <= 1.0:
                 self._prev_dir = 0
                 return HoundsAction('dig_down', 'flash_down')
+        # 0.3.13 H18：三重判断（头顶紧贴且确定会砸下来 + 左右/向下都躲不了 + 正上方是普通软块）
+        # → 向上击块，把落石源头打掉。普通软块一下破；斯巴达/HARD/地刺不在此列。
+        if gap == 0 and r - 1 >= 0 and is_soft(int(threat[1])) and (r - 1, c) not in self._exhausted:
+            self._prev_dir = 0
+            return HoundsAction('dig_up', 'overhead_break_up')
         self._prev_dir = 0
         if time.monotonic() - self._last_jump_at >= STUCK_JUMP_MIN_INTERVAL_S:
             return HoundsAction('jump', 'flash_jump')
@@ -799,10 +804,12 @@ class HoundsBrain:
         """操作层在「确实发出动作」后调用：统计同格同方向连续失败、限频跳。"""
         if action.kind == 'jump':
             self._last_jump_at = time.monotonic()
-        if action.kind not in ('move_left', 'move_right') or self._last_dog_cell is None:
-            self._last_sent_kind = action.kind
-            self._last_sent_pos = self._last_dog_cell
-            self._same_send_count = 1
+        if action.kind not in ('move_left', 'move_right'):
+            # 0.3.13 H17：跳/等待/挖不重置「同格同向横移失败」计数。深度67 卡死时 move_left 与
+            # stuck_jump 交替发出，旧版每次 jump 把计数清零 → 永远到不了 MOVE_FAIL_LIMIT(3)，
+            # 同一方向撞墙式重试 17.6s。格位变化或换方向时才由下面的 pos/kind 比较自然清零。
+            return
+        if self._last_dog_cell is None:
             return
         pos = self._last_dog_cell
         if action.kind == self._last_sent_kind and pos == self._last_sent_pos:

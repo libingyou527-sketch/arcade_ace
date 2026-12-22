@@ -551,7 +551,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
         # 外推，前方 1..3 格内若是墙/身体/SOLID 立即发垂直逃命键（12-22 14:58 局吃完贴墙豆后头看丢，
         # 旧逻辑一直保持 LEFT 0.9s 直接撞墙；用户要求墙/身体绝对不能撞，哪怕判断不出最优路径）。
         if raw is not None and getattr(raw, 'head_cell', None) is None and not bool(getattr(state, 'invincible', False)):
-            self._blind_safety(state, now)
+            self._blind_safety(state, now, raw=raw)
             return
 
         # 格周期按当前加速档取对应档位的估计（只用来算 phase 护栏；两档独立、绝不混用）
@@ -618,7 +618,7 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._lead_eff = None
             self._apply_boost(False)
             if self.tracker.stale:
-                self._blind_safety(state, now)
+                self._blind_safety(state, now, raw=raw)
             return
         # 0.3.9 S9：头龄超时（门控卡在同一格/停在旧头超 max(0.6s, 3×cell_dt)）→ 强制进寻回模式
         stalled = self.tracker.stalled(now)
@@ -840,14 +840,34 @@ class SnakeDuelOp(BaseArcadeGameOp):
                 self._lead_eff = None
         return eff
 
-    def _blind_safety(self, state: SnakeState, now: float) -> None:
-        """0.3.11 S37：盲帧/门控冻结时的外推硬护栏（墙、敌蛇、己身一律不可入）。
+    def _fresh_obstacle_grid(self, state: SnakeState, raw: Any) -> list[list[int]]:
+        """S38：盲帧/冻结时用「本帧 raw.labels」叠加最新障碍（SOLID/OCC/PLAYER）。
+
+        0.3.12 盲帧前 0.35s 走 blind_hold（state=ref_state），旧 grid 把新进入第 24 行的敌蛇
+        完全丢掉，护栏自然看不见。这里不删旧 SOLID（盲帧宁可保守），只把本帧新判到的
+        SOLID/OCC/PLAYER 盖上去；己身格由 body_set 先判「己身」，不会误伤。
+        """
+        grid = [list(row) for row in state.grid]
+        labels = getattr(raw, 'labels', None) if raw is not None else None
+        if not labels:
+            return grid
+        rows = min(len(grid), len(labels))
+        for r in range(rows):
+            row = labels[r] or []
+            n = min(len(grid[r]), len(row))
+            for c in range(n):
+                if row[c] in ('OCC', 'SOLID', 'PLAYER'):
+                    grid[r][c] = CELL_SOLID
+        return grid
+
+    def _blind_safety(self, state: SnakeState, now: float, raw: Any = None) -> None:
+        """0.3.11 S37/S38：盲帧/门控冻结时的外推硬护栏（墙、敌蛇、己身一律不可入）。
 
         12-22 14:58 局：蛇头在 (10,3) 吃完贴墙豆后视觉看丢（raw.head_cell=None），旧版直接
-        `return` 保持 LEFT；实际蛇继续按 ~0.2s/格 前进，0.9s 后撞墙。这里用
-        `tracker.head + 当前有效朝向 × floor(头龄/格周期)` 外推当前位置，检查前方 1..3 格
-        （墙出界 / grid SOLID / grid PLAYER / tracker.body），命中就挑一条垂直安全方向立刻发键。
-        宁可提前一个路口转弯，也绝不把「墙/身体」赌在视觉恢复上。
+        `return` 保持 LEFT；实际蛇继续按 ~0.2s/格 前进，0.9s 后撞墙。
+        S38（12-22 15:29 局）：旧版只看投影点前方、且盲帧沿用旧 grid，敌蛇滑到 (24,8)/(24,9)
+        时投影正好跳过它 → 直到撞上都没发键。现改为：①用本帧 raw.labels 叠加最新 SOLID；
+        ②从最后确认头起扫整条外推走廊（含投影落点），第一处障碍前一格就转。
         """
         self._apply_boost(False)
         head = self.tracker.head
@@ -857,14 +877,16 @@ class SnakeDuelOp(BaseArcadeGameOp):
         age = self.tracker.head_age(now)
         cur_dir = int(self._effective_dir(head, int(self.tracker.dir), now))
         body = set(self.tracker.body or ()) | set(state.player_body or ())
-        plan = blind_safety_plan(int(state.rows), int(state.cols), state.grid, head, cur_dir, age, cell_dt,
+        grid = self._fresh_obstacle_grid(state, raw)
+        plan = blind_safety_plan(int(state.rows), int(state.cols), grid, head, cur_dir, age, cell_dt,
                                  body=body, ahead_cells=BLIND_SAFETY_AHEAD_CELLS)
         if plan is None:
             return
         base_r, base_c, esc, blocked_kind, steps = plan
         if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
             return
-        key = (int(base_r), int(base_c), int(cur_dir), int(esc))
+        # 去重按「最后确认头 + 朝向 + 逃命方向」，不随头龄投影位移反复重发同一路口转向
+        key = (int(head[0]), int(head[1]), int(cur_dir), int(esc))
         if self._blind_safety_key == key and (now - self._blind_safety_at) < VISION_SAFETY_DEDUP_S:
             return
         self._blind_safety_key = key

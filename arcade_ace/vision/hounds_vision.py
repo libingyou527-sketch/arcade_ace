@@ -304,7 +304,11 @@ class HoundsVision:
                 flat[idx] = int(HoundCell.SPARTAN)
             elif (rf >= palette.HOUNDS_POMEGRANATE_RED_MIN
                   and wf >= palette.HOUNDS_POMEGRANATE_WHITE_MIN
-                  and pf < 0.07 and wf < 0.15):
+                  and pf < 0.07 and wf < 0.15
+                  and bgf >= palette.HOUNDS_POMEGRANATE_BG_MIN):
+                # 0.3.13 H17：石榴必须有足够背景占比。旧版无 bgf 条件，把满格龟裂斯巴达
+                # （rf≈0.18、wf≈0.03~0.14、bgf≈0.05）整段吃进 POMEGRANATE：狗在 Depth67
+                # 对着左侧斯巴达狂按「左移吃石榴」17.6s 无法进入，能量耗尽掉命。
                 flat[idx] = int(HoundCell.POMEGRANATE)
             elif (rf >= palette.HOUNDS_CRACKED_SPARTAN_RED_MIN
                   and pf < palette.HOUNDS_CRACKED_SPARTAN_PURPLE_MAX

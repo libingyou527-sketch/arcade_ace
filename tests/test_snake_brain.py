@@ -678,6 +678,20 @@ class TestSnakeBlindSafety(unittest.TestCase):
         self.assertIn(plan[2], (int(Dir.LEFT), int(Dir.RIGHT)))
         self.assertIn('己身', plan[3])
 
+    def test_blind_scan_catches_obstacle_skipped_by_projection(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+
+        # 12-22 15:29 局复现：头最后 (24,7) 朝 RIGHT，头龄 0.5s/0.18 ≈ 投影到 (24,9)；
+        # 但 (24,8) 已是敌蛇 SOLID。旧版只查投影点前方 → 返回 None；新版必须扫走廊并立刻转。
+        body = [(24, 7), (24, 6), (24, 5)]
+        grid = self._grid(29, 25, extra={(24, 8): int(Cell.SOLID)})
+        plan = blind_safety_plan(29, 25, grid, (24, 7), int(Dir.RIGHT), age=0.5, cell_dt=0.18, body=body)
+        self.assertIsNotNone(plan)
+        br, bc, esc, kind, steps = plan
+        self.assertEqual((br, bc, steps), (24, 7, 0))
+        self.assertIn(esc, (int(Dir.UP), int(Dir.DOWN)))
+        self.assertIn('敌蛇', kind)
+
 
 def replace_state_cell(st: SnakeState, pos: tuple[int, int], cell: int) -> SnakeState:
     grid = [row[:] for row in st.grid]

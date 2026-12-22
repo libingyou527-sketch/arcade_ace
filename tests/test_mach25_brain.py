@@ -408,5 +408,21 @@ class TestMach25M38Beta(unittest.TestCase):
         self.assertFalse(steer_wall_overshoot(2.3, 3.0, 0, -2, 2, 0.28, 0.18))
 
 
+class TestMach25M41RealRoadBounds(unittest.TestCase):
+
+    def test_gap_center_between_two_offcenter_cones_not_wall(self) -> None:
+        # 12-22 15:31 局复现：车 -0.12，锥 -0.53(y=.493) 与 +1.67(y=.446)；
+        # 旧整数道规划只剩墙外 -2 → 被左墙卡在 -1.41 与锥擦撞。新规划应向右去空隙中点 ≈ +0.57。
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=-0.12, hazards=[Hazard(-0.53, 0.493), Hazard(1.67, 0.446)], lane_count=5)
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.reason, 'lane_plan')
+        self.assertEqual(act.steer, 1)
+        assert act.target_lane is not None
+        self.assertGreater(act.target_lane, 0.2)
+        self.assertLess(act.target_lane, 0.95)
+
+
 if __name__ == '__main__':
     unittest.main()

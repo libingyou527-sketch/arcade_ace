@@ -157,7 +157,8 @@ class TestHoundsM31OverheadEscape(unittest.TestCase):
 
     def test_escape_jump_rate_limited_when_completely_cornered(self) -> None:
         g = blank(fill='H')
-        g[4][3] = 'D'; g[3][3] = 'B'; g[5][3] = 'S'
+        # 头顶是斯巴达（可落但非普通软块）：不走上击块，仍按跳/等待兜底
+        g[4][3] = 'D'; g[3][3] = 'S'; g[5][3] = 'S'
         g[3][2] = 'H'; g[3][4] = 'H'
         st = make_state(to_rows(g), dog=(4, 3))
         brain = HoundsBrain('depth')
@@ -167,6 +168,16 @@ class TestHoundsM31OverheadEscape(unittest.TestCase):
         a2 = brain.decide(st)
         self.assertEqual(a2.kind, 'wait')
         self.assertEqual(a2.reason, 'overhead_cornered')
+
+    def test_overhead_break_up_when_triple_condition(self) -> None:
+        # 0.3.13 H18：正上方普通软块(紧贴) + 左右/下方全堵 → 向上击块把落石源头打掉
+        g = blank(fill='H')
+        g[4][3] = 'D'; g[3][3] = 'B'; g[5][3] = 'S'
+        g[3][2] = 'H'; g[3][4] = 'H'
+        st = make_state(to_rows(g), dog=(4, 3))
+        act = HoundsBrain('depth').decide(st)
+        self.assertEqual(act.kind, 'dig_up')
+        self.assertEqual(act.reason, 'overhead_break_up')
 
 
 class TestHoundsM31WhiteNeighbor(unittest.TestCase):
@@ -682,6 +693,23 @@ class TestHoundsH15SameColorGroup(unittest.TestCase):
         st2 = make_state(to_rows(g2), dog=(4, 3))
         self.assertEqual(b._same_color_group_size(st2, 5, 3, blue), 1)
         self.assertAlmostEqual(b._dig_cost(st2, (5, 3), blue), 1.0)
+
+
+class TestHoundsH17MoveFailPersist(unittest.TestCase):
+
+    def test_jump_between_failed_moves_does_not_reset_counter(self) -> None:
+        # 0.3.13 H17：Depth67 局 move_left 与 stuck_jump 交替 → 旧版每次 jump 清零失败计数
+        g = blank(); g[4][3] = 'D'; g[4][2] = '.'
+        st = make_state(to_rows(g), dog=(4, 3))
+        brain = HoundsBrain('safe')
+        brain.decide(st)   # 记录 _last_dog_cell=(4,3)
+        mv = HoundsAction('move_left', 'switch_col_2')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=200.0):
+            brain.note_action(mv)
+            brain.note_action(mv)
+            brain.note_action(HoundsAction('jump', 'stuck_jump'))
+            brain.note_action(mv)
+            self.assertIn(((4, 3), 'move_left'), brain._move_block_until)
 
 
 if __name__ == '__main__':

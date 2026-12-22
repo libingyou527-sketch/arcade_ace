@@ -179,6 +179,7 @@ HOUNDS_DOG_JUMP_CONFIRM_FRAMES = 2
 HOUNDS_DOG_JUMP_BONUS = 0.45          # 与上一帧狗位同格/相邻的候选加分（时间连续性）
 HOUNDS_POMEGRANATE_RED_MIN = 0.10
 HOUNDS_POMEGRANATE_WHITE_MIN = 0.03
+HOUNDS_POMEGRANATE_BG_MIN = 0.18   # 0.3.13 H17：石榴是悬在背景上的果子（bgf 高）；低于此值且红白占比高的是龟裂斯巴达块
 HOUNDS_EMPTY_BG_MIN = 0.45
 # 地刺/陷阱：格子里「不是背景、又不是任何方块/道具」的中间地带（真机地刺很细，底色占比落在两档之间）。
 # 低于 EMPTY 阈值但高于这个下限 → 判 SPIKE（不可落入、不可挖），避免狗踩上去掉血。

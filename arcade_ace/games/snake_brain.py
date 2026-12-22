@@ -307,10 +307,12 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
 
     12-22 14:58 局：蛇头在 (10,3) 吃完贴墙豆后视觉看丢（raw.head_cell=None），旧版直接保持
     LEFT 直行，实际按 ~0.2s/格 前进，0.9s 后越界撞墙。这里按头龄把最后确认头沿当前朝向
-    外推 steps=floor(age/cell_dt) 格，检查投影位置前方 1..ahead_cells 格（越界/SOLID/PLAYER/
-    body）。命中时从投影格（并兼容滞后 1 格的探针位）挑一条垂直方向：优先 runway 最长，
-    并列按 (cur+1, cur+3) 顺序（LEFT 时先 UP 后 DOWN），保证结果确定。
-    返回 (base_r, base_c, escape_dir, blocked_kind, steps)；前方安全或参数非法返回 None。
+    外推 steps=floor(age/cell_dt) 格，**从最后确认头起逐格扫描整条外推走廊**
+    （1..steps+ahead_cells，含投影落点本身；越界/SOLID/PLAYER/body）。旧版只查「投影点前方
+    1..ahead_cells」，cell_dt 偏小/头龄大时投影直接跳过障碍（12-22 15:29 局 (24,7) 投影到
+    (24,9) 正好落在敌蛇身上、前方 (24,10) 还是空 → 返回 None，等 (24,10) 变 SOLID 才转，已晚）。
+    命中后把基准点收回到障碍前一格（且不超过原投影步数），再从基准格挑垂直方向：优先 runway
+    最长，并列按 (cur+1, cur+3) 顺序。返回 (base_r, base_c, escape_dir, blocked_kind, base_steps)。
     """
     if head is None or rows <= 0 or cols <= 0:
         return None
@@ -321,10 +323,6 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
     steps = int(max(0.0, float(age)) / max(0.06, float(cell_dt)))
     steps = max(0, min(steps, 12))
     vr, vc = DIR_VEC[cur]
-    br, bc = hr + vr * steps, hc + vc * steps
-    while steps > 0 and not _in_bounds(rows, cols, br, bc):
-        steps -= 1
-        br, bc = hr + vr * steps, hc + vc * steps
     body_set = set(body or ())
     body_set.discard((hr, hc))  # 旧身体列表可能还含头本身，不把自己算障
 
@@ -341,16 +339,24 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
                 return '己身'
         return None
 
+    # 从最后确认头开始扫整条走廊（不只是投影点之后）；第一个不可进入格就是真正的第一撞点。
+    ahead_n = max(1, int(ahead_cells))
+    hit_k = 0
     blocked_kind: str | None = None
-    for k in range(1, max(1, int(ahead_cells)) + 1):
-        blocked_kind = _blocked(br + vr * k, bc + vc * k)
+    for k in range(1, steps + ahead_n + 1):
+        blocked_kind = _blocked(hr + vr * k, hc + vc * k)
         if blocked_kind is not None:
+            hit_k = k
             break
     if blocked_kind is None:
         return None
 
+    # 基准点收回到障碍前一格，且不超过按头龄投影的步数：宁可早一格转，绝不把投影点落到障碍上/后面。
+    base_steps = max(0, min(steps, hit_k - 1))
+    br, bc = hr + vr * base_steps, hc + vc * base_steps
+
     probe_positions = [(br, bc)]
-    if _in_bounds(rows, cols, br + vr, bc + vc):
+    if _in_bounds(rows, cols, br + vr, bc + vc) and _blocked(br + vr, bc + vc) is None:
         probe_positions.append((br + vr, bc + vc))
     perp = [d for d in range(4) if d not in (cur, OPPOSITE[cur])]
 
@@ -377,7 +383,7 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
         return None
     order = [(cur + 1) % 4, (cur + 3) % 4]
     esc = sorted(cands, key=lambda d: (-_runway(d), order.index(d) if d in order else 9))[0]
-    return int(br), int(bc), int(esc), str(blocked_kind), int(steps)
+    return int(br), int(bc), int(esc), str(blocked_kind), int(base_steps)
 
 
 def safety_turn(state: SnakeState, candidate_dirs: list[int],
