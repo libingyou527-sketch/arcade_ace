@@ -717,6 +717,16 @@ class TestSnakeBlindSafety(unittest.TestCase):
         self.assertEqual((plan[0], plan[1]), (5, 5))
         self.assertIn('敌蛇', plan[3])
 
+    def test_blind_top_row_all_perp_blocked_returns_none_not_body(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+        # 0.3.15 S40：12-22 16:40 局复现——顶行 (0,5) 朝 RIGHT，正前方 (0,6) SOLID，
+        # 下方 (1,5) 是己身、上方越界；旧版 fallback `cands=perp` 强制选 DOWN 撞己身。
+        # 新口径：两侧都无安全出口 → 返回 None（保持直行/等下一帧），绝不主动发撞身体或墙的转向。
+        body = [(0, 5), (0, 4), (0, 3), (1, 5), (1, 4), (1, 3)]
+        grid = self._grid(6, 8, extra={(0, 6): int(Cell.SOLID)})
+        plan = blind_safety_plan(6, 8, grid, (0, 5), int(Dir.RIGHT), age=0.0, cell_dt=0.18, body=body)
+        self.assertIsNone(plan)
+
 
 def replace_state_cell(st: SnakeState, pos: tuple[int, int], cell: int) -> SnakeState:
     grid = [row[:] for row in st.grid]

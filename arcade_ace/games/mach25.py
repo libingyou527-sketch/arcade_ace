@@ -347,7 +347,7 @@ class Mach25Op(BaseArcadeGameOp):
         plan_active = bool(plan is not None and plan.reason.startswith('lane_plan'))
         if (not plan_active) and (self._lane > self._steer_hi + 0.05
                                   or self._lane < self._steer_lo - 0.05):
-            # 0.3.14 M42：按真实安全中心范围回收（右 2.30 / 左 -1.40），旧 [-2,2] 会在 2.1 把车拉回 2.0
+            # 0.3.15 M45：按真实安全中心范围回收（右 1.28 / 左 -1.40），旧 2.30 在实局 lane1.46 就撞右墙
             recover_target = self._steer_hi if self._lane > self._steer_hi else self._steer_lo
             recover_dir = -1 if self._lane > self._steer_hi else 1
             action = Mach25Action(recover_dir, 'edge_recover', float(recover_target))
@@ -995,14 +995,14 @@ class Mach25Op(BaseArcadeGameOp):
             if (not urgent) and since_release < float(palette.MACH25_STEER_COOLDOWN_S):
                 return  # 松手后冷却期内（等惯性滑停）不再发；急闪（urgent）在空档过后例外
             if steer_edge_blocked(self._lane, int(steer), self._steer_lo, self._steer_hi, 0.05):
-                # 0.3.14 M42：外沿改用真实安全中心范围（右 2.30 / 左 -1.40），余量 0.05 只拦真正越界
+                # 0.3.15 M45：外沿改用真实安全中心范围（右 1.28 / 左 -1.40），余量 0.05 只拦真正越界
                 if mono - self._last_edge_skip_at >= 0.5:
                     self._last_edge_skip_at = mono
                     log.info('25马赫：跳过 %s（贴边保护：实测车道 %.2f，安全中心范围 %.2f~%.2f）',
                              'right' if steer > 0 else 'left', self._lane,
                              self._steer_lo, self._steer_hi)
                 return
-            # 0.3.14 M42：真实道路外沿拦截（右侧扣车半宽后为 2.30）；到边后不再向外发键
+            # 0.3.15 M45：真实道路右墙接触约 lane1.46（中心上限 1.28）；到边后不再向外发键
             if ((steer < 0 and self._lane <= self._steer_lo + 0.02)
                     or (steer > 0 and self._lane >= self._steer_hi - 0.02)):
                 if mono - self._last_edge_skip_at >= 0.5:
@@ -1012,7 +1012,7 @@ class Mach25Op(BaseArcadeGameOp):
                              self._steer_lo, self._steer_hi)
                 return
             # 0.3.9 M22：到位判据一律针对相邻整数车道；远目标只给方向，不拿来做到位闭环。
-            # 0.3.14 M42：范围改为真实安全中心范围，允许浮点目标（如 2.24 锥间空隙）真正被执行。
+            # 0.3.15 M45：范围改为真实安全中心范围，允许浮点目标（墙内空隙）真正被执行。
             target = steer_step_target(self._lane, int(steer), target_lane,
                                        self._steer_lo, self._steer_hi)
             if abs(target - self._lane) < 1e-6:

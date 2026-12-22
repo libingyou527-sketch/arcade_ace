@@ -168,7 +168,7 @@ HOUNDS_BLOCK_COLOR_MIN = 0.40
 HOUNDS_PURPLE_MIN = 0.45
 HOUNDS_SPARTAN_RED_MIN = 0.04
 HOUNDS_SPARTAN_PURPLE_MIN = 0.07
-HOUNDS_SPARTAN_BG_MAX = 0.18
+HOUNDS_SPARTAN_BG_MAX = 0.30   # 0.3.15 H21：边缘列(0/6)斯巴达含 20~23% 棋盘紫边，旧 0.18 把它压成 SPIKE ! → 左边可破坏斯巴达被当刺不挖
 # 0.3.14 H18：斯巴达两态视觉区分（完整紫火心 vs 打掉火心后的裂纹/碎木框）。
 # 完整紫火心实测 w≈0.02 / r≈0.11~0.16 / p≈0.18~0.25 / bg≈0.00~0.06；
 # 打4下后的整格木框实测 w≈0.00 / r≈0.17~0.22 / p≈0.01~0.02 / bg≈0.00，

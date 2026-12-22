@@ -313,6 +313,7 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
     (24,9) 正好落在敌蛇身上、前方 (24,10) 还是空 → 返回 None，等 (24,10) 变 SOLID 才转，已晚）。
     命中后把基准点收回到障碍前一格（且不超过原投影步数），再从基准格挑垂直方向：优先 runway
     最长，并列按 (cur+1, cur+3) 顺序。返回 (base_r, base_c, escape_dir, blocked_kind, base_steps)。
+    S40：两个垂直方向都不安全（如顶行 UP 越界 + DOWN 己身）时返回 None，绝不强行转向撞墙/身体。
     """
     if head is None or rows <= 0 or cols <= 0:
         return None
@@ -390,9 +391,11 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
             n += 1
         return n
 
+    # 0.3.15 S40：两侧都没有「真正安全」的垂直出口时必须返回 None，绝不能回退到候选列表硬转。
+    # 12-22 16:40 局：顶行 (0,23) 朝 RIGHT，前方 (0,24) 被判 SOLID，UP 越界、DOWN=(1,23) 是己身；
+    # 旧版 `if not cands: cands = perp` 仍按顺序选 DOWN，主动把蛇转向自己身体撞死。
+    # 视觉误判 SOLID 时保持直行还有机会等到下一帧真标签；即使前方真是死路，也不能主动发撞身体/墙的键。
     cands = [d for d in perp if _safe(d)]
-    if not cands:
-        cands = perp   # 两侧都被旧身体等判堵：仍选跑道最长一条垂直方向，绝不继续直行撞墙/身体
     if not cands:
         return None
     order = [(cur + 1) % 4, (cur + 3) % 4]

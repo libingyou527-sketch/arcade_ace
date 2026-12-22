@@ -28,18 +28,14 @@ SAFETY_AHEAD_EPS = 0.03      # 当前车身旁 ±此值内同格的锥算「已�
 SAFETY_WINDOW_Y = 0.40       # y≥此值的锥参与换道走廊判定（防往相邻锥道/穿锥方向打）
 SAFETY_NEAR_Y = 0.55         # 当前格有 y≥此值的锥才触发紧急闪避
 SAFETY_TOWARD_PENALTY = 0.40  # 往「锥所在偏移方向」打的附加罚分（车 -1.0 锥 -1.06 时同分选右）
-# 0.3.13 M41：实测可行驶物理边界（lane 坐标，车锚换算）。多局日志：左墙卡在 -1.41~-1.49，
-# 右墙约 +2.65~+2.71，明显不是对称的 [-2,+2]。旧版把 -2 当可到达安全道，车在 -0.12 遇左侧
-# -0.53 锥时选了 -2，结果被左墙拦在 -1.41，与锥只隔 0.92 道仍被判撞（15:31 局）。
-# 规划必须按真实可行驶范围 + 实际碰撞半宽（含擦碰 ≈0.92 道）来算，不能按理想 5 道格点。
+# 0.3.15 M45：12-22 16:44 局实测修正右墙——旧 M41 的 +2.65 是拿 y=0.92 宽路面算的，透视下偏大 1.2 道。
+# 实局闭环：车中心 lane 1.54(car_x 0.612) 即被右墙弹回，1.46 处右边仍按住却位移 -0.16，1.25→1.45 到顶后回落；
+# 之后连续右打倒扣直至 21.955 anchor_ok 丢失（撞墙结算）。右墙真实接触 ≈ +1.46，留 0.18 车道安全余量：
+# 规划/驾驶目标上限改为 +1.28；左墙 -1.40 有既有实局依据，保持不变。M42–M44 的浮点目标/停滞延长/高速松手全部保留。
 ROAD_LANE_MIN = -1.40
-ROAD_LANE_MAX = 2.65
-# 0.3.14 M42：右墙外沿 2.65 不是车「中心」可站的位置——车半宽≈0.35 车道，中心到 2.30 车右沿就已
-# 贴墙（15:00 局车中心 2.27 时右沿≈2.52 已撞墙）。规划/驾驶目标一律夹到 ROAD_CENTER_MAX，
-# 同时允许浮点目标（如两锥间 2.24）真正由转向器执行；旧版 steer_step_target 被 [-2,2] 截断，
-# 计划 2.42 实际只开到 2.0，15:59 局躲 1.22 锥需要 ≥2.17 才不够。
+ROAD_LANE_MAX = 1.46
 ROAD_CENTER_MIN = ROAD_LANE_MIN
-ROAD_CENTER_MAX = ROAD_LANE_MAX - 0.35
+ROAD_CENTER_MAX = ROAD_LANE_MAX - 0.18
 PLAN_LANE_HALF = 0.95         # 防守规划的实际安全半宽（车半宽+锥半宽+擦碰余量）
 ITEM_TOLERANCE = 0.60
 SWITCH_COST = 0.35
@@ -380,7 +376,7 @@ class Mach25Brain:
         near = [h for h in hazards if abs(h.lane - lane) < SAFETY_LANE_HALF and h.y >= near_y]
         if not near:
             return 0
-        # 0.3.13 M41：候选按真实道路边界 [-1.40,+2.65] 夹紧，别再把墙外 -2 当逃生道
+        # 0.3.15 M45：候选按真实安全中心边界 [-1.40,+1.28] 夹紧，别再把右墙外/墙边当逃生道
         candidates = []
         for c in range(lo, hi + 1):
             eff = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(c)))
@@ -620,7 +616,7 @@ class Mach25Brain:
             return None
         lo, hi = self.lane_bounds(state.lane_count)
         cur_raw = float(state.lane)
-        # 0.3.13 M41：规划只在真实可行驶物理边界内进行（实测左墙 -1.40 / 右墙 +2.65）
+        # 0.3.15 M45：规划只在真实可行驶物理边界内进行（左墙 -1.40 / 右墙接触 1.46，中心上限 1.28）
         cur = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw))
         car_y = 0.84
         half = PLAN_LANE_HALF

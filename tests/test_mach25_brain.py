@@ -426,31 +426,35 @@ class TestMach25M41RealRoadBounds(unittest.TestCase):
 
 class TestMach25M42M44CenterBoundsAndStall(unittest.TestCase):
 
-    def test_plan_lane_targets_center_max_beyond_old_integer_2(self) -> None:
-        # 0.3.14 M42：15:59 局锥 1.22 + 半宽 0.95 → 必须站 ≥2.17；旧执行层 clamp 到 2.0 不够
+    def test_plan_lane_never_targets_beyond_right_wall_after_m45(self) -> None:
+        # 0.3.15 M45：12-22 16:44 局 lane 1.46 处右打负位移、1.54 被墙弹回；
+        # 旧 M42 允许目标到 2.30 → 车持续右打压墙到 anchor 丢失。新上限 1.28，不能再去右墙外。
+        from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX
         b = Mach25Brain('high_score', m3_enabled=True)
-        st = Mach25State(lane=1.64, hazards=[Hazard(1.22, 0.688)], lane_count=5)
+        st = Mach25State(lane=1.28, hazards=[Hazard(0.54, 0.82), Hazard(0.30, 0.46)], lane_count=5)
         act = b.plan_lane(st, y_rate=0.35)
-        self.assertIsNotNone(act)
-        self.assertEqual(act.reason, 'lane_plan')
-        self.assertEqual(act.steer, 1)
-        assert act.target_lane is not None
-        self.assertGreaterEqual(act.target_lane, 2.17)
-        self.assertLessEqual(act.target_lane, 2.30)
+        if act is not None and act.target_lane is not None:
+            self.assertLessEqual(act.target_lane, ROAD_CENTER_MAX)
+            self.assertLessEqual(act.steer, 0)
+        # 原本要向右躲的 1.22 锥场景：边界压到 1.28 后只能向左找空位，不再给出 >1.28 的右打目标
+        st2 = Mach25State(lane=1.20, hazards=[Hazard(1.22, 0.688)], lane_count=5)
+        act2 = b.plan_lane(st2, y_rate=0.35)
+        if act2 is not None and act2.target_lane is not None:
+            self.assertLessEqual(act2.target_lane, ROAD_CENTER_MAX)
 
     def test_steer_step_target_allows_float_target_within_center_bounds(self) -> None:
         from arcade_ace.games.mach25_brain import ROAD_CENTER_MAX, ROAD_CENTER_MIN
         self.assertEqual(ROAD_CENTER_MIN, -1.40)
-        self.assertAlmostEqual(ROAD_CENTER_MAX, 2.30)
-        self.assertAlmostEqual(steer_step_target(1.74, 1, 2.42, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 2.30)
-        self.assertAlmostEqual(steer_step_target(1.74, 1, 2.23, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 2.23)
+        self.assertAlmostEqual(ROAD_CENTER_MAX, 1.28)
+        self.assertAlmostEqual(steer_step_target(1.10, 1, 1.90, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 1.28)
+        self.assertAlmostEqual(steer_step_target(0.50, 1, 0.83, ROAD_CENTER_MIN, ROAD_CENTER_MAX), 0.83)
 
     def test_stall_extends_hold_when_no_progress(self) -> None:
         # 0.3.14 M43：按满 0.30s 仍几乎没沿右方向位移 → 延长按住；有位移/到上限则不延
         from arcade_ace.games.mach25_brain import steer_should_extend
-        self.assertTrue(steer_should_extend(True, False, 0.30, 0.30, 1.56, 2.23, 1, 1.55, False))
-        self.assertFalse(steer_should_extend(True, False, 0.30, 0.30, 1.72, 2.23, 1, 1.55, False))
-        self.assertFalse(steer_should_extend(True, False, 0.62, 0.30, 1.55, 2.23, 1, 1.55, False))
+        self.assertTrue(steer_should_extend(True, False, 0.30, 0.30, 1.00, 1.28, 1, 0.97, False))
+        self.assertFalse(steer_should_extend(True, False, 0.30, 0.30, 1.15, 1.28, 1, 1.00, False))
+        self.assertFalse(steer_should_extend(True, False, 0.62, 0.30, 1.00, 1.28, 1, 0.97, False))
 
 
 if __name__ == '__main__':

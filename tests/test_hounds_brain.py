@@ -750,5 +750,30 @@ class TestHoundsH18H19H20Pomegranate(unittest.TestCase):
         self.assertEqual(HoundsBrain('depth').energy_warn_seconds, 18.0)
 
 
+class TestHoundsH21EdgeSpartanNotSpike(unittest.TestCase):
+    """0.3.15 H21：边缘列(0/6)带 20~23% 棋盘紫边的斯巴达被判成 SPIKE，导致 Depth116 狗堵在 (4,2) 60s+。"""
+
+    def test_edge_spartan_bg_threshold_allows_board_border(self) -> None:
+        from arcade_ace.data import palette
+        # 实帧取色：(4,0)/(1,6) 斯巴达 bg=0.200/0.231，旧上限 0.18 全部落到 SPIKE '!'；正常格 (8,4) bg=0.037
+        self.assertGreaterEqual(float(palette.HOUNDS_SPARTAN_BG_MAX), 0.24)
+        self.assertLess(float(palette.HOUNDS_SPARTAN_BG_MAX), 0.35)
+
+    def test_depth116_left_edge_spartan_is_planned_and_dug(self) -> None:
+        # 12-22 16:43 局原网格（边缘 S 被旧视觉读成 ! 时全程 wait(stuck_wait)）
+        rows = ['....RPP', 'R...RWS', 'R.HHHPW', 'P....PP', 'S.D..RW',
+                'OHHHHHH', 'RPRWWRP', 'WRWRWHW', 'WRHRSWP']
+        b = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 2), energy=19.0, depth=116)
+        act = b.decide(st)
+        self.assertEqual(act.kind, 'move_left')
+        # 走到 (4,1) 后应向左挖斯巴达（而非等待/绕圈）
+        st2 = make_state(rows, dog=(4, 1), energy=19.0, depth=116)
+        st2.dog_facing = int(Facing.LEFT)
+        act2 = HoundsBrain('safe').decide(st2)
+        self.assertEqual(act2.kind, 'dig_left')
+        self.assertEqual(act2.reason, 'dig_spartan_0')
+
+
 if __name__ == '__main__':
     unittest.main()

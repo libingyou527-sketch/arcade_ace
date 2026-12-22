@@ -2,6 +2,24 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.15
+
+### 真机修复十七（12-22 16:40–16:44 局：蛇顶行盲帧强制转向撞己身；噬魂犬边缘斯巴达误判地刺卡死 60s+；25马赫右墙标定偏大持续右打压墙）
+
+- 蛇对蛇 S40（盲帧护栏无安全垂直出口时禁止硬转）：
+  - 事故：16:40 局 41.20s 蛇在顶行 `(0,21)` 朝 RIGHT；41.61s 盲帧护栏把投影头 `(0,22)` 判前方 SOLID 发 DOWN；41.766s 投影头 `(0,23)` 朝 RIGHT，UP 越界、DOWN=(1,23) 是己身，`_safe(DOWN)` 本为 False；但旧版 `if not cands: cands = perp` 无条件回退，仍按顺序选 DOWN → 主动转入 `(1,23)` 自己身体死亡（最终 45300）。
+  - 修复：`blind_safety_plan` 取消 `cands = perp` 兜底；两个垂直方向都不安全时直接返回 None，绝不主动发撞墙/撞身方向。S36 贴墙球豁免、S37/S38 全走廊+本帧 SOLID 扫描、去重 key 全部保留；若前方只是瞬时误判 SOLID，保持直行还能等到下一帧真标签。
+  - 回归：`test_blind_top_row_all_perp_blocked_returns_none_not_body`；既有 S36/S37/S38/S39 测试全部保留通过。
+- 噬魂犬 H21（边缘列斯巴达 bg 阈值 0.18→0.30）：
+  - 事故：16:41–16:43 局 Depth116 狗 `(4,2)` 卡死 60s+ 连掉 3 命。日志网格 `....RPP|R...RW!|R.HHHPW|P....PP|!.D..RW|OHHHHHH|RPRWWRP|WRWRWHW|WRHRSWP`（第 3 命首帧 `..RWRPP|R.PWRW!|R.HHHPW|P....PP|!.D..RW|OHHHHHH|RPRWWRP|WRWRWHW|WRHRSWP`）里左侧 `(4,0)` 与右侧 `(1,6)` 的真斯巴达被识别成 `!` SPIKE；狗左有可挖斯巴达 `(4,0)`、下是石榴 `(5,0)`（破块后即达），但把斯巴达当地刺禁止挖/走 → 全图无新目标只剩 `wait(stuck_wait)`。
+  - 根因：实帧取色 `(4,0)` rf=.168/pf=.178/bgf=.200，`(1,6)` rf=.125/pf=.180/bgf=.231，正常 `(8,4)` bgf=.037；边缘列(0/6)含棋盘紫边 20~23%，旧 `HOUNDS_SPARTAN_BG_MAX=0.18` 把两格挤到 SPIKE。
+  - 修复：`HOUNDS_SPARTAN_BG_MAX=0.30`（仍要求 rf≥.04/pf≥.07/wf<.14/rf<.35，紫块 rf≈0 不会误中）；实帧复算 `(4,0)/(1,6)` 归 S，H19/H20 与 `SPARTAN_CRACKED=12` 顺序不变。修后同盘首步 `move_left(pomegranate_path)` → `(4,1)` 处 `dig_left(dig_spartan_0)`。
+  - 回归：`TestHoundsH21EdgeSpartanNotSpike`。
+- 25 马赫 M45（右墙中心上限 2.30→1.28，保留 M42–M44 机制）：
+  - 事故：16:44 局 19.787s 起持续向目标 1.9~2.0 右打：实测 1.25→1.45 到顶后回落，1.46 处按住 right 位移 -0.16，1.54(car_x .612) 被墙弹回，21.955s 后 `anchor_ok=False` 冻结在 1.282 直到结算（7096）。ring 显示当时最近锥在 lane 0.4/0.1（与车差 0.9~1.2 道），不是锥识别/距离问题；旧 M41 用 y=0.92 宽路面算出的右沿 +2.65 在 y≈0.72 车线透视下偏大约 1.2 道。
+  - 修复：`ROAD_LANE_MAX=1.46`（实局接触），`ROAD_CENTER_MAX=1.28`（留 0.18 道安全余量）；`plan_lane`/`safety_dodge_steer`/`_apply_steer`/`steer_wall_overshoot`/`edge_recover` 全部走新上限，车前 lane1.28 遇左侧锥时不再选右墙外车道（`lane_plan_keep` 或左打）。M42 浮点目标、M43 停滞延长（仍要求 anchor_ok，不会在丢锚时盲延）、M44 高速松手全部保留。
+  - 回归：`TestMach25M42M44CenterBoundsAndStall`（改为墙内目标断言 + 原 1.22 锥场景不再右打越界）。
+
 ## v0.3.14
 
 ### 真机修复十六（12-22 15:55–15:59 局：蛇贴墙球前提前转；噬魂犬不主动找石榴/斯巴达受击态混淆；25马赫右打无位移撞锥）
