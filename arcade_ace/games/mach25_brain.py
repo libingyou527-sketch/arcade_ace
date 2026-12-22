@@ -34,6 +34,12 @@ SAFETY_TOWARD_PENALTY = 0.40  # 往「锥所在偏移方向」打的附加罚分
 # 规划必须按真实可行驶范围 + 实际碰撞半宽（含擦碰 ≈0.92 道）来算，不能按理想 5 道格点。
 ROAD_LANE_MIN = -1.40
 ROAD_LANE_MAX = 2.65
+# 0.3.14 M42：右墙外沿 2.65 不是车「中心」可站的位置——车半宽≈0.35 车道，中心到 2.30 车右沿就已
+# 贴墙（15:00 局车中心 2.27 时右沿≈2.52 已撞墙）。规划/驾驶目标一律夹到 ROAD_CENTER_MAX，
+# 同时允许浮点目标（如两锥间 2.24）真正由转向器执行；旧版 steer_step_target 被 [-2,2] 截断，
+# 计划 2.42 实际只开到 2.0，15:59 局躲 1.22 锥需要 ≥2.17 才不够。
+ROAD_CENTER_MIN = ROAD_LANE_MIN
+ROAD_CENTER_MAX = ROAD_LANE_MAX - 0.35
 PLAN_LANE_HALF = 0.95         # 防守规划的实际安全半宽（车半宽+锥半宽+擦碰余量）
 ITEM_TOLERANCE = 0.60
 SWITCH_COST = 0.35
@@ -164,6 +170,22 @@ def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float)
     if steer < 0:
         return float(lane) <= float(lo) + float(margin)
     return False
+
+
+def steer_should_extend(anchor_ok: bool, arrived: bool, held: float, max_s: float,
+                        lane: float, target: float, steer_dir: int, start_lane: float,
+                        extended: bool, extend_s: float = 0.32, progress: float = 0.05) -> bool:
+    """0.3.14 M43：按满 MAX 仍沿转向方向几乎没位移 → 保持按住延长（纯函数，便于单测）。"""
+    if not anchor_ok or arrived:
+        return False
+    if held >= max_s + extend_s - 1e-6:
+        return False
+    moved = (float(lane) - float(start_lane)) * int(steer_dir)
+    if moved >= progress:
+        return False
+    if (float(target) - float(lane)) * int(steer_dir) <= 0.10:
+        return False
+    return not extended
 
 
 def steer_wall_overshoot(lane: float, lane_vel: float, steer: int, lo: int, hi: int, coast_tau: float,
@@ -361,11 +383,11 @@ class Mach25Brain:
         # 0.3.13 M41：候选按真实道路边界 [-1.40,+2.65] 夹紧，别再把墙外 -2 当逃生道
         candidates = []
         for c in range(lo, hi + 1):
-            eff = max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, float(c)))
+            eff = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(c)))
             if abs(eff - float(lane)) >= 0.5:
                 candidates.append(eff)
         if not candidates:
-            candidates = [max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, float(c)))
+            candidates = [max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(c)))
                           for c in range(lo, hi + 1) if abs(float(c) - lane) > 1e-6]
         if not candidates:
             return 0
@@ -599,7 +621,7 @@ class Mach25Brain:
         lo, hi = self.lane_bounds(state.lane_count)
         cur_raw = float(state.lane)
         # 0.3.13 M41：规划只在真实可行驶物理边界内进行（实测左墙 -1.40 / 右墙 +2.65）
-        cur = max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, cur_raw))
+        cur = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw))
         car_y = 0.84
         half = PLAN_LANE_HALF
         rate = max(0.14, min(1.2, float(y_rate or 0.35)))
@@ -647,15 +669,15 @@ class Mach25Brain:
         # 车被左墙卡在 -1.41 与锥擦撞；两锥间中点 +0.575 才是真正能过的连续车道。
         cand_set: set[float] = {round(cur, 3)}
         for c in range(lo, hi + 1):
-            ef = max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, float(c)))
+            ef = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(c)))
             if abs(ef - cur) <= 2.05:
                 cand_set.add(round(ef, 3))
         blocked: list[tuple[float, float]] = []
         for h in hazards:
             if float(h.y) < 0.36:
                 continue
-            a = max(ROAD_LANE_MIN, float(h.lane) - half)
-            b = min(ROAD_LANE_MAX, float(h.lane) + half)
+            a = max(ROAD_CENTER_MIN, float(h.lane) - half)
+            b = min(ROAD_CENTER_MAX, float(h.lane) + half)
             if b > a:
                 blocked.append((a, b))
         blocked.sort()
@@ -665,8 +687,8 @@ class Mach25Brain:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], b))
             else:
                 merged.append((a, b))
-        pos = ROAD_LANE_MIN
-        for a, b in merged + [(ROAD_LANE_MAX, ROAD_LANE_MAX)]:
+        pos = ROAD_CENTER_MIN
+        for a, b in merged + [(ROAD_CENTER_MAX, ROAD_CENTER_MAX)]:
             if a - pos > 0.08:
                 mid = round((pos + a) / 2.0, 3)
                 if abs(mid - cur) <= 2.05:
@@ -683,7 +705,7 @@ class Mach25Brain:
         scored.sort()
         best_cost, best_dist, _, best = scored[0]
         if best_dist < 0.15 or best_cost >= stay_cost - 0.35:
-            return Mach25Action(0, 'lane_plan_keep', int(round(max(ROAD_LANE_MIN, min(ROAD_LANE_MAX, cur_raw)))))
+            return Mach25Action(0, 'lane_plan_keep', round(max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw)), 2))
         return Mach25Action(1 if best > cur else -1, 'lane_plan', round(best, 2))
 
     # ------------------------------------------------------------ 主决策

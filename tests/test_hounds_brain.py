@@ -28,6 +28,7 @@ from arcade_ace.games.hounds_brain import (
     SPARTAN_HITS_TO_BREAK,
     board_looks_ended,
     grid_hard_ratio,
+    is_spartan,
     is_walkable,
 )
 
@@ -38,6 +39,7 @@ _CHAR = {
     'P': HoundCell.BLOCK_PURPLE,
     'W': HoundCell.BLOCK_WHITE,
     'S': HoundCell.SPARTAN,
+    'C': HoundCell.SPARTAN_CRACKED,
     'H': HoundCell.HARD,
     'G': HoundCell.POMEGRANATE,
     'D': HoundCell.DOG,
@@ -710,6 +712,42 @@ class TestHoundsH17MoveFailPersist(unittest.TestCase):
             brain.note_action(HoundsAction('jump', 'stuck_jump'))
             brain.note_action(mv)
             self.assertIn(((4, 3), 'move_left'), brain._move_block_until)
+
+
+class TestHoundsH18H19H20Pomegranate(unittest.TestCase):
+
+    def test_cracked_spartan_is_spartan_block(self) -> None:
+        # 0.3.14 H18：火心熄灭后的龟裂/碎木斯巴达仍按斯巴达块处理（可挖、参与 5 连击）
+        self.assertTrue(is_spartan(int(HoundCell.SPARTAN)))
+        self.assertTrue(is_spartan(int(HoundCell.SPARTAN_CRACKED)))
+
+    def test_adjacent_pomegranate_prioritized_over_drop(self) -> None:
+        # 0.3.14 H19：狗 (4,3)，左侧紧邻石榴 (4,2)，脚下是空格；旧版先 drop 离开 → 永远不捡
+        g = blank(); g[4][3] = 'D'; g[4][2] = 'G'
+        st = make_state(to_rows(g), dog=(4, 3), energy=80.0)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual(act.kind, 'move_left')
+        self.assertEqual(act.reason, 'adjacent_pomegranate_left')
+
+    def test_adjacent_pomegranate_under_overhead_stack_not_taken(self) -> None:
+        # 15:57 Depth46 实局：石榴正上方压着 4 块（S/S/W/P），钻进去吃会被落块砸 → 不走
+        rows = ['PBP..SB', 'WSW.PWW', 'PBS.PSP', 'RPS.WRP', 'SSGDPSW',
+                'WPSWRRP', 'RPBWRPW', 'RRRRWRR', 'RPWBWBR']
+        st = make_state(rows, dog=(4, 3), energy=46.0)
+        act = HoundsBrain('safe').decide(st)
+        self.assertNotEqual(act.reason, 'adjacent_pomegranate_left')
+
+    def test_safe_profile_seeks_pomegranate_at_46_energy(self) -> None:
+        # 0.3.14 H20：safe 阈值 18*3=54；46% 能量就必须开始找石榴（旧 27 不找）
+        rows = ['PBP..SB', 'WSW.PWW', 'PBS.PSP', 'RPS.WRP', 'SSGDPSW',
+                'WPSWRRP', 'RPBWRPW', 'RRRRWRR', 'RPWBWBR']
+        st = make_state(rows, dog=(4, 3), energy=46.0)
+        brain = HoundsBrain('safe')
+        step = brain._plan_to_pomegranate(st)
+        drop_sup = brain._plan_drop_support(st)
+        self.assertIsNotNone(step if step is not None else drop_sup)
+        # depth profile 不受影响：27 以下才找
+        self.assertEqual(HoundsBrain('depth').energy_warn_seconds, 18.0)
 
 
 if __name__ == '__main__':

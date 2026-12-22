@@ -692,6 +692,31 @@ class TestSnakeBlindSafety(unittest.TestCase):
         self.assertIn(esc, (int(Dir.UP), int(Dir.DOWN)))
         self.assertIn('敌蛇', kind)
 
+    def test_blind_wall_item_does_not_turn_before_entering(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+        # 0.3.14 S39：最右列贴墙球 (5,7)，墙在列 8 越界；头 (5,5) 朝右，头龄 0 还没到球格 → 保持直行不提前转
+        grid = self._grid(10, 8, extra={(5, 7): int(Cell.FOOD)})
+        body = [(5, 5), (5, 4), (5, 3)]
+        plan = blind_safety_plan(10, 8, grid, (5, 5), int(Dir.RIGHT), age=0.0, cell_dt=0.18, body=body)
+        self.assertIsNone(plan)
+        # 头龄 0.36s≈2 格已到球格 → 从球格垂直脱离，而不是在 (5,6) 提前转走
+        plan = blind_safety_plan(10, 8, grid, (5, 5), int(Dir.RIGHT), age=0.36, cell_dt=0.18, body=body)
+        self.assertIsNotNone(plan)
+        br, bc, esc, kind, steps = plan
+        self.assertEqual((br, bc, steps), (5, 7, 2))
+        self.assertIn(esc, (int(Dir.UP), int(Dir.DOWN)))
+        self.assertIn('墙', kind)
+
+    def test_blind_enemy_right_behind_item_still_turns_early(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+        # 敌蛇/障碍不享受贴墙球豁免：球右侧是 SOLID，头还在 (5,5) 也要立刻转
+        grid = self._grid(10, 10, extra={(5, 7): int(Cell.FOOD), (5, 8): int(Cell.SOLID)})
+        body = [(5, 5), (5, 4), (5, 3)]
+        plan = blind_safety_plan(10, 10, grid, (5, 5), int(Dir.RIGHT), age=0.0, cell_dt=0.18, body=body)
+        self.assertIsNotNone(plan)
+        self.assertEqual((plan[0], plan[1]), (5, 5))
+        self.assertIn('敌蛇', plan[3])
+
 
 def replace_state_cell(st: SnakeState, pos: tuple[int, int], cell: int) -> SnakeState:
     grid = [row[:] for row in st.grid]

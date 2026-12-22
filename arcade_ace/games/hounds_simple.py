@@ -21,7 +21,7 @@ from __future__ import annotations
 import heapq
 
 from .hounds_brain import (HoundCell, HoundsAction, HoundsState, SPARTAN_HITS_TO_BREAK, is_block, is_layer,
-                          is_soft, is_walkable)
+                          is_soft, is_spartan, is_walkable)
 
 DEPTH_REWARD = 8.0   # 每下一行抵 8 步代价（只要下得去，挖软块/打斯巴达都值得）
 
@@ -39,7 +39,7 @@ class SimpleHounds:
         cell = int(cell)
         if is_walkable(cell) or is_soft(cell) or is_layer(cell):
             return 1.0
-        if cell == int(HoundCell.SPARTAN):
+        if is_spartan(cell):
             if self._spartan_pos == pos and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK:
                 return float(SPARTAN_HITS_TO_BREAK - self._spartan_hits)
             return float(SPARTAN_HITS_TO_BREAK)
@@ -156,7 +156,7 @@ class SimpleHounds:
         return None
 
     def note_dig_executed(self, r: int, c: int, cell_type: int | None = None) -> None:
-        if cell_type is not None and int(cell_type) == int(HoundCell.SPARTAN):
+        if cell_type is not None and is_spartan(cell_type):
             if self._spartan_pos == (r, c):
                 self._spartan_hits += 1
             else:

@@ -298,25 +298,32 @@ class HoundsVision:
                 flat[idx] = int(HoundCell.BLOCK_BLUE)
             elif pf >= palette.HOUNDS_PURPLE_MIN:
                 flat[idx] = int(HoundCell.BLOCK_PURPLE)
+            elif (rf >= palette.HOUNDS_POMEGRANATE_RED_MIN
+                  and rf <= palette.HOUNDS_POMEGRANATE_RED_MAX
+                  and wf >= palette.HOUNDS_POMEGRANATE_WHITE_MIN
+                  and wf < palette.HOUNDS_POMEGRANATE_WHITE_MAX
+                  and pf < palette.HOUNDS_POMEGRANATE_PURPLE_MAX
+                  and bgf >= palette.HOUNDS_POMEGRANATE_BG_MIN
+                  and rf >= wf * 1.1):
+                # 0.3.14 H18：石榴判据必须在 SPARTAN 之前。旧顺序下石榴脉动 p≈0.07 会被
+                # SPARTAN(r≥0.04,p≥0.07) 抢走、wf≥0.15 掉进 SPIKE → 狗身边石榴时有时无。
+                # 实测真果 w0.08~0.15/r0.16~0.28/p0.02~0.07/bg0.36~0.59；背景切半块 w0.04/r0.34+。
+                flat[idx] = int(HoundCell.POMEGRANATE)
             elif (rf >= palette.HOUNDS_SPARTAN_RED_MIN
                   and pf >= palette.HOUNDS_SPARTAN_PURPLE_MIN
-                  and wf < 0.14 and rf < 0.35):
+                  and wf < 0.14 and rf < 0.35
+                  and bgf < palette.HOUNDS_SPARTAN_BG_MAX):
+                # 完整斯巴达：棕木框 + 明亮紫色火心（p 0.18~0.25）；与红色石榴明确区分
                 flat[idx] = int(HoundCell.SPARTAN)
-            elif (rf >= palette.HOUNDS_POMEGRANATE_RED_MIN
-                  and wf >= palette.HOUNDS_POMEGRANATE_WHITE_MIN
-                  and pf < 0.07 and wf < 0.15
-                  and bgf >= palette.HOUNDS_POMEGRANATE_BG_MIN):
-                # 0.3.13 H17：石榴必须有足够背景占比。旧版无 bgf 条件，把满格龟裂斯巴达
-                # （rf≈0.18、wf≈0.03~0.14、bgf≈0.05）整段吃进 POMEGRANATE：狗在 Depth67
-                # 对着左侧斯巴达狂按「左移吃石榴」17.6s 无法进入，能量耗尽掉命。
-                flat[idx] = int(HoundCell.POMEGRANATE)
             elif (rf >= palette.HOUNDS_CRACKED_SPARTAN_RED_MIN
+                  and rf < palette.HOUNDS_CRACKED_SPARTAN_RED_MAX
                   and pf < palette.HOUNDS_CRACKED_SPARTAN_PURPLE_MAX
                   and wf < palette.HOUNDS_CRACKED_SPARTAN_WHITE_MAX
                   and hpf < palette.HOUNDS_HARD_PATTERN_MIN_FRACTION
                   and bgf < palette.HOUNDS_CRACKED_SPARTAN_BG_MAX):
-                # 龟裂的斯巴达块（打 4 下后宝石熄灭、只剩棕褐色裂纹木框）：仍是斯巴达块，还要再打 1 下
-                flat[idx] = int(HoundCell.SPARTAN)
+                # 0.3.14 H18：斯巴达受击后的裂纹/碎木态（火心熄灭）：既覆盖打4下后的整格木框
+                # (r0.17~0.22,p0~0.02,bg0)，也覆盖第5下前狗正在吸的碎木屑(r0.12,w0.04,bg0.48)。
+                flat[idx] = int(HoundCell.SPARTAN_CRACKED)
             elif sf >= palette.HOUNDS_LAYER_STONE_MIN_FRACTION:
                 # 百层石块（灰蓝钻石石板，仅百层整出现）：可挖开一次解锁；必须在空格/地刺判定之前
                 flat[idx] = int(HoundCell.LAYER)

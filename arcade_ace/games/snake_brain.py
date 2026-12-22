@@ -351,8 +351,22 @@ def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[i
     if blocked_kind is None:
         return None
 
-    # 基准点收回到障碍前一格，且不超过按头龄投影的步数：宁可早一格转，绝不把投影点落到障碍上/后面。
     base_steps = max(0, min(steps, hit_k - 1))
+    # S39：贴墙 FOOD/POWER 豁免（与 S36 wall_item_entry 经验对齐）。若第一处障碍是墙且紧邻
+    # 前一格就是贴墙球，旧 S38 会把「球后面的墙」当成第一撞点并在进「球的前一格」就强制转走，
+    # 蛇永远不敢踏入最墙列吃球。这里允许把球格当终止安全格：头龄投影还没走到球格时保持直行
+    # （返回 None，绝不提前转）；投影到达/越过球格后才从球格垂直脱离。仅对墙/越界豁免，
+    # 敌蛇/己身紧随其后时不豁免（保命优先）。
+    if blocked_kind == '墙/越界' and hit_k >= 2:
+        item_k = hit_k - 1
+        ir, ic = hr + vr * item_k, hc + vc * item_k
+        item_val = None
+        if 0 <= ir < len(grid) and 0 <= ic < len(grid[ir]):
+            item_val = int(grid[ir][ic])
+        if item_val in (CELL_FOOD, CELL_POWER):
+            if steps < item_k:
+                return None
+            base_steps = item_k
     br, bc = hr + vr * base_steps, hc + vc * base_steps
 
     probe_positions = [(br, bc)]

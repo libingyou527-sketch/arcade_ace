@@ -104,9 +104,10 @@ from ..core.timing import clamp
 from ..data import palette
 from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from_car_x
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
-from .mach25_brain import (ROAD_LANE_MAX, ROAD_LANE_MIN, Mach25Action, Mach25Brain, Mach25State,
+from .mach25_brain import (ROAD_CENTER_MAX, ROAD_CENTER_MIN, ROAD_LANE_MAX, ROAD_LANE_MIN, Mach25Action, Mach25Brain, Mach25State,
                            ocr_defer_for_steer, steer_arrived_predictive, steer_edge_blocked,
-                           steer_release_reason, steer_step_target, steer_wall_overshoot, tap_hold_bounds)
+                           steer_release_reason, steer_should_extend, steer_step_target,
+                           steer_wall_overshoot, tap_hold_bounds)
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -152,6 +153,10 @@ class Mach25Op(BaseArcadeGameOp):
         lo, hi = Mach25Brain.lane_bounds(self.lane_count)
         self._lo: int = lo
         self._hi: int = hi
+        # 0.3.14 M42：转向执行器的真实安全中心范围（右侧扣掉车半宽 0.35；左侧沿用实测 -1.40）
+        self._steer_lo: float = float(ROAD_CENTER_MIN)
+        self._steer_hi: float = float(ROAD_CENTER_MAX)
+        self._steer_extended: bool = False
         # 0.3.9 M7：self._lane = 由实测车锚 car_x 换算的车道号（不再按指令写死）
         # 0.3.10 M34：不再钳到 [-2,2]（真机惯性把车带到 true lane 2.8 时被记成 2.0，后续换道距离/到位判据全错）
         self._lane: float = 0.0 if lo <= 0 <= hi else float(lo)
@@ -340,11 +345,12 @@ class Mach25Op(BaseArcadeGameOp):
             action = self.brain.decide(state)
         # 0.3.9 M3：换道决策关闭（配置 mach25_enable_m3=false）→ 不发键（只保速）
         plan_active = bool(plan is not None and plan.reason.startswith('lane_plan'))
-        if (not plan_active) and (self._lane > self._hi + 0.05 or self._lane < self._lo - 0.05):
-            # 0.3.10 M34：实测车已滑出合法车道外（惯性过冲）→ 主动回收到最近合法车道
-            recover_target = self._hi if self._lane > self._hi else self._lo
-            recover_dir = -1 if self._lane > self._hi else 1
-            action = Mach25Action(recover_dir, 'edge_recover', int(recover_target))
+        if (not plan_active) and (self._lane > self._steer_hi + 0.05
+                                  or self._lane < self._steer_lo - 0.05):
+            # 0.3.14 M42：按真实安全中心范围回收（右 2.30 / 左 -1.40），旧 [-2,2] 会在 2.1 把车拉回 2.0
+            recover_target = self._steer_hi if self._lane > self._steer_hi else self._steer_lo
+            recover_dir = -1 if self._lane > self._steer_hi else 1
+            action = Mach25Action(recover_dir, 'edge_recover', float(recover_target))
         elif action.steer != 0 and action.reason == 'lane_plan':
             pass  # 防守规划自己已算过横移走廊与时间余量，不走「停稳才允许变道」闸门
         elif action.steer != 0 and (not plan_active):
@@ -356,7 +362,7 @@ class Mach25Op(BaseArcadeGameOp):
         # 0.3.9 M21/M38：防守规划/回正/贴脸锥允许覆盖松手冷却，避免冷却期看着车撞锥。
         urgent = action.reason in ('lane_plan', 'edge_recover') or (
             action.steer != 0
-            and Mach25Brain.threat_at(int(round(clamp(self._lane, self._lo, self._hi))), raw.hazards) >= 0.55)
+            and Mach25Brain.threat_at(int(round(clamp(self._lane, self._steer_lo, self._steer_hi))), raw.hazards) >= 0.55)
         self._poll_steer(raw)                 # 先看正在按住的方向是否到位/超时 → 松手
         self._apply_steer(action.steer, raw, target_lane=action.target_lane, urgent=urgent)
         self._diagnose(screen, raw, action, now, invincible)
@@ -819,15 +825,45 @@ class Mach25Op(BaseArcadeGameOp):
         max_s = float(getattr(self, '_steer_max_s', palette.MACH25_STEER_HOLD_MAX_S))
         held = time.monotonic() - self._steer_started_mono
         anchor_ok = bool(getattr(raw, 'anchor_ok', False))
+        tol, tau = self._arrive_params()
         arrived = anchor_ok and steer_arrived_predictive(
-            self._lane, self._lane_vel, self._steer_target_lane, self._steer_dir,
-            float(palette.MACH25_STEER_ARRIVE_TOL), float(palette.MACH25_STEER_COAST_TAU_S))
+            self._lane, self._lane_vel, self._steer_target_lane, self._steer_dir, tol, tau)
         wall_guard = anchor_ok and steer_wall_overshoot(
-            self._lane, self._lane_vel, self._steer_dir, self._lo, self._hi,
-            float(palette.MACH25_STEER_COAST_TAU_S), float(palette.MACH25_WALL_STOP_MARGIN))
+            self._lane, self._lane_vel, self._steer_dir, self._steer_lo, self._steer_hi,
+            tau, 0.04)
         why = '贴边防过冲' if wall_guard else steer_release_reason(held, hold_s, max_s, arrived)
+        if (why == '超时' and self._steer_should_extend(
+                anchor_ok, arrived, held, max_s, self._lane, self._steer_target_lane, self._steer_dir)):
+            why = None
         if why is not None:
             self._release_steer(why, raw)
+
+    def _arrive_params(self) -> tuple[float, float]:
+        """0.3.14 M44：高速段松手几乎没有惯性，缩小预测 tau/tol，避免 lane1.74 就被判「到位」提前松手。"""
+        if int(self._speed_kmh or 0) >= int(palette.MACH25_HIGH_SPEED_KMH):
+            return (float(palette.MACH25_HIGH_SPEED_ARRIVE_TOL),
+                    float(palette.MACH25_HIGH_SPEED_COAST_TAU_S))
+        return (float(palette.MACH25_STEER_ARRIVE_TOL), float(palette.MACH25_STEER_COAST_TAU_S))
+
+    def _steer_should_extend(self, anchor_ok: bool, arrived: bool, held: float, max_s: float,
+                             lane: float, target: float, steer_dir: int) -> bool:
+        """0.3.14 M43：按满 MAX 但沿转向方向几乎没位移 → 保持按住继续等（不松手重按）。
+
+        15:59 局 398KM/H：lane1.5→1.6 之间连续 3 次右打 0.28~0.30s 位移 -0.08/-0.07/-0.10，
+        松手冷却重按只会每次重新吃 80ms 死区；连续按到车恢复响应为止。总时长上限 max_s+EXTEND。
+        """
+        ext = float(palette.MACH25_STEER_STALL_EXTEND_S)
+        ok = steer_should_extend(
+            anchor_ok, arrived, held, max_s, lane, target, steer_dir,
+            self._steer_start_lane, self._steer_extended,
+            extend_s=ext, progress=float(palette.MACH25_STEER_STALL_PROGRESS))
+        if ok and not self._steer_extended:
+            self._steer_extended = True
+            moved = (float(lane) - float(self._steer_start_lane)) * int(steer_dir)
+            log.info('25马赫：按住 %s 超时但横向位移仅 %.2f 道（%.2f→%.2f），延长按住至 %.2fs 上限 %.2fs',
+                     'right' if steer_dir > 0 else 'left', moved, float(self._steer_start_lane),
+                     float(lane), ext, max_s + ext)
+        return ok
 
     def _release_steer(self, why: str, raw: Any) -> None:
         """主循环兜底松手（到位 / 超时）；正常路径由 M13/M19 定时器 `_timer_release` 先松手。"""
@@ -867,12 +903,15 @@ class Mach25Op(BaseArcadeGameOp):
                 lane = self._lane
                 lane_vel = self._lane_vel
                 anchor_ok = self._last_anchor_ok
+            tol, tau = self._arrive_params()
             arrived = bool(anchor_ok) and steer_arrived_predictive(
-                lane, lane_vel, target, steer_dir, tol, float(palette.MACH25_STEER_COAST_TAU_S))
+                lane, lane_vel, target, steer_dir, tol, tau)
             wall_guard = bool(anchor_ok) and steer_wall_overshoot(
-                lane, lane_vel, steer_dir, self._lo, self._hi,
-                float(palette.MACH25_STEER_COAST_TAU_S), float(palette.MACH25_WALL_STOP_MARGIN))
+                lane, lane_vel, steer_dir, self._steer_lo, self._steer_hi, tau, 0.04)
             why = '贴边防过冲' if wall_guard else steer_release_reason(held, hold_s, max_s, arrived)
+            if (why == '超时' and self._steer_should_extend(
+                    bool(anchor_ok), arrived, held, max_s, lane, target, steer_dir)):
+                why = None
             if why is not None:
                 with self._steer_lock:
                     if token != self._steer_token or self._steering is None:
@@ -955,29 +994,27 @@ class Mach25Op(BaseArcadeGameOp):
                 return  # 0.3.9 M27：松手后留 80ms 空档再按（急闪也一样）—— 同方向 2ms 重按会被游戏丢键
             if (not urgent) and since_release < float(palette.MACH25_STEER_COOLDOWN_S):
                 return  # 松手后冷却期内（等惯性滑停）不再发；急闪（urgent）在空档过后例外
-            if steer_edge_blocked(self._lane, int(steer), self._lo, self._hi,
-                                  float(palette.MACH25_STEER_EDGE_MARGIN)):
-                # 0.3.9 M18 贴边保护：车已进入最外侧车道外半区才禁止继续往外打（向内永远放行）
+            if steer_edge_blocked(self._lane, int(steer), self._steer_lo, self._steer_hi, 0.05):
+                # 0.3.14 M42：外沿改用真实安全中心范围（右 2.30 / 左 -1.40），余量 0.05 只拦真正越界
                 if mono - self._last_edge_skip_at >= 0.5:
                     self._last_edge_skip_at = mono
-                    log.info('25马赫：跳过 %s（贴边保护：实测车道 %.2f，外沿 %d，外半区余量 %.2f）',
+                    log.info('25马赫：跳过 %s（贴边保护：实测车道 %.2f，安全中心范围 %.2f~%.2f）',
                              'right' if steer > 0 else 'left', self._lane,
-                             self._hi if steer > 0 else self._lo,
-                             float(palette.MACH25_STEER_EDGE_MARGIN))
+                             self._steer_lo, self._steer_hi)
                 return
-            # 0.3.13 M41：真实道路物理边界（实测左墙≈-1.41、右墙≈+2.65）；旧版外沿按 [-2,+2]，
-            # 车在 -1.41 仍被允许继续按左直到超时 0.28s（15:31 局 34.64s 空按）。
-            if ((steer < 0 and self._lane <= ROAD_LANE_MIN + 0.06)
-                    or (steer > 0 and self._lane >= ROAD_LANE_MAX - 0.06)):
+            # 0.3.14 M42：真实道路外沿拦截（右侧扣车半宽后为 2.30）；到边后不再向外发键
+            if ((steer < 0 and self._lane <= self._steer_lo + 0.02)
+                    or (steer > 0 and self._lane >= self._steer_hi - 0.02)):
                 if mono - self._last_edge_skip_at >= 0.5:
                     self._last_edge_skip_at = mono
-                    log.info('25马赫：跳过 %s（已贴真实路墙：实测车道 %.2f，可行范围 %.2f~%.2f）',
-                             'right' if steer > 0 else 'left', self._lane, ROAD_LANE_MIN, ROAD_LANE_MAX)
+                    log.info('25马赫：跳过 %s（已贴真实路墙：实测车道 %.2f，安全中心范围 %.2f~%.2f）',
+                             'right' if steer > 0 else 'left', self._lane,
+                             self._steer_lo, self._steer_hi)
                 return
             # 0.3.9 M22：到位判据一律针对相邻整数车道；远目标只给方向，不拿来做到位闭环。
-            # 0.3.10 M34：先 round(lane)+steer 再 clamp 合法范围（true lane 2.8 向左右移 1 格 → 目标 2，
-            # 旧代码先 clamp(round=3→2) 再 -1 → 目标 1，会跨过正确车道 2）。
-            target = steer_step_target(self._lane, int(steer), target_lane, float(self._lo), float(self._hi))
+            # 0.3.14 M42：范围改为真实安全中心范围，允许浮点目标（如 2.24 锥间空隙）真正被执行。
+            target = steer_step_target(self._lane, int(steer), target_lane,
+                                       self._steer_lo, self._steer_hi)
             if abs(target - self._lane) < 1e-6:
                 return
             # 0.3.10 M38-beta：按目标距离与当前速度比计算本次按住时长护栏
@@ -1000,6 +1037,7 @@ class Mach25Op(BaseArcadeGameOp):
             self._steer_dir = 1 if steer > 0 else -1
             self._steer_start_car_x = float(raw.car_x)
             self._steer_warned = False
+            self._steer_extended = False
             self._steer_token += 1
             token = self._steer_token
             timer = threading.Timer(0.0, self._timer_release, args=(token,))

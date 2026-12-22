@@ -40,6 +40,12 @@ class HoundCell(IntEnum):
     OTHER = 9       # 其他道具/未知
     LAYER = 10      # 百层石块（灰蓝钻石石板，仅「百层整」出现）：挖一次击碎解锁；其它花纹块=HARD 永不挖
     SPIKE = 11      # 地刺/陷阱：可视面积小（底色占比介于背景与方块之间），踩上去掉血，永不踏入
+    SPARTAN_CRACKED = 12  # 0.3.14 H18：已掉火心的龟裂/碎木斯巴达（仍要再吸 1 下清掉，与完整紫火心区分）
+
+
+def is_spartan(cell: int) -> bool:
+    """完整紫火心斯巴达 与 龟裂/碎木斯巴达 都算斯巴达块（都按 5 连击记账）。"""
+    return int(cell) in (int(HoundCell.SPARTAN), int(HoundCell.SPARTAN_CRACKED))
 
 
 class Facing(IntEnum):
@@ -51,7 +57,7 @@ class Facing(IntEnum):
 
 
 SOFT_BLOCKS = (HoundCell.BLOCK_RED, HoundCell.BLOCK_BLUE, HoundCell.BLOCK_PURPLE, HoundCell.BLOCK_WHITE)
-ALL_BLOCKS = SOFT_BLOCKS + (HoundCell.SPARTAN, HoundCell.HARD, HoundCell.LAYER)
+ALL_BLOCKS = SOFT_BLOCKS + (HoundCell.SPARTAN, HoundCell.SPARTAN_CRACKED, HoundCell.HARD, HoundCell.LAYER)
 
 PROFILES: tuple[str, ...] = ('depth', 'pomegranate', 'safe')
 SPARTAN_HITS_TO_BREAK = 5
@@ -100,7 +106,7 @@ def is_spike(cell: int) -> bool:
 
 def is_movable_block(cell: int) -> bool:
     """会受重力下落的块：普通软块 + 斯巴达块。"""
-    return is_soft(cell) or int(cell) == int(HoundCell.SPARTAN)
+    return is_soft(cell) or is_spartan(cell)
 
 
 def grid_hard_ratio(grid: list[list[int]]) -> float:
@@ -235,15 +241,30 @@ class HoundsBrain:
         # 3) 不稳定帧（方块下落动画）：紧急情况已在上面处理；下方可走格时继续按「下」加速下落/触发下落攻击
         # （0.3.10 H14：旧版动画期间一律 wait，配合 H1 门控在白块下落动画里一站 0.9s+）
         below = self._cell_type(grid, rows, cols, r + 1, c)
-        if r + 1 < rows and is_walkable(int(below)):
-            self._prev_dir = 0
-            return HoundsAction('drop', 'falling' if state.stable else 'falling_unstable')
         if not state.stable:
+            if r + 1 < rows and is_walkable(int(below)):
+                self._prev_dir = 0
+                return HoundsAction('drop', 'falling_unstable')
             return HoundsAction('wait', 'unstable')
 
+        # 3b) 0.3.14 H19：身边石榴顺手吃（不等到低能量阈值）。
+        # 必须排在「下方可走就直接 drop」之前——否则脚下是空格时每帧都先往下掉，永远轮不到吃左侧石榴。
+        # 只要左右紧邻 POMEGRANATE 且目标格头顶安全（_walk_in_safe），优先横移吃掉再继续推进。
+        adj_pom = self._adjacent_pomegranate_action(state, r, c)
+        if adj_pom is not None:
+            self._remember_lateral(adj_pom)
+            return adj_pom
+
+        if r + 1 < rows and is_walkable(int(below)):
+            self._prev_dir = 0
+            return HoundsAction('drop', 'falling')
+
         # 4) 能量偏低 / 石榴 profile：先走安全最短路去最近石榴
-        # H12：「稳健推进」safe 把找石榴阈值放宽 1.5 倍（18s→27s），提前保能量；depth/pomegranate 不变
-        warn_s = self.energy_warn_seconds * (1.5 if self.profile == 'safe' else 1.0)
+        # H12→H20：safe 稳健推进把找石榴阈值从 1.5 倍(27) 放宽到 3.0 倍(54)。
+        # 15:57 局 Depth46 能量 46%（约 23s 续航）旧阈值 27 完全不看石榴，用户看到「身边石榴不捡直接往下挖」；
+        # 能量 2%/s 时 54% 留出 ~27s 找路+挖掘余量。depth/pomegranate 不变。
+        warn_mult = 3.0 if self.profile == 'safe' else 1.0
+        warn_s = self.energy_warn_seconds * warn_mult
         energy_critical = (state.energy is not None
                            and state.energy <= warn_s * 0.5
                            and self.profile != 'pomegranate')
@@ -295,6 +316,18 @@ class HoundsBrain:
     @staticmethod
     def _is_open(cell: int) -> bool:
         return is_walkable(cell) or int(cell) == int(HoundCell.DOG)
+
+    def _adjacent_pomegranate_action(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
+        """0.3.14 H19：左右紧邻石榴顺手吃（不挖，直接横移）；要求目标格头顶安全。"""
+        rows, cols = state.rows, state.cols
+        grid = state.grid
+        for dc, kind, reason in ((-1, 'move_left', 'adjacent_pomegranate_left'),
+                                 (1, 'move_right', 'adjacent_pomegranate_right')):
+            nc = c + dc
+            if 0 <= nc < cols and self._cell_type(grid, rows, cols, r, nc) == int(HoundCell.POMEGRANATE):
+                if self._walk_in_safe(state, r, nc):
+                    return HoundsAction(kind, reason)
+        return None
 
     def _walk_in_safe(self, state: HoundsState, r: int, c: int) -> bool:
         """0.3.9 H11：空格要踏进去前，正上方不能紧贴/隔 1 格有可落块（否则躲避逻辑会立刻把人踢回来）。"""
@@ -433,7 +466,7 @@ class HoundsBrain:
                 # （最多 5 下）打通逃生口——12-22 局右侧斯巴达 (4,3) 上方全空，却因 gap<=1&cost>1
                 # 被跳过 → 只打两下就转 wait(overhead_cornered) 死等 48s 掉命。
                 if gap <= 1 and cost > 1.0:
-                    if not (tgap < 0 and int(cell) == int(HoundCell.SPARTAN)
+                    if not (tgap < 0 and is_spartan(cell)
                             and (r, nc) not in self._exhausted):
                         continue
                 act = HoundsAction(dig_name, 'dodge_drop')
@@ -527,7 +560,7 @@ class HoundsBrain:
             # 让规划优先吃大连消块（开洞/拆悬块支撑更快）；实际按键仍只按 1 下。
             group = self._same_color_group_size(state, pos[0], pos[1], cell)
             return max(0.3, 1.0 - 0.15 * min(4, max(0, group - 1)))
-        if cell == int(HoundCell.SPARTAN):
+        if is_spartan(cell):
             if pos in self._exhausted:
                 return 0.0
             if self._spartan_pos == pos:
@@ -644,7 +677,7 @@ class HoundsBrain:
             return HoundsAction('drop', 'falling')
         if first == 'dig_down':
             cell = int(self._cell_type(grid, rows, cols, r + 1, c))
-            if cell == int(HoundCell.SPARTAN):
+            if is_spartan(cell):
                 hits = self._spartan_hits_for((r + 1, c))
                 return HoundsAction('dig_down',
                                     'break_spartan' if hits + 1 >= SPARTAN_HITS_TO_BREAK else 'hit_spartan')
@@ -654,7 +687,7 @@ class HoundsBrain:
         if first in ('dig_left', 'dig_right'):
             nc = c - 1 if first == 'dig_left' else c + 1
             cell = int(self._cell_type(grid, rows, cols, r, nc))
-            if cell == int(HoundCell.SPARTAN):
+            if is_spartan(cell):
                 return HoundsAction(first, f'dig_spartan_{nc}')
             return HoundsAction(first, f'dig_col_{nc}')
         return None
@@ -742,7 +775,10 @@ class HoundsBrain:
                     best = (cost, first)
         if best is None:
             return None
-        return self._action_for_step(state, best[1])
+        act = self._action_for_step(state, best[1])
+        if act is None:
+            return None
+        return HoundsAction(act.kind, 'pomegranate_path')
 
     def _plan_drop_support(self, state: HoundsState) -> HoundsAction | None:
         """0.3.9 H11：石榴在上方够不到时，计划去打碎它下方最近的可挖块（支撑块），让石榴掉下来。
@@ -786,6 +822,7 @@ class HoundsBrain:
                         act = self._action_for_step(state, first)
                         if act is None:
                             continue
+                        act = HoundsAction(act.kind, 'fruit_support_path')
                         score = cost + 0.1 * abs(sr - dr)
                         if best is None or score < best[0]:
                             best = (score, first, act)
@@ -828,7 +865,7 @@ class HoundsBrain:
             cell_type = int(HoundCell.SPARTAN)
         cell_type = int(cell_type)
         pos = (r, c)
-        if cell_type == int(HoundCell.SPARTAN):
+        if is_spartan(cell_type):
             if self._spartan_pos == pos:
                 self._spartan_hits += 1
             else:

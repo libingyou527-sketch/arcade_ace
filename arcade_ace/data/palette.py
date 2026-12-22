@@ -168,18 +168,30 @@ HOUNDS_BLOCK_COLOR_MIN = 0.40
 HOUNDS_PURPLE_MIN = 0.45
 HOUNDS_SPARTAN_RED_MIN = 0.04
 HOUNDS_SPARTAN_PURPLE_MIN = 0.07
-# 龟裂的斯巴达块（被打 4 下后宝石熄灭、只剩棕褐色裂纹木框）：真机截图实测 rf≈0.18 / pf≈0.005 / wf≈0 / bgf≈0.05。
-# 不认出来就会在「打四下」后把它当硬块停手（真机「图片左边的块在下方时只能打四下」）。
-HOUNDS_CRACKED_SPARTAN_RED_MIN = 0.10
+HOUNDS_SPARTAN_BG_MAX = 0.18
+# 0.3.14 H18：斯巴达两态视觉区分（完整紫火心 vs 打掉火心后的裂纹/碎木框）。
+# 完整紫火心实测 w≈0.02 / r≈0.11~0.16 / p≈0.18~0.25 / bg≈0.00~0.06；
+# 打4下后的整格木框实测 w≈0.00 / r≈0.17~0.22 / p≈0.01~0.02 / bg≈0.00，
+# 第5下前碎裂木屑（狗正在吸）实测 w≈0.04 / r≈0.12 / p≈0.03 / bg≈0.48（旧阈值 bg<0.18 会把它当空格）。
+HOUNDS_CRACKED_SPARTAN_RED_MIN = 0.08
+HOUNDS_CRACKED_SPARTAN_RED_MAX = 0.32
 HOUNDS_CRACKED_SPARTAN_PURPLE_MAX = 0.07
-HOUNDS_CRACKED_SPARTAN_WHITE_MAX = 0.14
-HOUNDS_CRACKED_SPARTAN_BG_MAX = 0.18
+HOUNDS_CRACKED_SPARTAN_WHITE_MAX = 0.06
+HOUNDS_CRACKED_SPARTAN_BG_MAX = 0.62
 # 狗位跳格确认帧数：候选离上一帧狗位 >1 格时要连续这么多帧都指向同一新格才切换（防动画帧假狗抢位）
 HOUNDS_DOG_JUMP_CONFIRM_FRAMES = 2
 HOUNDS_DOG_JUMP_BONUS = 0.45          # 与上一帧狗位同格/相邻的候选加分（时间连续性）
-HOUNDS_POMEGRANATE_RED_MIN = 0.10
-HOUNDS_POMEGRANATE_WHITE_MIN = 0.03
-HOUNDS_POMEGRANATE_BG_MIN = 0.18   # 0.3.13 H17：石榴是悬在背景上的果子（bgf 高）；低于此值且红白占比高的是龟裂斯巴达块
+# 0.3.14 H18：石榴是悬在暗背景上的红色旋涡果+白色描边，实测（脉动/呼吸各帧）：
+# w≈0.08~0.15 / r≈0.16~0.28 / p≈0.02~0.07 / bg≈0.36~0.59。
+# 旧阈值 wf<0.15、pf<0.07 太贴边：果子脉动 wf=0.15 时掉进 SPIKE，pf=0.07 时又被前面的
+# SPARTAN 分支抢走（真机 81.15/81.45s 同一颗石榴在两帧间 O→!/S 抖动）。这里放宽白/紫上限，
+# 并用 rf<0.33 + wf>=0.06 排除被网格切半的红色/背景块（它们 wf≈0.04、rf≈0.34~0.40）。
+HOUNDS_POMEGRANATE_RED_MIN = 0.12
+HOUNDS_POMEGRANATE_RED_MAX = 0.33
+HOUNDS_POMEGRANATE_WHITE_MIN = 0.06
+HOUNDS_POMEGRANATE_WHITE_MAX = 0.24
+HOUNDS_POMEGRANATE_PURPLE_MAX = 0.09
+HOUNDS_POMEGRANATE_BG_MIN = 0.25
 HOUNDS_EMPTY_BG_MIN = 0.45
 # 地刺/陷阱：格子里「不是背景、又不是任何方块/道具」的中间地带（真机地刺很细，底色占比落在两档之间）。
 # 低于 EMPTY 阈值但高于这个下限 → 判 SPIKE（不可落入、不可挖），避免狗踩上去掉血。
@@ -281,7 +293,16 @@ MACH25_CAR_ROW_Y = 0.722   # 车锚缺 car_y 时的兜底；运行期优先用 r
 # 新口径：HOLD_S=0.12 允许“刚到位就松”；松手判定改用「预测停点 = lane + vel×TAU」；tol 0.25；
 # MAX 仍 0.30（慢启动/反向刹车兜底）；COOLDOWN/REVERSE_LOCK 缩短，松手滑行中可及时反向刹车。
 MACH25_STEER_HOLD_S = 0.10       # 0.3.10 M38-beta 全局下限（实际每次按下按距离/速度由 tap_hold_bounds 给）
-MACH25_STEER_HOLD_MAX_S = 0.70   # 0.3.11 M39：350~470KM/H 实测 0.14s 按不死（位移 0~0.06 道）；上限放到 0.70 交给闭环到位/超时松手
+MACH25_STEER_HOLD_MAX_S = 0.70
+# 0.3.14 M43：15:59 局 398KM/H 连续 3 次右打 0.28~0.30s 位移 -0.08/-0.07/-0.10 道（车锚原地不动），
+# 旧逻辑到 MAX 就松手、再等冷却重按，高速度段永远攒不出位移 → 停在 lane1.55 被 1.22 的锥擦撞。
+# 超时但按转向方向位移 < STALL_PROGRESS 时，保持按住不松（最多再延 EXTEND_S），直到车真的动/到位。
+MACH25_STEER_STALL_EXTEND_S = 0.32
+MACH25_STEER_STALL_PROGRESS = 0.05
+MACH25_HIGH_SPEED_KMH = 350
+MACH25_HIGH_SPEED_ARRIVE_TOL = 0.12
+MACH25_HIGH_SPEED_COAST_TAU_S = 0.04   # 0.3.14 M44：高速段松手几乎不再滑（实测 1.74 松手即停并回落），预测惯性大幅缩短
+MACH25_HIGH_SPEED_ARRIVE_TOL = 0.12
 MACH25_STEER_ARRIVE_TOL = 0.22   # 0.3.10 M38-beta 预测停点容差
 MACH25_STEER_COAST_TAU_S = 0.28  # 0.3.10 M38-beta：实测车锚松手后仍滑 0.2~0.3s，τ 由 0.16 调到 0.28 提前松手
 MACH25_WALL_STOP_MARGIN = 0.18   # 0.3.11 M40：松手预测停点越过外沿(±2)+0.18 道 → 立即松手防撞墙
