@@ -346,7 +346,8 @@ class TestHoundsM31Spartan(unittest.TestCase):
         brain.decide(st_empty)
         self.assertIsNone(brain._spartan_pos)
 
-    def test_after_five_hits_still_visible_never_sixth_hit_and_blacklists(self) -> None:
+    def test_after_five_hits_still_visible_retries_not_blacklists(self) -> None:
+        # 0.3.16 H22（推翻 M31 永久拉黑）：发满 5 次但画面仍显示斯巴达 → 第 2 帧确认后重置到 4 续打
         brain, st = self._setup()
         brain.decide(st)
         for _ in range(SPARTAN_HITS_TO_BREAK):
@@ -354,9 +355,10 @@ class TestHoundsM31Spartan(unittest.TestCase):
         act1 = brain.decide(st)
         self.assertNotEqual(act1.kind, 'dig_down')
         act2 = brain.decide(st)
-        self.assertNotEqual(act2.kind, 'dig_down')
-        self.assertIn((5, 3), brain._exhausted)
-        self.assertEqual(brain._dig_cost(st, (5, 3), int(HoundCell.SPARTAN)), 0.0)
+        self.assertEqual(act2.kind, 'dig_down')
+        self.assertEqual(act2.reason, 'break_spartan')
+        self.assertNotIn((5, 3), brain._exhausted)
+        self.assertGreater(brain._dig_cost(st, (5, 3), int(HoundCell.SPARTAN)), 0.0)
 
     def test_cracked_spartan_reclassified_as_other_block_still_counts(self) -> None:
         brain, st = self._setup()
@@ -773,6 +775,50 @@ class TestHoundsH21EdgeSpartanNotSpike(unittest.TestCase):
         act2 = HoundsBrain('safe').decide(st2)
         self.assertEqual(act2.kind, 'dig_left')
         self.assertEqual(act2.reason, 'dig_spartan_0')
+
+
+class TestHoundsH22SpartanNotExhausted(unittest.TestCase):
+    """0.3.16 H22：5 次发包后画面仍是 SPARTAN/CRACKED，不得永久拉黑（17:06 局卡 68s 掉两命）。"""
+
+    ROWS = [
+        '.......',
+        'S......',
+        'B......',
+        'BPC....',
+        'RBPHHHD',
+        'RBBSPPC',
+        'PPPPPPP',
+        'BHHHBBB',
+        'PBPBBBB',
+    ]
+
+    def test_full_hits_still_cracked_resets_combo_and_continues(self) -> None:
+        b = HoundsBrain('safe')
+        st = make_state(self.ROWS, dog=(4, 6), energy=40.0, depth=104)
+        b._spartan_pos = (5, 6)
+        b._spartan_hits = 5
+        # 连续两帧确认仍为 C：旧版在此 _exhausted.add((5,6)) 永久无路；新版重置到 4 续打
+        b._sync_tracking(st, 4, 6)
+        b._sync_tracking(st, 4, 6)
+        self.assertNotIn((5, 6), b._exhausted)
+        self.assertEqual(b._spartan_pos, (5, 6))
+        self.assertEqual(b._spartan_hits, 4)
+        act = b.decide(st)
+        self.assertEqual(act.kind, 'dig_down')
+        self.assertEqual(act.reason, 'break_spartan')
+        self.assertGreater(b._dig_cost(st, (5, 6), int(HoundCell.SPARTAN_CRACKED)), 0.0)
+
+    def test_still_spartan_never_added_to_exhausted(self) -> None:
+        b = HoundsBrain('safe')
+        st = make_state(self.ROWS, dog=(4, 6), energy=40.0, depth=104)
+        # 反复模拟「5 次发满但没碎」的循环，5 轮都不能黑名单
+        for _ in range(5):
+            b._spartan_pos = (5, 6)
+            b._spartan_hits = 5
+            b._sync_tracking(st, 4, 6)
+            b._sync_tracking(st, 4, 6)
+            self.assertNotIn((5, 6), b._exhausted)
+            self.assertEqual(b._spartan_hits, 4)
 
 
 if __name__ == '__main__':

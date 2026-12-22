@@ -911,8 +911,12 @@ class HoundsBrain:
             elif self._spartan_hits >= SPARTAN_HITS_TO_BREAK:
                 self._spartan_over_frames += 1
                 if self._spartan_over_frames >= SPARTAN_CONFIRM_FRAMES:
-                    self._exhausted.add((sr, sc))
-                    self._reset_spartan()
+                    # 0.3.16 H22：5 次「发包」不等于 5 次命中！17:06 局连发 5 下后 C 仍在盘面，
+                    # 旧逻辑把它加入 _exhausted 永久拉黑 → 68s 无路可走连掉 2 命。
+                    # 只要画面仍是斯巴达（S/C）就绝不拉黑：把连击重置到 4，下一帧继续补最后一下。
+                    self._spartan_hits = SPARTAN_HITS_TO_BREAK - 1
+                    self._spartan_clear_frames = 0
+                    self._spartan_over_frames = 0
             else:
                 self._spartan_clear_frames = 0
                 self._spartan_over_frames = 0

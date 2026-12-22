@@ -745,6 +745,15 @@ class SnakeDuelOp(BaseArcadeGameOp):
             icell = int(state.grid[ir][ic])
             if icell == CELL_SOLID or icell == CELL_PLAYER:
                 return
+            # 0.3.16 S41：提前发键若落在观察格，还会再走一格；两格内撞墙/撞己身/敌蛇同样禁止。
+            # 17:04 局 69.17s 观察头 (6,4) 朝上、lead=(5,4) 发 LEFT：若在 (6,4) 立刻拐，
+            # 下一格 (6,3) 空、再下一格 (6,2) 是己身 → 实际拐进 (6,3) 后被围死。宁可等进 lead 格再发。
+            ir2, ic2 = obs_r + 2 * idr, obs_c + 2 * idc
+            if not (0 <= ir2 < state.rows and 0 <= ic2 < state.cols):
+                return
+            icell2 = int(state.grid[ir2][ic2])
+            if icell2 == CELL_SOLID or icell2 == CELL_PLAYER:
+                return
         same_cell = self._cmd_lock_cell == (head_r, head_c)
         if same_cell:
             # 0.3.9 S16：同一格内已发过转向键 → 不再改主意发另一个方向（要换也等蛇头走到下一格）。

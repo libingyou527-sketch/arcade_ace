@@ -11,7 +11,13 @@ from arcade_ace.data import palette
 from arcade_ace.games.snake_brain import SnakeState
 from arcade_ace.vision.color_utils import in_hsv_range
 from arcade_ace.vision.grid_board import GridBoard
-from arcade_ace.vision.snake_vision import SnakeVision, glow_background_mask, head_reject_reason
+from arcade_ace.vision.snake_vision import (
+    SnakeRawFrame,
+    SnakeVision,
+    _solid_head_step_plausible,
+    glow_background_mask,
+    head_reject_reason,
+)
 
 ROWS, COLS = 25, 29
 CELL = 32.0
@@ -479,6 +485,38 @@ class TestSnakeS30TemporalAndPerf(unittest.TestCase):
             self.assertIn(key, v.last_stage_ms)
             self.assertGreaterEqual(v.last_stage_ms[key], 0.0)
         self.assertAlmostEqual(v.last_work_scale, float(palette.SNAKE_WORK_SCALE))
+
+
+class TestSnakeVisionS41DisplacementDirection(unittest.TestCase):
+    """0.3.16 S41：17:04 局 69.45s 真头 (6,4)→(6,3) 被脖子闪断 + 旧身格反推定成 RIGHT + SOLID 假头 (6,5)。"""
+
+    def test_displacement_direction_beats_eye_direction(self) -> None:
+        labels = _empty_labels()
+        for r, c in ((10, 10), (10, 11), (11, 11), (12, 11)):
+            labels[r][c] = 'PLAYER'
+        raw = SnakeRawFrame(
+            board=_board(), labels=labels, head_cell=(10, 10),
+            head_dir=1, eyes_detected=True,  # 眼睛误判 RIGHT
+        )
+        grid = [[0] * COLS for _ in range(ROWS)]
+        prev = SnakeState(rows=ROWS, cols=COLS, grid=grid,
+                          player_body=[(10, 11), (11, 11), (12, 11)],
+                          direction=0, length=3)  # 上帧实际向上
+        st = SnakeVision().build_state(raw, prev, now=0.0)
+        self.assertIsNotNone(st)
+        self.assertEqual(st.player_body[0], (10, 10))
+        self.assertEqual(st.direction, 3)  # 真实位移 LEFT，绝不被眼睛旧朝向带成 RIGHT
+
+    def test_solid_head_behind_two_cells_rejected(self) -> None:
+        grid = [[0] * COLS for _ in range(ROWS)]
+        prev = SnakeState(rows=ROWS, cols=COLS, grid=grid,
+                          player_body=[(6, 3), (6, 4)], direction=3, length=2)  # 朝 LEFT
+        # 侧后方 2 格 (6,5) 是敌蛇/假头，不是玩家过渡头
+        self.assertFalse(_solid_head_step_plausible(prev, 6, 5))
+        # 正前方 2 格（朝 LEFT 应为 (6,1)）允许作为一步迟滞
+        self.assertTrue(_solid_head_step_plausible(prev, 6, 1))
+        # 1 格内正常允许
+        self.assertTrue(_solid_head_step_plausible(prev, 6, 2))
 
 
 if __name__ == '__main__':

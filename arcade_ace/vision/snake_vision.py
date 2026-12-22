@@ -754,6 +754,10 @@ class SnakeVision:
                             > palette.SNAKE_SOLID_HEAD_MAX_STEP):
                         # 0.3.9 S15：SOLID 格上的白眼离上次蛇头太远（蛇每步只走 1 格）→ 金豆/障碍高光
                         continue
+                    if not _solid_head_step_plausible(prev_state, row, col):
+                        # 0.3.16 S41：SOLID 头只能落在上帧蛇头 1 格内或正前方 2 格（顺向过渡），
+                        # 侧后方 2 格是敌蛇头/假头（17:04 局 (6,3)→(6,5) 跨 2 格把 DOWN 带进死路）。
+                        continue
                     include_solid = False  # 后续 body_nbrs / direction 只数 PLAYER，不数 SOLID 敌蛇身
                 body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
                 if resync:
@@ -827,6 +831,8 @@ class SnakeVision:
                 if prev_cell is not None and (
                         abs(row - prev_cell[0]) + abs(col - prev_cell[1])
                         > palette.SNAKE_SOLID_HEAD_MAX_STEP):
+                    continue
+                if not _solid_head_step_plausible(prev_state, row, col):
                     continue
                 include_solid = False
             body_nbrs = _body_neighbor_count(labels, row, col, include_solid)
@@ -1005,16 +1011,21 @@ class SnakeVision:
                 self._inv_frames = 0
         invincible = bool(generic_mode and not self._inv_uncertain)
 
-        # 朝向：眼睛检测给出的朝向优先
-        direction: int | None = raw.head_dir
+        # 朝向：S41 位移优先。白眼方向只做「没有位移/同格」时的兜底——
+        # 12-22 17:04 局 69.45s 蛇头 (6,4)→(6,3) 真实位移 LEFT，但脖子格 (6,4) 被闪效读成 SOLID，
+        # 眼睛从旧身格 (6,2) 反推成 RIGHT，门控拒绝真头后又被 SOLID 假头 (6,5) 劫持。位移是硬几何，优先。
+        direction: int | None = None
+        if prev_state is not None and prev_head is not None and head == prev_head:
+            direction = int(prev_state.direction)
+        if direction is None and prev_state is not None and prev_head is not None and head != prev_head:
+            delta = (head[0] - prev_head[0], head[1] - prev_head[1])
+            if delta in DIR_VEC:
+                direction = DIR_VEC.index(delta)
         if direction is None:
-            direction = None
+            direction = raw.head_dir
+        if direction is None:
             if prev_state is not None:
                 direction = int(prev_state.direction)
-                if prev_head is not None and head != prev_head:
-                    delta = (head[0] - prev_head[0], head[1] - prev_head[1])
-                    if delta in DIR_VEC:
-                        direction = DIR_VEC.index(delta)
             if direction is None:
                 nbrs = self._player_neighbors(head, player_cells)
                 if len(nbrs) == 1:
@@ -1022,7 +1033,7 @@ class SnakeVision:
                     if delta in DIR_VEC:
                         direction = DIR_VEC.index(delta)
             if direction is None:
-                direction = int(prev_state.direction) if prev_state is not None else 0
+                direction = 0
 
         # 0.3.9 S23：盲帧猜头（raw.head_cell=None）标记 —— 身体串联首步改按「离上帧蛇头最近」选邻格
         blind = raw.head_cell is None
@@ -1291,6 +1302,24 @@ def head_reject_reason(labels: list[list[str]] | None, row: int, col: int,
                 > palette.SNAKE_SOLID_HEAD_MAX_STEP):
             return 'solid'
     return None
+
+
+def _solid_head_step_plausible(prev_state: SnakeState | None, row: int, col: int) -> bool:
+    """S41：SOLID 过渡头只允许在上一帧蛇头 1 格内，或沿当前朝向正前方 2 格（一步过渡迟滞）。"""
+    if prev_state is None or not prev_state.player_body:
+        return True
+    pr, pc = prev_state.player_body[0]
+    dr, dc = row - pr, col - pc
+    dist = abs(dr) + abs(dc)
+    if dist <= 1:
+        return True
+    if dist > palette.SNAKE_SOLID_HEAD_MAX_STEP:
+        return False
+    d = int(prev_state.direction)
+    if not (0 <= d < len(DIR_VEC)):
+        return False
+    vr, vc = DIR_VEC[d]
+    return dr == 2 * vr and dc == 2 * vc
 
 
 def _body_neighbor_count(labels: list[list[str]], r: int, c: int, include_solid: bool = True) -> int:
