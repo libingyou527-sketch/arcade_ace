@@ -123,7 +123,8 @@ class TestMach25SteerConstants(unittest.TestCase):
         self.assertAlmostEqual(palette.MACH25_STEER_HOLD_S, 0.10)
         self.assertAlmostEqual(palette.MACH25_STEER_HOLD_MAX_S, 0.70)
         self.assertAlmostEqual(palette.MACH25_STEER_ARRIVE_TOL, 0.22)
-        self.assertAlmostEqual(palette.MACH25_STEER_COAST_TAU_S, 0.28)
+        # 0.3.19 M52：21:09 局松手滑行 τ≈0.34（249KM/H），旧 0.28 偏小
+        self.assertAlmostEqual(palette.MACH25_STEER_COAST_TAU_S, 0.34)
         self.assertAlmostEqual(palette.MACH25_STEER_COOLDOWN_S, 0.20)
         self.assertAlmostEqual(palette.MACH25_STEER_REVERSE_LOCK_S, 0.22)
         self.assertLess(palette.MACH25_STEER_HOLD_S, palette.MACH25_STEER_HOLD_MAX_S)

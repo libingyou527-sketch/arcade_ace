@@ -9,11 +9,12 @@ from __future__ import annotations
 import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, anchor_lost_expired,
+                                            estimate_cone_ttc_from_track, fit_cone_shape, fit_lane_velocity,
                                             fuse_cone_observation, hazard_effective_y, hazard_ttc,
-                                            ocr_defer_for_steer, steer_arrived, steer_arrived_predictive,
-                                            steer_edge_blocked, steer_motion_against, steer_release_reason,
-                                            steer_should_extend, steer_step_target, steer_wall_overshoot,
-                                            tap_hold_bounds)
+                                            lateral_control_steer, ocr_defer_for_steer, steer_arrived,
+                                            steer_arrived_predictive, steer_edge_blocked, steer_motion_against,
+                                            steer_release_reason, steer_should_extend, steer_step_target,
+                                            steer_wall_overshoot, tap_hold_bounds)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -527,9 +528,9 @@ class TestMach25M50ConeDistance(unittest.TestCase):
     """0.3.18 M50：锥像素高度 + 可见道路长度（car_y-y）融合距离/TTC。"""
 
     def test_size_and_growth_fuse_ttc(self) -> None:
-        # h=0.12, Kc=0.36 → y_size=0.295+0.333=0.628 ≈ y=0.62；h 由 0.10→0.12（+0.4/s）→ TTC≈0.30s
+        # 0.3.19 M54：双参数默认 Y0=0.3605（旧 YH=0.295 已废弃）；显式 k=0.36 → y_size=0.3605+0.12/0.36=0.6938
         y_est, ttc, y_size = fuse_cone_observation(0.62, 0.12, 0.56, 0.10, 0.05, 0.35, 0.36)
-        self.assertAlmostEqual(y_size, 0.628, delta=0.01)
+        self.assertAlmostEqual(y_size, 0.6938, delta=0.01)
         self.assertGreater(y_est, 0.62)
         self.assertGreater(ttc, 0.25)
         self.assertLess(ttc, 0.62)
@@ -551,6 +552,67 @@ class TestMach25M50ConeDistance(unittest.TestCase):
         self.assertFalse(Mach25Brain.trajectory_collides(xs, slow, y_rate=0.35))
         near = [Hazard(lane=0.0, y=0.55, ttc=0.20)]  # 尺寸融合后 0.20s 内撞
         self.assertTrue(Mach25Brain.trajectory_collides(xs, near, y_rate=0.35))
+
+
+class TestMach25M51M54ControlAndConeModel(unittest.TestCase):
+    """0.3.19 M51–M54：横向速度拟合、闭环控制/刹车、时序选道、双参数锥模型与 1/h TTC。"""
+
+    def test_m51_lane_velocity_ls_smooths_single_frame_noise(self) -> None:
+        # 匀速位移 x=2t，中间一帧噪声 +0.18：最小二乘仍应接近 2 道/秒
+        pts = [(0.00, 0.00), (0.05, 0.10), (0.10, 0.38), (0.15, 0.30), (0.20, 0.40)]
+        v = fit_lane_velocity(pts, 0.0, blend=1.0)
+        self.assertGreater(v, 1.4)
+        self.assertLess(v, 2.6)
+        self.assertAlmostEqual(fit_lane_velocity([(0.0, 0.0), (0.05, 0.1)], 0.0), 1.0)
+
+    def test_m52_lateral_controller_brakes_active_overshoot(self) -> None:
+        # 目标 1.0，但车 0.65 且横速 +6.9：预测停点远超目标 → 反打左刹车（-1），不能继续右按
+        self.assertEqual(lateral_control_steer(0.65, 6.9, 1.0, -1.4, 1.28), -1)
+        # 目标在右侧且速度小 → 右按；已在目标死区内且速度小 → 松手
+        self.assertEqual(lateral_control_steer(0.10, 0.0, 1.0, -1.4, 1.28), 1)
+        self.assertEqual(lateral_control_steer(0.95, 0.0, 1.0, -1.4, 1.28), 0)
+        # 贴右墙向内/向外保护：在右上限仍往右 → 0
+        self.assertEqual(lateral_control_steer(1.27, 0.0, 1.40, -1.4, 1.28), 0)
+
+    def test_m52_predictive_release_includes_response_latency(self) -> None:
+        # lane .05, v=1.2, 目标1.0, tol.22, τ.34：旧纯τ停点 .458 < .78 不松；
+        # 加上 0.08s 按键响应 + 24 道/s² 加速度后预测停点越过目标 → 应提前松手
+        self.assertFalse(steer_arrived_predictive(0.05, 1.2, 1.0, 1, 0.22, 0.34))
+        self.assertTrue(steer_arrived_predictive(0.05, 1.2, 1.0, 1, 0.22, 0.34,
+                                                 latency=0.08, accel=24.0))
+
+    def test_m53_repro_783_does_not_pick_left_cone_lane(self) -> None:
+        # 21:09 ring t=7.83：车 .63、v=-6.12，左锥 -1.05、中锥 0.0、右锥 .92/+2.10；旧静态并集选 -1.0。
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.63, lane_vel=-6.12, lane_count=5,
+                         hazards=[Hazard(2.10, 0.705), Hazard(-1.05, 0.632),
+                                  Hazard(0.0, 0.584), Hazard(0.92, 0.467)])
+        act = b.plan_lane(st, y_rate=0.85)
+        if act is not None and act.target_lane is not None:
+            self.assertGreater(abs(act.target_lane - (-1.0)), 0.15)
+
+    def test_m53_temporal_never_prefers_double_counted_stay(self) -> None:
+        # 两个远锥与当前道无关：当前道安全 → 返回 None（不再把多个远锥累加制造假威胁）
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.0, lane_count=5,
+                         hazards=[Hazard(-2.4, 0.45), Hazard(2.2, 0.42)])
+        self.assertIsNone(b.plan_lane(st, y_rate=0.35))
+
+    def test_m54_dual_parameter_cone_model_and_track_ttc(self) -> None:
+        # 合成透视逼近样本：Z=1.00/.85/.70/.55，C=.2307，dt=.05 → 碰撞零点 TTC≈.333s
+        k, y0 = 0.3288, 0.3605
+        c = 0.2307
+        hist = []
+        for i, z in enumerate((1.00, 0.85, 0.70, 0.55)):
+            y = y0 + c / z
+            hist.append((10.0 + i * 0.05, y, k * (y - y0)))
+        ttc = estimate_cone_ttc_from_track(hist, k, y0)
+        self.assertAlmostEqual(ttc, 0.183, delta=0.04)
+        # 双参数直线拟合恢复 K/Y0
+        samples = [(y0 + c / z, k * c / z) for z in (1.0, 0.85, 0.75, 0.68, 0.62, 0.56, 0.50, 0.46, 0.43, 0.40, 0.47, 0.52, 0.58, 0.64, 0.71, 0.80)]
+        kf, y0f = fit_cone_shape(samples, 0.0, 0.0)
+        self.assertAlmostEqual(kf, k, delta=0.01)
+        self.assertAlmostEqual(y0f, y0, delta=0.01)
 
 
 if __name__ == '__main__':

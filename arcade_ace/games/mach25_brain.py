@@ -53,6 +53,23 @@ ROW_DOUBLE_GAP = 0.16        # 两行锥 y 间距 ≥ 这个值 → 允许一次
 # 0.3.17 M46：反向滑行判定（负位移不是「按键没生效」；位移/横向速度任一明显逆转向即判）
 STEER_AGAINST_PROGRESS = 0.03
 STEER_AGAINST_VEL = 0.5
+# 0.3.19 M52：横向控制模型（12-22 21:09 ring 标定：按键响应≈0.08s、加速度≈24~30道/s²、松手惯性 τ≈0.34s）
+STEER_RESPONSE_LATENCY_S = 0.08
+STEER_MODEL_ACCEL = 24.0
+STEER_CONTROL_COAST_TAU_S = 0.34
+STEER_CONTROL_DEADBAND = 0.10
+STEER_BRAKE_OVERSHOOT = 0.18
+# 0.3.19 M53：时序轨迹规划（不再用静态并集/累加锥罚分）
+PLAN_TIME_HORIZON_S = 1.40
+PLAN_TIME_DT = 0.05
+PLAN_TIME_ACCEL = 26.0
+PLAN_TIME_MAX_SPEED = 6.5
+PLAN_TIME_COAST_TAU = 0.34
+PLAN_TIME_DEADBAND = 0.035
+PLAN_TIME_BRAKE_MARGIN = 0.10
+PLAN_HARD_VETO_S = 0.55
+PLAN_TARGET_BONUS = 0.45
+PLAN_TARGET_TOL = 0.18
 
 
 def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -> bool:
@@ -74,18 +91,21 @@ def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -
 
 
 def steer_arrived_predictive(lane: float, lane_vel: float, target_lane: float, direction: int,
-                             tol: float, coast_tau: float) -> bool:
-    """0.3.10 M35 / 0.3.17 M46：把横向惯性（含反向滑行）算进松手判定。
+                             tol: float, coast_tau: float, latency: float = 0.0,
+                             accel: float = 0.0) -> bool:
+    """0.3.10 M35 / 0.3.17 M46 / 0.3.19 M52：把横向惯性+按键响应延迟算进松手判定。
 
-    预测停点 = lane + lane_vel × coast_tau（带符号）。已越过目标直接算到位（单向过冲口径）；
-    尚未到目标时，只有预测停点进入「目标 ± tol」才松手——反向惯性时停点离目标更远，
-    必须继续按住刹车，既不会提前松，也不会在车还在反方向滑时误判到位。
+    预测停点 = lane + lane_vel × (coast_tau + latency) + 0.5 × dir × accel × latency × (latency + 2τ)
+    默认 latency=accel=0 时与旧公式 lane + lane_vel × τ 完全一致（旧单测/旧调用不变）。
     """
     lane = float(lane)
     target = float(target_lane)
     tau = max(0.0, float(coast_tau))
     vel = float(lane_vel)
-    stop = lane + vel * tau
+    lat = max(0.0, float(latency))
+    acc = max(0.0, float(accel))
+    d = 1.0 if direction > 0 else (-1.0 if direction < 0 else 0.0)
+    stop = lane + vel * (tau + lat) + d * 0.5 * acc * lat * (lat + 2.0 * tau)
     if direction > 0:
         if lane >= target:
             return True
@@ -236,6 +256,118 @@ def steer_wall_overshoot(lane: float, lane_vel: float, steer: int, lo: int, hi: 
     return stop < float(lo) - float(margin) or lane_f < float(lo) - float(margin) * 0.5
 
 
+def fit_lane_velocity(samples: list[tuple[float, float]], prev_vel: float = 0.0,
+                      blend: float = 0.55) -> float:
+    """M51：用最近若干帧 (mono, lane) 最小二乘拟合横向速度（道/秒，带符号），样本不足时平滑回退。"""
+    pts = [(float(t), float(x)) for (t, x) in list(samples)[-8:]]
+    if len(pts) >= 3:
+        n = float(len(pts))
+        sx = sum(t for t, _ in pts)
+        sy = sum(x for _, x in pts)
+        sxx = sum(t * t for t, _ in pts)
+        sxy = sum(t * x for t, x in pts)
+        den = n * sxx - sx * sx
+        if den > 1e-9:
+            slope = (n * sxy - sx * sy) / den
+            slope = max(-12.0, min(12.0, slope))
+            b = max(0.0, min(1.0, float(blend)))
+            return b * slope + (1.0 - b) * float(prev_vel)
+    if len(pts) >= 2:
+        dt = pts[-1][0] - pts[-2][0]
+        if 0.03 <= dt <= 0.35:
+            raw = max(-12.0, min(12.0, (pts[-1][1] - pts[-2][1]) / dt))
+            return 0.5 * raw + 0.5 * float(prev_vel)
+    return float(prev_vel)
+
+
+def lateral_control_steer(lane: float, lane_vel: float, target_lane: float | None,
+                          lo: float, hi: float, coast_tau: float = STEER_CONTROL_COAST_TAU_S,
+                          deadband: float = STEER_CONTROL_DEADBAND,
+                          overshoot_margin: float = STEER_BRAKE_OVERSHOOT) -> int:
+    """M52：位置+速度闭环横向控制。返回 -1 左 / 0 松 / +1 右。
+
+    - 预测松手停点 `lane + v*(τ+响应延迟)`；超过目标 `overshoot_margin` 且仍有外冲速度 → 反打刹车；
+    - 否则朝目标方向压键；到目标 ±deadband 且速度小 → 松手；
+    - 贴真实路墙时不向外发键（向内/刹车不受限）。
+    """
+    if target_lane is None:
+        return 0
+    x = float(lane)
+    v = float(lane_vel)
+    tgt = max(float(lo), min(float(hi), float(target_lane)))
+    err = tgt - x
+    if abs(err) <= float(deadband) and abs(v) <= 1.0:
+        return 0
+    stop = x + v * (max(0.0, float(coast_tau)) + STEER_RESPONSE_LATENCY_S)
+    if err > 0.0:
+        if stop > tgt + float(overshoot_margin) and v > 0.8:
+            d = -1
+        elif err > float(deadband):
+            d = 1
+        else:
+            d = 0
+    elif err < 0.0:
+        if stop < tgt - float(overshoot_margin) and v < -0.8:
+            d = 1
+        elif err < -float(deadband):
+            d = -1
+        else:
+            d = 0
+    else:
+        d = 0
+    if d > 0 and x >= float(hi) - 0.02:
+        return 0
+    if d < 0 and x <= float(lo) + 0.02:
+        return 0
+    return d
+
+
+def simulate_plan_trajectory(lane: float, lane_vel: float, target_lane: float,
+                             horizon: float = PLAN_TIME_HORIZON_S, dt: float = PLAN_TIME_DT,
+                             accel: float = PLAN_TIME_ACCEL,
+                             max_speed: float = PLAN_TIME_MAX_SPEED,
+                             coast_tau: float = PLAN_TIME_COAST_TAU) -> list[float]:
+    """M53：按与实车相近的横向加速/刹车/惯性模型，模拟「去 target」的未来轨迹（含 0.08s 响应延迟）。"""
+    x = float(lane)
+    v = float(lane_vel)
+    tgt = float(target_lane)
+    xs = [x]
+    steps = max(1, int(round(float(horizon) / float(dt))))
+    latency = STEER_RESPONSE_LATENCY_S
+    for i in range(steps):
+        if i * dt < latency:
+            a = 0.0
+        else:
+            err = tgt - x
+            stop = x + v * (float(coast_tau) + latency)
+            if abs(err) <= PLAN_TIME_DEADBAND and abs(v) <= 1.0:
+                a = -v / max(0.05, float(coast_tau))
+            elif err > 0.0:
+                if v < -0.8:
+                    a = accel
+                elif stop > tgt + PLAN_TIME_BRAKE_MARGIN and v > 0.8:
+                    a = -accel
+                elif v < max_speed:
+                    a = accel
+                else:
+                    a = 0.0
+            elif err < 0.0:
+                if v > 0.8:
+                    a = -accel
+                elif stop < tgt - PLAN_TIME_BRAKE_MARGIN and v < -0.8:
+                    a = accel
+                elif v > -max_speed:
+                    a = -accel
+                else:
+                    a = 0.0
+            else:
+                a = -v / max(0.05, float(coast_tau))
+        v = max(-max_speed, min(max_speed, v + a * dt))
+        x += v * dt
+        xs.append(x)
+    return xs
+
+
 def ocr_defer_for_steer(steering: bool, since_release: float, defer_s: float) -> bool:
     """0.3.9 M14：打方向窗口是否应推迟 HUD/结算 OCR（纯函数，便于单测）。
 
@@ -250,11 +382,21 @@ def ocr_defer_for_steer(steering: bool, since_release: float, defer_s: float) ->
 
 _CONE_YH = 0.295
 _CONE_SIZE_K = 0.36
+# 0.3.19 M54：双参数锥尺寸模型 h = K*(y - Y0)（12-22 21:09 局 76 样本拟合 K=0.3288,Y0=0.3605，残差 std≈0.0011）
+_CONE_MODEL_K = 0.3288
+_CONE_MODEL_Y0 = 0.3605
+_CONE_MODEL_K_RANGE = (0.26, 0.42)
+_CONE_MODEL_Y0_RANGE = (0.28, 0.45)
 _CONE_SIZE_MIN_H = 0.025
 _CONE_Y_SIZE_TOL = 0.16
 _CONE_SIZE_RATE_MIN = 0.04
 _CONE_TTC_MIN_S = 0.05
 _CONE_TTC_MAX_S = 3.0
+_CONE_TTC_MIN_H = 0.04
+_CONE_TTC_MIN_SAMPLES = 4
+_CONE_TTC_TRACK_N = 5
+_CONE_TTC_REL_TOL = 0.30
+_CONE_TTC_JUMP_MAX_S = 0.15
 
 
 @dataclass
@@ -290,17 +432,17 @@ def hazard_ttc(h: Hazard, y_rate: float = 0.35, car_y: float = 0.84) -> float:
 
 def fuse_cone_observation(y: float, h: float, y_prev: float | None, h_prev: float | None,
                           dt: float, y_rate: float, k_size: float | None = None,
-                          car_y: float = 0.84) -> tuple[float, float, float]:
-    """M50：由「锥底到车头的可见道路长度 (car_y-y)」+「锥像素高度」估距离/TTC。
+                          car_y: float = 0.84, y0: float | None = None) -> tuple[float, float, float]:
+    """M50/M54：由「锥底到车头的可见道路长度 (car_y-y)」+「锥像素高度」估距离/TTC。
 
-    透视下 h_norm = Kc*(y_bottom - YH) → y_size = YH + h_norm/Kc；
-    h 的增长速率给相对 TTC：h=Kc'/(Z0-vt) 时 TTC ≈ h/(dh/dt)。
+    0.3.19 M54 双参数标定：h_norm = K*(y - Y0) → y_size = Y0 + h_norm/K（旧单参数 YH 偏移会随远景漂移）。
+    h 的增长速率给相对 TTC：TTС ≈ h/(dh/dt)，仅作无轨迹回归时的兜底；有轨迹时改用 1/h 线性回归零点。
     返回 (y_est, ttc, y_size)；样本不可信时退回原 y / y_rate 口径。
     """
-    k = float(k_size or _CONE_SIZE_K)
+    k = float(k_size or _CONE_MODEL_K)
     if k <= 1e-6:
-        k = _CONE_SIZE_K
-    yh = _CONE_YH
+        k = _CONE_MODEL_K
+    yh = float(_CONE_MODEL_Y0 if y0 is None else y0)
     rate = max(0.14, min(1.2, float(y_rate or 0.35)))
     y_size = 0.0
     y_est = float(y)
@@ -322,6 +464,82 @@ def fuse_cone_observation(y: float, h: float, y_prev: float | None, h_prev: floa
                 ttc = 0.5 * t_y + 0.5 * t_size
     ttc = max(_CONE_TTC_MIN_S, min(_CONE_TTC_MAX_S, ttc))
     return y_est, ttc, y_size
+
+
+def fit_cone_shape(samples: list[tuple[float, float]], k_prev: float = _CONE_MODEL_K,
+                   y0_prev: float = _CONE_MODEL_Y0) -> tuple[float, float]:
+    """M54：用 (y,h) 样本最小二乘拟合 h=K*(y-Y0)，异常样本/样本不足时保持上次值。"""
+    pts = [(float(y), float(h)) for (y, h) in samples
+           if _CONE_SIZE_MIN_H <= float(h) <= 0.30 and 0.36 <= float(y) <= 0.86]
+    if len(pts) < 8:
+        return float(k_prev), float(y0_prev)
+    n = float(len(pts))
+    sy = sum(p[0] for p in pts)
+    sh = sum(p[1] for p in pts)
+    syy = sum(p[0] * p[0] for p in pts)
+    syh = sum(p[0] * p[1] for p in pts)
+    den = n * syy - sy * sy
+    if abs(den) < 1e-9:
+        return float(k_prev), float(y0_prev)
+    k = (n * syh - sy * sh) / den
+    b = (sh - k * sy) / n
+    if k <= 1e-6:
+        return float(k_prev), float(y0_prev)
+    y0 = -b / k
+    k_lo, k_hi = _CONE_MODEL_K_RANGE
+    y0_lo, y0_hi = _CONE_MODEL_Y0_RANGE
+    if not (k_lo <= k <= k_hi and y0_lo <= y0 <= y0_hi):
+        return float(k_prev), float(y0_prev)
+    # 残差中位数量级过大（说明不是同一线性模型/有遮挡）则不升级
+    errs = sorted(abs(h - k * (y - y0)) for (y, h) in pts)
+    if errs[len(errs) // 2] > 0.012:
+        return float(k_prev), float(y0_prev)
+    return k, y0
+
+
+def estimate_cone_ttc_from_track(history: list[tuple[float, float, float]],
+                                 k_size: float = _CONE_MODEL_K,
+                                 y0: float = _CONE_MODEL_Y0) -> float:
+    """M54：逐锥最近 4~5 帧用 1/h 对时间线性回归，零点即 TTC（h=K/(Z0-vt) → 1/h 线性）。
+
+    history 为 (t, y, h) 按时间升序；样本不足、h 太小、h 未增长/回归残差大或零点越界返回 0（交给 t_y 兜底）。
+    """
+    if not history:
+        return 0.0
+    tail = list(history)[-_CONE_TTC_TRACK_N:]
+    pts = [(float(t), float(h)) for (t, _y, h) in tail if float(h) >= _CONE_TTC_MIN_H]
+    if len(pts) < _CONE_TTC_MIN_SAMPLES:
+        return 0.0
+    if pts[-1][0] - pts[0][0] < 0.09:
+        return 0.0
+    # h 必须总体增长且单调（允许极小噪声），否则不是迎面逼近
+    hs = [p[1] for p in pts]
+    if hs[-1] <= hs[0] * 1.06 or any(hs[i + 1] < hs[i] * 0.92 for i in range(len(hs) - 1)):
+        return 0.0
+    t_last = pts[-1][0]
+    xs = [t - t_last for (t, _h) in pts]            # <= 0
+    ys = [1.0 / h for (_t, h) in pts]
+    n = float(len(pts))
+    sx = sum(xs)
+    sy = sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    den = n * sxx - sx * sx
+    if abs(den) < 1e-9:
+        return 0.0
+    slope = (n * sxy - sx * sy) / den
+    intercept = (sy - slope * sx) / n
+    if slope >= -0.05 or intercept <= 0.0:
+        return 0.0
+    ttc = -intercept / slope                    # 相对 t_last 的零点时间
+    if not (_CONE_TTC_MIN_S <= ttc <= _CONE_TTC_MAX_S - 0.05):
+        return 0.0
+    # 拟合残差过大 → 不可信
+    mean_inv = sum(ys) / n
+    rms = math.sqrt(sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys)) / n)
+    if rms > 0.35 * max(mean_inv, 1e-6):
+        return 0.0
+    return ttc
 
 
 @dataclass
@@ -348,6 +566,7 @@ class Mach25State:
     speed: float = 1.0                 # 相对车速（加速道具后 >1）
     clocks_collected: int = 0         # 距离触发无敌已吃的时钟数（0/1/2）
     lane_vel: float = 0.0             # 0.3.17 M46/M49：实测横向速度（道/秒，带符号）
+    target_lane: float | None = None  # 0.3.19 M52/M53：上一帧锁存目标（用于目标迟滞与轨迹连续性）
 
 
 @dataclass
@@ -695,18 +914,18 @@ class Mach25Brain:
 
         return solve(0, cur)
 
-    # ------------------------------------------------------------ 0.3.10 M38-beta 防守车道规划
+    # ------------------------------------------------------------ 0.3.10 M38-beta / 0.3.19 M53 时序轨迹防守选道
     def plan_lane(self, state: Mach25State, y_rate: float = 0.35) -> Mach25Action | None:
-        """先保命、再谈吃道具的「提前一格」防守选道（返回 None = 当前无威胁，交给 decide 做收益规划）。
+        """M53：先保命、再靠中/延续目标的时序轨迹选道（返回 None = 当前无威胁交给 decide）。
 
-        与旧 safety_dodge 的区别：
-        1. 从 y≥0.36 就评估（旧 safety 要 y≥0.55 才触发，250KM/H 只剩 ~0.5s，常常来不及）；
-        2. 同时看「纵向剩余时间 margin」与「横移所需时间」：t_hit=(0.84-y)/y_rate，
-           t_need=0.12+0.12*dist；margin 小的车道重罚，已经来不及变道的锥道直接 100+ 罚分；
-        3. 评估横移走廊：目标车道本身或扫过路径上有近处锥都罚，避免从两道锥中间斜穿/切进邻锥道；
-        4. 只要当前实际车道（浮点 lane）被任何 y∈[0.36,0.84] 的锥覆盖，stay_cost 至少 8 分，
-           即使很远也提前选边（换道是提前动作，不是贴脸闪现）；所有候选都被占才 keep。
-        5. 候选按 (cost, 距离, 靠中) 稳定排序，同一局面不会左右抖动；外侧道加 0.20 分轻微靠中。
+        与旧静态并集规划的区别：
+        1. 不再把多个锥罚分累加；每个候选目标按实车横向加速/刹车模型生成未来 1.4s 轨迹，
+           在每个锥自己的 TTC（或 y_rate 兜底）时刻取轨迹点判断是否进入 ±0.95 道；
+        2. 排序严格字典序：① 是否被 ttc≤0.55s 近锥覆盖（避开）→ ② 最早碰撞 TTC 越晚越好
+           （无碰撞最优）→ ③ 软成本（变道距离、靠中、上一帧锁存目标迟滞）；
+        3. 走廊不再按终点距离跳过中间锥：轨迹会完整扫过中间位置，近锥自然暴露；
+        4. 当前道无碰撞时保留旧约定返回 None，但若上一帧已锁存目标且目标轨迹安全，则继续给出
+           lane_plan 保持换道连续性（M52）。
         """
         if self.profile == 'first_crash' or state.invincible:
             return None
@@ -714,53 +933,32 @@ class Mach25Brain:
             return None
         lo, hi = self.lane_bounds(state.lane_count)
         cur_raw = float(state.lane)
-        # 0.3.15 M45：规划只在真实可行驶物理边界内进行（左墙 -1.40 / 右墙接触 1.46，中心上限 1.28）
         cur = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw))
         car_y = 0.84
         half = PLAN_LANE_HALF
         rate = max(0.14, min(1.2, float(y_rate or 0.35)))
-        hazards = [h for h in state.hazards if 0.30 <= hazard_effective_y(h) <= car_y + 0.03]
+        hazards = [h for h in state.hazards if 0.36 <= hazard_effective_y(h) <= car_y + 0.03]
         if not hazards:
             return None
+        horizon = PLAN_TIME_HORIZON_S
+        dt = PLAN_TIME_DT
+        max_t = (len(simulate_plan_trajectory(cur, 0.0, cur, horizon, dt)) - 1) * dt
 
-        def lane_cost(cand: float, is_stay: bool) -> float:
-            cost = 0.0
-            dist = abs(float(cand) - cur)
-            need_t = 0.0 if is_stay else 0.12 + 0.12 * dist
+        def earliest_collision(target: float) -> float:
+            xs = simulate_plan_trajectory(cur, float(state.lane_vel), float(target), horizon, dt)
+            earliest = float('inf')
             for h in hazards:
                 hy = hazard_effective_y(h)
                 if hy < 0.36:
                     continue
-                if abs(float(h.lane) - float(cand)) < half:
-                    t_hit = hazard_ttc(h, rate, car_y)
-                    margin = t_hit - need_t
-                    cost += 8.0
-                    if margin <= 0.0:
-                        cost += 120.0 + 60.0 * (0.15 - margin)
-                    elif margin < 0.50:
-                        cost += 24.0 * (0.50 - margin) / 0.50
-                    elif margin < 1.00:
-                        cost += 3.0 * (1.00 - margin)
-            if not is_stay:
-                x_lo = min(cur, float(cand)) - 0.62
-                x_hi = max(cur, float(cand)) + 0.62
-                for h in hazards:
-                    hy = hazard_effective_y(h)
-                    if hy < 0.38 or abs(float(h.lane) - float(cand)) >= half:
-                        continue
-                    if x_lo < float(h.lane) < x_hi:
-                        t_hit = hazard_ttc(h, rate, car_y)
-                        if t_hit < need_t + 0.12:
-                            cost += 35.0
-                cost += 0.70 * dist + 0.20 * abs(float(cand))
-            return cost
+                t_hit = hazard_ttc(h, rate, car_y)
+                idx = max(0, min(len(xs) - 1, int(round(max(0.0, min(t_hit, max_t)) / dt))))
+                if abs(float(xs[idx]) - float(h.lane)) < half:
+                    if t_hit < earliest:
+                        earliest = t_hit
+            return earliest
 
-        stay_cost = lane_cost(cur, True)
-        if stay_cost <= 0.0:
-            return None
-        # 候选不再只有 5 个整数车道：加入墙内可达整数道 + 相邻锥之间「安全空隙的中点」。
-        # 15:31 局锥在 -0.53 / +1.68，整数道全被 0.95 半宽覆盖，旧版只剩最左 -2（实际是墙外），
-        # 车被左墙卡在 -1.41 与锥擦撞；两锥间中点 +0.575 才是真正能过的连续车道。
+        # 候选：当前位置、墙内可达整数道、锥占用区之间的安全空隙中点、上一帧锁存目标
         cand_set: set[float] = {round(cur, 3)}
         for c in range(lo, hi + 1):
             ef = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(c)))
@@ -768,8 +966,6 @@ class Mach25Brain:
                 cand_set.add(round(ef, 3))
         blocked: list[tuple[float, float]] = []
         for h in hazards:
-            if hazard_effective_y(h) < 0.36:
-                continue
             a = max(ROAD_CENTER_MIN, float(h.lane) - half)
             b = min(ROAD_CENTER_MAX, float(h.lane) + half)
             if b > a:
@@ -788,18 +984,46 @@ class Mach25Brain:
                 if abs(mid - cur) <= 2.05:
                     cand_set.add(mid)
             pos = max(pos, b)
-        scored: list[tuple[float, float, float, float]] = []
+        prev_target = state.target_lane
+        if prev_target is not None:
+            pt = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(prev_target)))
+            cand_set.add(round(pt, 3))
+
+        stay_earliest = earliest_collision(cur)
+        if stay_earliest == float('inf'):
+            # 当前道安全：若已锁存目标且仍在安全推进，继续保持；否则交回 decide
+            if prev_target is not None:
+                pt = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(prev_target)))
+                if abs(pt - cur) >= 0.15 and earliest_collision(pt) > PLAN_HARD_VETO_S:
+                    return Mach25Action(1 if pt > cur else -1, 'lane_plan', round(pt, 2))
+            return None
+
+        scored: list[tuple[tuple[float, float, float, float, float], float]] = []
         for c in sorted(cand_set):
-            # 当前就在该位置附近 → 同一位置不算「换道」
-            if abs(float(c) - cur) < 0.08:
-                cost = stay_cost
-            else:
-                cost = lane_cost(float(c), False)
-            scored.append((cost, abs(float(c) - cur), abs(float(c)), float(c)))
+            c = float(c)
+            is_stay = abs(c - cur) < 0.08
+            earliest = stay_earliest if is_stay else earliest_collision(c)
+            dist = abs(c - cur)
+            soft = 0.0 if is_stay else (0.70 * dist + 0.20 * abs(c))
+            if prev_target is not None and abs(c - float(prev_target)) <= PLAN_TARGET_TOL:
+                soft -= PLAN_TARGET_BONUS
+            near_veto = 1.0 if earliest <= PLAN_HARD_VETO_S else 0.0
+            # 无碰撞最早 TTC=inf → 排序时 -inf 最优
+            key = (near_veto, -earliest, soft, dist, abs(c))
+            scored.append((key, c))
         scored.sort()
-        best_cost, best_dist, _, best = scored[0]
-        if best_dist < 0.15 or best_cost >= stay_cost - 0.35:
+        best_key, best = scored[0]
+        best_earliest = -best_key[1]
+        best_dist = abs(best - cur)
+        stay_key = next((k for k, c in scored if abs(c - cur) < 0.08), best_key)
+        stay_soft = stay_key[2]
+        # 没有实质改善（同一颗锥同刻撞）不为了目标迟滞硬换道
+        if best_dist < 0.15:
             return Mach25Action(0, 'lane_plan_keep', round(max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw)), 2))
+        if best_earliest < float('inf') and best_earliest <= stay_earliest + 0.05:
+            if not (prev_target is not None and abs(best - float(prev_target)) <= PLAN_TARGET_TOL
+                    and best_key[2] < stay_soft - 0.35):
+                return Mach25Action(0, 'lane_plan_keep', round(max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, cur_raw)), 2))
         return Mach25Action(1 if best > cur else -1, 'lane_plan', round(best, 2))
 
     # ------------------------------------------------------------ 0.3.17 M49 轨迹选道（先 shadow）

@@ -899,3 +899,133 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+class TestHoundsH24H25WhiteBombAndFallingTracker(unittest.TestCase):
+    """0.3.19 H24：白块硬避让；H25：视觉帧时间戳下落块提前逃生。"""
+
+    def test_death1_never_dig_down_into_white_below(self) -> None:
+        # 21:06:53 同一结构：狗 (4,6) 正下方 row5 col6=W，左格 (4,5) 可走
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '......D',
+            'HHHHHSW',
+            'HHHHHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 6), energy=83.0)
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'move_left')
+        self.assertEqual(brain._dig_cost(st, (5, 6), int(HoundCell.BLOCK_WHITE)), 0.0)
+
+    def test_death3_never_break_spartan_above_white(self) -> None:
+        # 21:08:32 同一结构：狗 (4,5)，正下方 (5,5)=S 斯巴达，(6,5)=W，左格 (4,4) 可走
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '...S.D.',
+            'HHH.HSH',
+            'HHH.HWH',
+            'HHHHHHH',
+            'HHHHHHH',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 5), energy=66.0)
+        self.assertEqual(brain._dig_cost(st, (5, 5), int(HoundCell.SPARTAN)), 0.0)
+        brain._spartan_pos = (5, 5)
+        brain._spartan_hits = 2
+        self.assertIsNone(brain._spartan_combo_action(st, 4, 5))
+        act = brain.decide(st)
+        self.assertNotIn(act.kind, ('dig_down', 'dig_left', 'dig_right', 'dig_up'))
+        self.assertEqual(act.kind, 'move_left')
+
+    def test_drop_into_shaft_ending_on_white_forbidden(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '...D...',
+            'HHH.HHH',
+            'HHHWHHH',
+            'HHHHHHH',
+            'HHHHHHH',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 3), energy=80.0)
+        edges = brain._edges(st, 4, 3)
+        self.assertFalse(any(act == 'drop' for (_r, _c, act, _cost) in edges))
+        self.assertNotEqual(brain.decide(st).kind, 'drop')
+
+    def test_horizontal_white_escape_still_allowed_for_h13(self) -> None:
+        # H13 既有逃路：狗 (4,5) 左格 (4,3)? 用相邻侧白块场景：横向挖 W 仍允许（不冲突旧 Depth116）
+        rows = [
+            'PRHW...',
+            'PHHHP..',
+            'PRHRP..',
+            'PRSRR..',
+            'WPRW.D.',
+            'OHHHHHH',
+            'PRRWPWW',
+            'RRPHHWP',
+            'WRHHHHP',
+        ]
+        brain = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 4), energy=57.0)
+        self.assertGreater(brain._dig_cost(st, (4, 3), int(HoundCell.BLOCK_WHITE)), 0.0)
+
+    def _grid_with_block(self, row: int, col: int, ch: str = 'P',
+                         dog: tuple[int, int] = (5, 3)) -> list[str]:
+        rows = [['.'] * 7 for _ in range(9)]
+        for r in range(6, 9):
+            for c in range(7):
+                rows[r][c] = 'H'
+        rows[5][1] = 'H'
+        rows[5][5] = 'H'
+        rows[dog[0]][dog[1]] = 'D'
+        rows[row][col] = ch
+        return [''.join(r) for r in rows]
+
+    def test_falling_block_tracker_triggers_before_static_gap2(self) -> None:
+        brain = HoundsBrain('safe')
+        act = None
+        for i, row in enumerate((0, 1, 2)):
+            rows = self._grid_with_block(row, 3, 'P', dog=(5, 3))
+            st = make_state(rows, dog=(5, 3), energy=80.0, ts=10.0 + i * 0.08)
+            act = brain.decide(st)
+        self.assertIsNotNone(act)
+        self.assertIn(act.kind, ('move_left', 'move_right'))
+        self.assertEqual(act.reason, 'falling_block_escape')
+
+    def test_falling_white_in_neighbor_triggers_white_escape(self) -> None:
+        brain = HoundsBrain('safe')
+        act = None
+        for i, row in enumerate((0, 1, 2)):
+            rows = self._grid_with_block(row, 4, 'W', dog=(5, 3))
+            st = make_state(rows, dog=(5, 3), energy=80.0, ts=20.0 + i * 0.08)
+            act = brain.decide(st)
+        self.assertIsNotNone(act)
+        self.assertIn(act.kind, ('move_left', 'move_right', 'dig_left', 'dig_right'))
+        self.assertEqual(act.reason, 'falling_white_escape')
+
+    def test_static_or_short_history_does_not_trigger_falling(self) -> None:
+        brain = HoundsBrain('safe')
+        act = None
+        for i in range(3):
+            rows = self._grid_with_block(2, 3, 'P', dog=(5, 3))
+            st = make_state(rows, dog=(5, 3), energy=80.0, ts=30.0 + i * 0.08)
+            act = brain.decide(st)
+        self.assertFalse((act.reason or '').startswith('falling_'))
+
+    def test_falling_tracker_requires_same_class_and_recent_frames(self) -> None:
+        brain = HoundsBrain('safe')
+        for i, ch in enumerate(('P', 'R', 'B')):
+            rows = self._grid_with_block(i, 3, ch, dog=(5, 3))
+            st = make_state(rows, dog=(5, 3), energy=80.0, ts=40.0 + i * 0.08)
+            act = brain.decide(st)
+        self.assertFalse((act.reason or '').startswith('falling_'))

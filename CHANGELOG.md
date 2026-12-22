@@ -2,6 +2,35 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.19（测试版 / beta）
+
+> 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
+
+### 噬魂犬 H24–H25（白块硬避让 + 视觉帧时间戳下落跟踪）
+
+- 证据（12-22 21:06–21:08 局 `hounds_ring_1797944813143/1797944912515`）：狗在可落白块/白块上方支撑被挖后下落砸死；OCR 方块位置无时间戳，无法判断方块是否在下落。
+- 修复：
+  - `hounds_brain.py`：新增 `_first_solid_below_is_white` / `_would_fall_onto_white` / `_dig_white_lethal`；垂直挖白块、`dig_down` 挖到白块、打白块上方支撑的斯巴达、会落到白块的 `drop` 均禁止；旁侧横挖白块保留（兼容 H13 Depth116 唯一逃路）；站在白块正上方不立即触发（兼容 H23 实盘）；`_edges` 挖掘边传真实站位 `from_pos` 防 Dijkstra 中途方向误判。
+  - `hounds_brain.py` / `soul_hounds.py`：`GridMotionTracker` 维护最近 6 帧 `(ts, grid_sig, dog_pos)`，时间倒退或帧间隔 >0.30s 清历史；最近 3 帧同列同类块连续下移≥1 格且距狗≤3 行判 `falling_cols`；`decide` 在头顶 immediate 逃生后新增狗列任意落块 `falling_block_escape`、邻列白块下落 `falling_white_escape`；`HoundsState.ts` 与 ring `ts` 写入；urgent 集合新增对应 reason。
+- 回归：`tests/test_hounds_brain.py` 新增 `TestHoundsH24H25WhiteBombAndFallingTracker` 8 项；离线回放 `hounds_ring_1797944813143_lives3to2.json`、`hounds_ring_1797944912515_lives1to0.json`，死亡前不再选 `dig_down` 挖白块/打斯巴达；H23 站白块吃石榴与横挖边界保留，68 项单测 OK。
+
+### 25 马赫 M51–M54（横向速度平滑、双参数锥模型/TTC、时序选道、位置+速度闭环）
+
+- 证据（21:09 局 `mach25_ring_1797944951106.json` 104 帧）：t=7.83 车 .629/v=-6.12，旧 TTC 中锥 0@y.584 达 .98，旧 planner 选 -1.0 后 7.95 翻 +1.0 导致撞停；旧 τ=0.28 与实测 0.34–0.37 偏差，反向松手滑行被 M47 抑制后无主动刹车。
+- 修复：
+  - `mach25_brain.py`：M51 `fit_lane_velocity` 最近 8 帧最小二乘 + 平滑；M52 `lateral_control_steer` 位置+速度闭环、预测停点越过目标时主动反打刹车（输出与 err 反向的控制量）；`steer_arrived_predictive` 增响应延迟/加速项（默认 0 兼容旧公式）；M53 `simulate_plan_trajectory` + 重写 `plan_lane` 按 1.4s 时序轨迹与最早碰撞时间选道、目标锁存 ±0.18 加分、硬否决 0.55s；M54 `fit_cone_shape` 最小二乘拟合双参数 `y_size=Y0+h/K`（默认 K=0.3288、Y0=0.3605，限幅且残差中位≤0.012 才更新）、`estimate_cone_ttc_from_track` 对最近 5 个 `1/h` 做线性回归 TTC（≥4 样本、跨度≥0.09s、增幅≥6%、拟合 RMS≤0.35×均值才用），与 `t_y` 偏差 >30% 回退 `t_y`。
+  - `mach25.py`：`_update_lane_from_anchor` 维护 `_lane_samples` 并接 `fit_lane_velocity`，丢锚>0.36s 清样本与速度防恢复瞬间假速度；`_enrich_hazard_distances` 采样 `(y,h)`、拟合双参数并 EMA(0.85/0.15) 慢更，`_haz_tracks` 存 6 帧历史，TTC 用平滑后的全局 `_hazard_y_rate` 计算 `t_y`（修复局部 dy 噪声把 0.3s 误估成 0.6s），加入向上跳变限速 0.15s；`play_loop` 接入目标锁存 0.22s、`prev_target` 强保持（未被硬否决且未到位时）、`lateral_control_steer` 决策（`lane_plan_ctrl` / `lane_plan_brake` / `lane_plan_keep`），主动刹车绕过 M47 反向抑制；`_predict_arrived` 低速段加入 0.08s 延迟与 24 道/s²，高速段保持旧纯 τ 口径；ring 增 `cone_y0/lane_n/target`。
+  - `palette.py`：`MACH25_STEER_COAST_TAU_S` 0.28→0.34，新增 M52 延迟/加速度/死区/过冲、目标锁存、双参数锥模型与 TTC 常量。
+- 自检两遍：
+  1. 冲突检查：M42 浮点目标、M43 停滞延长、M44 高速松手、M45 边界、M46 反向滑行带符号停点、M47 反向抑制 0.14s（仅主动刹车绕过）、M48 丢锚 0.12s 松手、M49 shadow、M50 `Hazard` 旧构造与无 h/w 回退均保留；高速段仍走旧 τ。
+  2. 失败模式与离线回放：真实 ring 逐帧重建 `hz_obs` 并接新 `_enrich` + planner + 控制器，t=7.83 由旧选 -1.0/7.95 翻 +1.0 变为 `lane_plan_keep` 保持 0.63→0.57，全程不再切换极左目标；TTC 由旧 0@.584=0.98 收窄到 0.30，左锥 -1.05@.632=0.25；K/Y0 稳定在 0.3288/0.3605；`fit_cone_shape` 恢复参数误差≤0.01、TTC 回归误差≤0.04、双计数 stay 不误选、M52 过冲反打与贴边保护、M51 单帧噪声均有单测。
+- 回归：`tests/test_mach25_brain.py` 新增 `TestMach25M51M54ControlAndConeModel` 6 项并更新 M50 双参数期望；`tests/test_mach25_vision.py` τ 期望更新为 0.34。
+
+### 验证
+
+- 全量单测 386 项 OK、AST 61 文件 0 错、strict 通过；版本 v0.3.19 / versionCode 40（测试版）。改动后需彻底退出并重启 ZZZ-OD。
+- 真机关注：25 马赫 ring `hz_obs/k_size/cone_y0/lane_n/target` 与真实 TTC/撞锥率、是否出现反向刹车抖动；噬魂犬白块下落与能量耗尽前回能情况。
+
 ## v0.3.18（测试版 / beta）
 
 > 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。

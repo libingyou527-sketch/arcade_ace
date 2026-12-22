@@ -66,7 +66,8 @@ HOUNDS_MIN_CMD_GAP_S = 0.11    # 任意两次出招最小间隔：覆盖 90ms �
 HOUNDS_STRICT_HOLD_MAX_S = 0.35  # 0.3.10 H14：逃生阀 0.9→0.35s，动画久不停时不再把狗按死等待
 _HOUNDS_URGENT_REASONS = ('dodge_drop', 'overhead_break_up', 'hit_spartan', 'break_spartan', 'spike_escape', 'spike_escape_dig',
                           'spike_escape_up', 'spike_escape_jump', 'breakout_drop', 'breakout_dig',
-                          'breakout_side', 'breakout_up', 'breakout_jump', 'laser')
+                          'breakout_side', 'breakout_up', 'breakout_jump', 'laser',
+                          'white_escape', 'white_escape_jump', 'falling_block_escape', 'falling_white_escape')
 _HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up')  # H14：drop 立即发（下落加速/下落攻击安全且提速）
 # 0.3.8 H2：生命减少时把最近 1.5s 诊断环形缓冲落盘（限条数/大小，每局最多 3 次；不是每帧写盘）
 HOUNDS_RING_SECONDS = 1.5
@@ -259,6 +260,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
             depth=self._depth,
             laser_cols=raw.laser_cols,
             frame_id=raw.frame_id,
+            ts=float(now),
             idle_seconds=idle_seconds,
         )
         action = self.brain.decide(state)
@@ -353,6 +355,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
             base = self.round_started_at if self.round_started_at > 0 else now
             rec = {
                 't': round(now - base, 3),
+                'ts': round(float(state.ts), 3),
                 'depth': int(self._depth),
                 'lives': self._lives,
                 'energy': self._energy,

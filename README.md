@@ -1,10 +1,10 @@
 # 电玩店街机大师（arcade_ace）
 
-> ⚠️ **测试版声明**：当前 `v0.3.18` 为测试版（beta），其中 **25 马赫功能仍属测试性质**，识别/控制策略尚在迭代验证，可能出现异常；仅建议用于测试与反馈，不建议作为稳定版使用。
+> ⚠️ **测试版声明**：当前 `v0.3.19` 为测试版（beta），其中 **25 马赫功能仍属测试性质**，识别/控制策略尚在迭代验证，可能出现异常；仅建议用于测试与反馈，不建议作为稳定版使用。
 
 面向 [ZZZ-OD（绝区零一条龙）](https://github.com/OneDragon-Anyone/ZZZ-OD) 的第三方插件：自动游玩六分街「金手指电玩店」的四款街机小游戏，帮你拿高分、做成就。
 
-作者：[libingyou527-sketch](https://github.com/libingyou527-sketch) · 仓库：<https://github.com/libingyou527-sketch/arcade_ace> · 当前版本：**v0.3.18（测试版）**
+作者：[libingyou527-sketch](https://github.com/libingyou527-sketch) · 仓库：<https://github.com/libingyou527-sketch/arcade_ace> · 当前版本：**v0.3.19（测试版）**
 
 ## 支持的小游戏
 

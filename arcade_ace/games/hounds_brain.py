@@ -82,6 +82,13 @@ RISK_COMMIT_S = 0.9
 EARLY_HARVEST_DEPTH = 100
 EARLY_HARVEST_MAX_COST = 5.0
 EARLY_COLLECT_COMMIT_S = 0.22
+# 0.3.19 H25：用视觉帧时间戳序列识别“正在下落”的块（只提前触发已有头顶逃生，不改寻路权重）。
+# 条件从严：同一列最近实体块同类、连续 3 帧中明显下移 >=1 格，且 3 帧跨度 <=0.6s；单帧顶部抖动不触发。
+FALLING_LOOKBACK_ROWS = 3
+FALLING_HISTORY_LOOKBACK_ROWS = 6
+FALLING_HISTORY_S = 0.60
+FALLING_FRAME_GAP_S = 0.30
+FALLING_MAX_SAMPLES = 6
 
 
 def is_soft(cell: int) -> bool:
@@ -144,6 +151,95 @@ def board_looks_invalid(hard_ratio: float, dog_found: bool,
     return float(hard_ratio) >= float(any_dog_threshold) or board_looks_ended(hard_ratio, dog_found, threshold)
 
 
+class GridMotionTracker:
+    """H25：最近若干帧网格的轻量运动跟踪（纯逻辑，供下落块提前预警）。
+
+    只比较同一列、狗所在行上方的“最近实体块”：连续 3 帧里同类块所在行严格下移（第 3 帧 > 第 2 帧，
+    第 2 帧 >= 第 1 帧），且当前块距狗不超过 FALLING_LOOKBACK_ROWS 行，才认为它正在下落。
+    盘面滚动/长时间断帧会清空历史，避免把滚屏误当落块。
+    """
+
+    def __init__(self) -> None:
+        self._samples: list[tuple[float, tuple[tuple[int, ...], ...], tuple[int, int]]] = []
+
+    def reset(self) -> None:
+        self._samples.clear()
+
+    def update(self, ts: float, grid: list[list[int]], dog_pos: tuple[int, int] | None) -> None:
+        if ts <= 0 or dog_pos is None:
+            return
+        if self._samples:
+            last_ts = self._samples[-1][0]
+            if ts < last_ts - 1e-6 or ts - last_ts > FALLING_FRAME_GAP_S:
+                self._samples.clear()
+        sig = tuple(tuple(int(v) for v in row) for row in grid)
+        self._samples.append((float(ts), sig, (int(dog_pos[0]), int(dog_pos[1]))))
+        cutoff = float(ts) - FALLING_HISTORY_S
+        self._samples = [s for s in self._samples if s[0] >= cutoff]
+        if len(self._samples) > FALLING_MAX_SAMPLES:
+            del self._samples[:len(self._samples) - FALLING_MAX_SAMPLES]
+
+    @staticmethod
+    def _nearest_block(grid: tuple[tuple[int, ...], ...] | list[list[int]],
+                       r: int, c: int, max_rows: int) -> tuple[int, int] | None:
+        rows = len(grid)
+        for off in range(1, max_rows + 1):
+            rr = r - off
+            if rr < 0 or rr >= rows:
+                break
+            if c < 0 or c >= len(grid[rr]):
+                return None
+            cell = int(grid[rr][c])
+            if cell in (int(HoundCell.EMPTY), int(HoundCell.POMEGRANATE),
+                        int(HoundCell.OTHER), int(HoundCell.DOG)):
+                continue
+            return rr, cell
+        return None
+
+    def _falling_at(self, r: int, c: int) -> tuple[int, int, int] | None:
+        """(col) 是否正在下落；返回 (gap, cell, moved_rows)。"""
+        if len(self._samples) < 3:
+            return None
+        s_cur, s_prev, s_prev2 = self._samples[-1], self._samples[-2], self._samples[-3]
+        if s_cur[0] - s_prev[0] > FALLING_FRAME_GAP_S or s_prev[0] - s_prev2[0] > FALLING_FRAME_GAP_S:
+            return None
+        if s_cur[0] - s_prev2[0] > FALLING_HISTORY_S:
+            return None
+        cur = self._nearest_block(s_cur[1], r, c, FALLING_LOOKBACK_ROWS + 1)
+        if cur is None:
+            return None
+        cur_r, cur_cell = cur
+        if not is_movable_block(cur_cell):
+            return None
+        prev = self._nearest_block(s_prev[1], r, c, FALLING_HISTORY_LOOKBACK_ROWS)
+        prev2 = self._nearest_block(s_prev2[1], r, c, FALLING_HISTORY_LOOKBACK_ROWS)
+        if prev is None or prev2 is None:
+            return None
+        pr, pcell = prev
+        p2r, p2cell = prev2
+        if pcell != cur_cell or p2cell != cur_cell:
+            return None
+        if cur_r > pr and pr >= p2r:
+            gap = max(0, (r - 1) - cur_r)
+            return gap, cur_cell, cur_r - pr
+        return None
+
+    def falling_cols(self, grid: list[list[int]], dog_pos: tuple[int, int] | None) -> dict[int, tuple[int, int, int]]:
+        """返回狗所在列及左右相邻列中正在下落的最近块：{col: (gap, cell, moved_rows)}。"""
+        if dog_pos is None or len(self._samples) < 3:
+            return {}
+        rows, cols = len(grid), len(grid[0]) if grid else 0
+        r, c = int(dog_pos[0]), int(dog_pos[1])
+        out: dict[int, tuple[int, int, int]] = {}
+        for col in (c - 1, c, c + 1):
+            if col < 0 or col >= cols:
+                continue
+            item = self._falling_at(r, col)
+            if item is not None:
+                out[col] = item
+        return out
+
+
 @dataclass
 class HoundsState:
     """一帧噬魂犬棋盘的抽象状态。"""
@@ -159,6 +255,7 @@ class HoundsState:
     depth: int = 0
     laser_cols: tuple[int, ...] = field(default_factory=tuple)
     frame_id: int = 0
+    ts: float = 0.0             # H25：本帧视觉观测时间戳（秒，单调递增即可；0=未提供）
     idle_seconds: float = 0.0   # 狗停滞在同一格的时间（操作层统计，供外部诊断保留）
 
 
@@ -205,6 +302,9 @@ class HoundsBrain:
         # 0.3.10 H13：风险路径提交（只对「已在提交格且未过期」时抑制头顶 escape）
         self._commit_pos: tuple[int, int] | None = None
         self._commit_until: float = 0.0
+        # 0.3.19 H25：视觉帧时间戳序列（下落块预警）
+        self._motion: GridMotionTracker = GridMotionTracker()
+        self._last_motion_row: int | None = None
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -216,6 +316,10 @@ class HoundsBrain:
             return HoundsAction('wait', 'dog_out_of_grid')
         self._last_dog_cell = (r, c)
         self._maybe_reset_scroll_caches(state)
+        if self._last_motion_row is not None and self._last_motion_row != r:
+            self._motion.reset()
+        self._last_motion_row = r
+        self._motion.update(float(state.ts), grid, (r, c))
 
         if self.avoid_laser and state.laser_cols and c in set(state.laser_cols):
             return HoundsAction('crouch', 'laser')
@@ -256,6 +360,26 @@ class HoundsBrain:
             self._commit_pos = None
             self._commit_until = 0.0
 
+        # 1b) 0.3.19 H25：视觉帧时间戳序列显示狗列（或邻列白块）正在下落，且已进入 3 格内 →
+        # 不等单帧静止 gap 判据，提前走已有的头顶逃生。只换 reason 让日志/紧急门控可辨，不改寻路权重。
+        if not self._commit_active(r, c):
+            falling = self._motion.falling_cols(grid, (r, c))
+            dog_fall = falling.get(c)
+            nb_white = [col for col, (_gap, cell, _mv) in falling.items()
+                        if col != c and int(cell) == int(HoundCell.BLOCK_WHITE)]
+            if dog_fall is not None or nb_white:
+                if dog_fall is not None:
+                    fthreat = (int(dog_fall[0]), int(dog_fall[1]))
+                    freason = 'falling_block_escape'
+                else:
+                    fthreat = (int(falling[nb_white[0]][0]), int(HoundCell.BLOCK_WHITE))
+                    freason = 'falling_white_escape'
+                escape = self._escape_overhead(state, r, c, fthreat)
+                if escape is not None and escape.kind != 'wait':
+                    escape = HoundsAction(escape.kind, freason)
+                    self._remember_lateral(escape)
+                    return escape
+
         # 2) 斯巴达 5 连击：一旦开打就连续打满；不稳定帧同样不能空拍
         combo = self._spartan_combo_action(state, r, c)
         if combo is not None:
@@ -266,7 +390,8 @@ class HoundsBrain:
         # （0.3.10 H14：旧版动画期间一律 wait，配合 H1 门控在白块下落动画里一站 0.9s+）
         below = self._cell_type(grid, rows, cols, r + 1, c)
         if not state.stable:
-            if r + 1 < rows and is_walkable(int(below)):
+            if (r + 1 < rows and is_walkable(int(below))
+                    and not self._first_solid_below_is_white(state, r + 1, c)):
                 self._prev_dir = 0
                 return HoundsAction('drop', 'falling_unstable')
             return HoundsAction('wait', 'unstable')
@@ -291,7 +416,8 @@ class HoundsBrain:
                 self._remember_lateral(collect)
                 return collect
 
-        if r + 1 < rows and is_walkable(int(below)):
+        if (r + 1 < rows and is_walkable(int(below))
+                and not self._first_solid_below_is_white(state, r + 1, c)):
             self._prev_dir = 0
             return HoundsAction('drop', 'falling')
 
@@ -368,6 +494,8 @@ class HoundsBrain:
             cell = int(self._cell_type(grid, rows, cols, r, nc))
             if cell not in (int(HoundCell.POMEGRANATE), int(HoundCell.OTHER)):
                 continue
+            if self._would_fall_onto_white(state, r, nc):
+                continue   # H24：道具悬在白块上方，走过去会落上去
             if allow_unsafe or self._walk_in_safe(state, r, nc):
                 if cell == int(HoundCell.POMEGRANATE):
                     return HoundsAction(kind, f'adjacent_pomegranate_{side}')
@@ -436,6 +564,8 @@ class HoundsBrain:
             self._dig_hits = 0
             self._commit_pos = None
             self._commit_until = 0.0
+            self._motion.reset()
+            self._last_motion_row = None
 
     def _gap_above(self, grid: list[list[int]], r: int, c: int) -> tuple[int, int]:
         """狗/目标格 (r,c) 与正上方最近实体块之间的空格数；上方全空返回 (-1, EMPTY)。
@@ -452,6 +582,63 @@ class HoundsBrain:
                 continue
             return gap, cell
         return -1, int(HoundCell.EMPTY)
+
+    def _first_solid_below_is_white(self, state: HoundsState, r: int, c: int) -> bool:
+        """H24：从 (r,c) 往下跳过空格，最先碰到的实体块（含紧邻下一格）是白块。"""
+        rows, grid = state.rows, state.grid
+        for rr in range(r + 1, rows):
+            cell = int(grid[rr][c])
+            if self._is_open(cell):
+                continue
+            return cell == int(HoundCell.BLOCK_WHITE)
+        return False
+
+    def _would_fall_onto_white(self, state: HoundsState, r: int, c: int) -> bool:
+        """H24：横向走进 (r,c) 后是否会掉到白块上。
+
+        - 紧邻下方是实体（包括白块本身）→ 狗只是站在这块实体上，不会触发下落（H23 真机盘 dog 可直接
+          站在白块上方吃旁边石榴 / 走开，不误逃）；只有紧邻下方是空格、继续下落的第一块实体是白块才禁止。
+        """
+        rows, grid = state.rows, state.grid
+        if r + 1 >= rows:
+            return False
+        first_below = int(grid[r + 1][c])
+        if not self._is_open(first_below):
+            return False
+        for rr in range(r + 1, rows):
+            cell = int(grid[rr][c])
+            if self._is_open(cell):
+                continue
+            return cell == int(HoundCell.BLOCK_WHITE)
+        return False
+
+    def _dig_white_lethal(self, state: HoundsState, tr: int, tc: int,
+                          from_pos: tuple[int, int] | None = None) -> bool:
+        """H24：挖 (tr,tc) 是否会把狗送到白块上/打爆白块。
+
+        ① 垂直挖白块（dig_down/dig_up）禁止（21:06:53 狗 (4,6) 连续 dig_down 正下方 row5 col6=W，
+           1.66s 后掉命）；横向挖旁侧白块保留（H13 Depth116 唯一逃路 dig_left 旁侧 W，不冲突）。
+        ② 目标本身不是白块，但正下方隔空最先实体是白块：dig_down 会挖空后落到白块上 → 禁止
+           （21:08:32 打碎 (5,5) 斯巴达后落到 (6,5) 白块上掉命）。
+        ③ 斯巴达无论从哪个方向打，其下方是白块都不打（H22 的 5 连击也不能把它打完让狗掉上去）。
+        """
+        rows, cols = state.rows, state.cols
+        src = from_pos if from_pos is not None else state.dog_pos
+        if not (0 <= tr < rows and 0 <= tc < cols) or src is None:
+            return False
+        cell = int(state.grid[tr][tc])
+        dr = tr - src[0]
+        dc = tc - src[1]
+        if cell == int(HoundCell.BLOCK_WHITE):
+            return not (dr == 0 and dc != 0)
+        if self._is_open(cell):
+            return False
+        below_white = self._first_solid_below_is_white(state, tr, tc)
+        if not below_white:
+            return False
+        if dr == 1 and dc == 0:
+            return True
+        return is_spartan(cell)
 
     def _overhead_threat(self, state: HoundsState, r: int, c: int) -> tuple[int, int] | None:
         """(r,c) 正上方最近实体块是可落块 → 返回 (gap, cell)；否则 None。"""
@@ -504,6 +691,8 @@ class HoundsBrain:
             if tgap >= 0 and is_movable_block(tcell):
                 continue
             if is_walkable(cell):
+                if self._would_fall_onto_white(state, r, nc):
+                    continue   # H24：不横移进会掉到白块上的格子
                 cost = 1.0
                 act = HoundsAction(move_name, 'dodge_drop')
             else:
@@ -538,7 +727,7 @@ class HoundsBrain:
         # 左右都堵死 → 向下闪：先看空格（落），再看一下能破的软块/百层石块
         if r + 1 < rows:
             below = int(grid[r + 1][c])
-            if is_walkable(below):
+            if is_walkable(below) and not self._first_solid_below_is_white(state, r + 1, c):
                 self._prev_dir = 0
                 return HoundsAction('drop', 'flash_down')
             cost = self._dig_cost(state, (r + 1, c), below)
@@ -598,9 +787,12 @@ class HoundsBrain:
                     stack.append((nr, nc))
         return len(seen)
 
-    def _dig_cost(self, state: HoundsState, pos: tuple[int, int], cell: int) -> float:
-        """破坏该格需要的攻击次数；0 = 不可破坏/不可通行。"""
+    def _dig_cost(self, state: HoundsState, pos: tuple[int, int], cell: int,
+                  from_pos: tuple[int, int] | None = None) -> float:
+        """破坏该格需要的攻击次数；0 = 不可破坏/不可通行。from_pos=计算该边的起点（默认狗当前格）。"""
         cell = int(cell)
+        if self._dig_white_lethal(state, pos[0], pos[1], from_pos=from_pos):
+            return 0.0   # 0.3.19 H24：白块本身/白块上方支撑一律不可挖（不靠权重，硬禁止）
         if self._is_invincible(pos):
             return 0.0
         if is_soft(cell):
@@ -639,6 +831,8 @@ class HoundsBrain:
             if is_spike(cell):
                 continue
             if is_walkable(cell):
+                if self._would_fall_onto_white(state, r, nc):
+                    continue   # H24：不走进会掉到白块上的格子
                 if not relaxed and not self._walk_in_safe(state, r, nc):
                     continue
                 if self._edge_blocked((r, c), move_name):
@@ -649,7 +843,7 @@ class HoundsBrain:
                 out.append((r, nc, move_name, cost))
             else:
                 # 0.3.9 H11：从侧面挖块不进入该列，即使块上方有悬块也允许（先拆支撑/清障）
-                cost = self._dig_cost(state, (r, nc), cell)
+                cost = self._dig_cost(state, (r, nc), cell, from_pos=(r, c))
                 if cost > 0.0:
                     out.append((r, nc, dig_name, cost + self._cell_penalty(state, r, nc)))
         if r + 1 < rows:
@@ -657,10 +851,12 @@ class HoundsBrain:
             if is_spike(cell):
                 return out
             if is_walkable(cell):
-                if relaxed or self._walk_in_safe(state, r + 1, c):
+                if self._first_solid_below_is_white(state, r + 1, c):
+                    pass   # H24：落到白块上的落点不可进入
+                elif relaxed or self._walk_in_safe(state, r + 1, c):
                     out.append((r + 1, c, 'drop', 1.0 + self._cell_penalty(state, r + 1, c)))
             else:
-                cost = self._dig_cost(state, (r + 1, c), cell)
+                cost = self._dig_cost(state, (r + 1, c), cell, from_pos=(r, c))
                 if cost > 0.0:
                     out.append((r + 1, c, 'dig_down', cost + self._cell_penalty(state, r + 1, c)))
         return out
@@ -787,6 +983,8 @@ class HoundsBrain:
             kind = 'dig_left'
         else:
             kind = 'dig_right'
+        if self._dig_white_lethal(state, sp[0], sp[1]):
+            return None   # H24：H22 的 5 连击也不能打白块本体/白块上方支撑
         reason = 'break_spartan' if self._spartan_hits + 1 >= SPARTAN_HITS_TO_BREAK else 'hit_spartan'
         return HoundsAction(kind, reason)
 
@@ -800,7 +998,8 @@ class HoundsBrain:
                 continue
             cell = int(grid[r][nc])
             if is_walkable(cell):
-                options.append((2.0, HoundsAction(move_name, 'spike_escape')))
+                if not self._would_fall_onto_white(state, r, nc):
+                    options.append((2.0, HoundsAction(move_name, 'spike_escape')))
             elif self._dig_cost(state, (r, nc), cell) > 0.0:
                 options.append((1.4, HoundsAction(dig_name, 'spike_escape_dig')))
         if options:
@@ -893,7 +1092,8 @@ class HoundsBrain:
                 if sr >= rows:
                     continue
                 support_cell = int(grid[sr][pc])
-                if self._dig_cost(state, (sr, pc), support_cell) <= 0.0:
+                test_from = (sr, pc - 1) if pc - 1 >= 0 else (sr, pc + 1)
+                if self._dig_cost(state, (sr, pc), support_cell, from_pos=test_from) <= 0.0:
                     continue
                 for (tr, tc, kind) in ((sr, pc - 1, 'dig_right'), (sr, pc + 1, 'dig_left'), (sr + 1, pc, 'dig_up')):
                     if not (0 <= tr < rows and 0 <= tc < cols):
