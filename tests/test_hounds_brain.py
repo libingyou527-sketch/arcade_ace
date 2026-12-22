@@ -26,6 +26,7 @@ from arcade_ace.games.hounds_brain import (
     MOVE_BLOCK_S,
     MOVE_FAIL_LIMIT,
     SPARTAN_HITS_TO_BREAK,
+    board_looks_ended,
     grid_hard_ratio,
     is_walkable,
 )
@@ -265,6 +266,14 @@ class TestHoundsM31Planner(unittest.TestCase):
         g1 = [[HoundCell.EMPTY, HoundCell.HARD], [HoundCell.HARD, HoundCell.HARD]]
         self.assertAlmostEqual(grid_hard_ratio(g1), 0.75)
         self.assertEqual(grid_hard_ratio([[HoundCell.EMPTY]]), 0.0)
+        # 0.3.11 H16：15:00 局 Depth166 活局硬格 68% 且单帧丢狗，旧阈值 0.55 误判 ended；新判据绝不触发
+        self.assertFalse(board_looks_ended(0.68, dog_found=False))
+        self.assertFalse(board_looks_ended(0.91, dog_found=False))
+        # 真正结算/遮罩：几乎全盘 HARD（≥0.92）且找不到狗才会触发
+        self.assertTrue(board_looks_ended(0.92, dog_found=False))
+        self.assertTrue(board_looks_ended(1.0, dog_found=False))
+        # 找到狗就说明盘面还在（哪怕 HARD 很多）永不触发
+        self.assertFalse(board_looks_ended(1.0, dog_found=True))
 
 
 class TestHoundsM31Spartan(unittest.TestCase):

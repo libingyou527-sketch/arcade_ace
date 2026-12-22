@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import IntEnum
 import time
@@ -297,6 +298,86 @@ def escape_dir(state: SnakeState, cur_dir: int) -> int | None:
         if not next_cell_blocked(state, d):
             return d
     return None
+
+
+def blind_safety_plan(rows: int, cols: int, grid: list[list[int]], head: tuple[int, int] | None,
+                      cur_dir: int, age: float, cell_dt: float, body: Iterable[tuple[int, int]] = (),
+                      ahead_cells: int = 3) -> tuple[int, int, int, str, int] | None:
+    """0.3.11 S37：盲帧/门控冻结时的纯函数外推保命规划。
+
+    12-22 14:58 局：蛇头在 (10,3) 吃完贴墙豆后视觉看丢（raw.head_cell=None），旧版直接保持
+    LEFT 直行，实际按 ~0.2s/格 前进，0.9s 后越界撞墙。这里按头龄把最后确认头沿当前朝向
+    外推 steps=floor(age/cell_dt) 格，检查投影位置前方 1..ahead_cells 格（越界/SOLID/PLAYER/
+    body）。命中时从投影格（并兼容滞后 1 格的探针位）挑一条垂直方向：优先 runway 最长，
+    并列按 (cur+1, cur+3) 顺序（LEFT 时先 UP 后 DOWN），保证结果确定。
+    返回 (base_r, base_c, escape_dir, blocked_kind, steps)；前方安全或参数非法返回 None。
+    """
+    if head is None or rows <= 0 or cols <= 0:
+        return None
+    hr, hc = int(head[0]), int(head[1])
+    if not _in_bounds(rows, cols, hr, hc):
+        return None
+    cur = int(cur_dir) % 4
+    steps = int(max(0.0, float(age)) / max(0.06, float(cell_dt)))
+    steps = max(0, min(steps, 12))
+    vr, vc = DIR_VEC[cur]
+    br, bc = hr + vr * steps, hc + vc * steps
+    while steps > 0 and not _in_bounds(rows, cols, br, bc):
+        steps -= 1
+        br, bc = hr + vr * steps, hc + vc * steps
+    body_set = set(body or ())
+    body_set.discard((hr, hc))  # 旧身体列表可能还含头本身，不把自己算障
+
+    def _blocked(r: int, c: int) -> str | None:
+        if not _in_bounds(rows, cols, r, c):
+            return '墙/越界'
+        if (r, c) in body_set:
+            return '己身'
+        if 0 <= r < len(grid) and 0 <= c < len(grid[r]):
+            val = int(grid[r][c])
+            if val == CELL_SOLID:
+                return '敌蛇/障碍'
+            if val == CELL_PLAYER:
+                return '己身'
+        return None
+
+    blocked_kind: str | None = None
+    for k in range(1, max(1, int(ahead_cells)) + 1):
+        blocked_kind = _blocked(br + vr * k, bc + vc * k)
+        if blocked_kind is not None:
+            break
+    if blocked_kind is None:
+        return None
+
+    probe_positions = [(br, bc)]
+    if _in_bounds(rows, cols, br + vr, bc + vc):
+        probe_positions.append((br + vr, bc + vc))
+    perp = [d for d in range(4) if d not in (cur, OPPOSITE[cur])]
+
+    def _safe(d: int) -> bool:
+        dr, dc = DIR_VEC[d]
+        for er, ec in probe_positions:
+            if _blocked(er + dr, ec + dc) is not None:
+                return False
+        return True
+
+    def _runway(d: int) -> int:
+        dr, dc = DIR_VEC[d]
+        n = 0
+        for k in range(1, 7):
+            if _blocked(br + dr * k, bc + dc * k) is not None:
+                break
+            n += 1
+        return n
+
+    cands = [d for d in perp if _safe(d)]
+    if not cands:
+        cands = perp   # 两侧都被旧身体等判堵：仍选跑道最长一条垂直方向，绝不继续直行撞墙/身体
+    if not cands:
+        return None
+    order = [(cur + 1) % 4, (cur + 3) % 4]
+    esc = sorted(cands, key=lambda d: (-_runway(d), order.index(d) if d in order else 9))[0]
+    return int(br), int(bc), int(esc), str(blocked_kind), int(steps)
 
 
 def safety_turn(state: SnakeState, candidate_dirs: list[int],

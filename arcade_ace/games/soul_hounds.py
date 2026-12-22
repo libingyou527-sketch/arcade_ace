@@ -14,7 +14,7 @@ from .. import const
 from ..core.frame_reader import save_debug_frame
 from ..vision.hounds_vision import HoundsRawFrame, HoundsVision, parse_hounds_hud
 from .base import BaseArcadeGameOp, RoiOcr, parse_score_text, rel_roi
-from .hounds_brain import Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState, grid_hard_ratio
+from .hounds_brain import Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState, board_looks_ended, grid_hard_ratio
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -35,7 +35,10 @@ _END_PANEL_ROI = (0.16, 0.24, 0.84, 0.90)   # 结算面板所在中央带（相�
 _END_FULL_INTERVAL_S = 4.8     # 整屏兜底 OCR 的最小间隔（ROI 没命中时才跑）
 # 盘面失效判定：真机结算/遮罩画面整块 ROI 不再匹配紫色底色 → 几乎全被判成 HARD。
 # 实战（21:09~21:12 全程 956 条状态）硬格占比 0~2%（偶发 21%），死亡后立刻 70~95% → 55% 阈值很安全。
-_BOARD_INVALID_HARD_RATIO = 0.55
+# 0.3.11 H16：旧阈值 0.55 把「左右两列固定 HARD 墙 + 顶部少量 HARD」的正常盘（实测 65~68%）误判成
+# 结算/遮罩，Depth166 活局（狗还在、命×2、能量63）直接被判 ended 提前退出。只有几乎全盘 HARD 且
+# 本帧完全找不到狗才进入疑似结算；正常深盘即使满地 HARD 也绝不自动结束，必须靠 HUD 命=0 或结算 OCR。
+_BOARD_INVALID_HARD_RATIO = 0.92
 _BOARD_INVALID_SECONDS = 1.2   # 持续这么久的「全 H 盘」才进入疑似结算
 _BOARD_INVALID_END_S = 4.5     # 疑似结算持续这么久（OCR 也没命中）也直接判结束
 # 操作节奏：方向/攻击 async 排队（每次按住 40ms），连续挖块/五连击间隔 110ms（约 7~9 次/秒），
@@ -174,10 +177,10 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._board_lost_since = 0.0
         grid = raw.grid
 
-        # 盘面失效 = 结算/遮罩画面：整块 ROI 的紫色底色不见了，网格几乎全是 HARD。
-        # 真机死亡后就是这种「全 H 静止画面」，棋盘/狗都还能被硬凑出来，所以必须单独兜底。
+        # 盘面失效 = 结算/遮罩画面：整块 ROI 的紫色底色不见了，网格几乎全是 HARD 且找不到狗。
+        # H16：正常深盘两侧本来就是整列 HARD（实测活局 65~68%），必须 ≥92% 且本帧无狗才算失效。
         hard_ratio = grid_hard_ratio(grid)
-        if hard_ratio >= _BOARD_INVALID_HARD_RATIO:
+        if board_looks_ended(hard_ratio, raw.dog_pos is not None, _BOARD_INVALID_HARD_RATIO):
             if self._invalid_since <= 0:
                 self._invalid_since = now
         else:

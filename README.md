@@ -2,7 +2,7 @@
 
 面向 [ZZZ-OD（绝区零一条龙）](https://github.com/OneDragon-Anyone/ZZZ-OD) 的第三方插件：自动游玩六分街「金手指电玩店」的四款街机小游戏，帮你拿高分、做成就。
 
-作者：[libingyou527-sketch](https://github.com/libingyou527-sketch) · 仓库：<https://github.com/libingyou527-sketch/arcade_ace> · 当前版本：**v0.3.11**
+作者：[libingyou527-sketch](https://github.com/libingyou527-sketch) · 仓库：<https://github.com/libingyou527-sketch/arcade_ace> · 当前版本：**v0.3.12**
 
 ## 支持的小游戏
 

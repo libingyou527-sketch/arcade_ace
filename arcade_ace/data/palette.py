@@ -283,6 +283,8 @@ MACH25_STEER_HOLD_S = 0.10       # 0.3.10 M38-beta 全局下限（实际每次�
 MACH25_STEER_HOLD_MAX_S = 0.70   # 0.3.11 M39：350~470KM/H 实测 0.14s 按不死（位移 0~0.06 道）；上限放到 0.70 交给闭环到位/超时松手
 MACH25_STEER_ARRIVE_TOL = 0.22   # 0.3.10 M38-beta 预测停点容差
 MACH25_STEER_COAST_TAU_S = 0.28  # 0.3.10 M38-beta：实测车锚松手后仍滑 0.2~0.3s，τ 由 0.16 调到 0.28 提前松手
+MACH25_WALL_STOP_MARGIN = 0.18   # 0.3.11 M40：松手预测停点越过外沿(±2)+0.18 道 → 立即松手防撞墙
+MACH25_STEER_HOLD_SCALE = 0.55   # 0.3.11 M40：最小按满时长从 tap_hold_bounds 下限缩到 55%（12-22 实测下限 0.22s 把松手拖晚 0.05~0.07s 致过冲）
 # 道路透视模型（扫描带遮罩用；相机不横向跟车，所以只用来限定「大致的路面走廊」，不做车道换算）
 MACH25_ROAD: dict[str, float] = {
     'y_horizon': 0.30,      # 灭点 y

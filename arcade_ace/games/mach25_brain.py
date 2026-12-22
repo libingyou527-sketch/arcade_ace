@@ -159,6 +159,28 @@ def steer_edge_blocked(lane: float, steer: int, lo: int, hi: int, margin: float)
     return False
 
 
+def steer_wall_overshoot(lane: float, lane_vel: float, steer: int, lo: int, hi: int, coast_tau: float,
+                         margin: float = 0.18) -> bool:
+    """0.3.11 M40：按住期间贴边过冲硬护栏（不受最小按住时长约束，命中立刻松手）。
+
+    12-22 15:00 局：实测 lane 0.52 右打去 2 道，最小按满护栏 0.22s 把松手拖到 lane≈1.79，
+    松手后惯性继续滑到 2.27（车右沿 2.27+半宽≈2.52 越过外沿≈2.5）直接撞墙。
+    这里把「按当前横向速度松手后的预测停点」对外沿做硬检查：预测会越过 hi+margin（或
+    当前位置已越过外沿）时，哪怕还没按满 hold_s 也立即返回 True 让定时器松手。
+    只在向外打时生效；向内回盘永远放行。
+    """
+    if steer == 0:
+        return False
+    tau = max(0.0, float(coast_tau))
+    lane_f = float(lane)
+    vel = float(lane_vel)
+    if steer > 0:
+        stop = lane_f + max(0.0, vel) * tau
+        return stop > float(hi) + float(margin) or lane_f > float(hi) + float(margin) * 0.5
+    stop = lane_f + min(0.0, vel) * tau
+    return stop < float(lo) - float(margin) or lane_f < float(lo) - float(margin) * 0.5
+
+
 def ocr_defer_for_steer(steering: bool, since_release: float, defer_s: float) -> bool:
     """0.3.9 M14：打方向窗口是否应推迟 HUD/结算 OCR（纯函数，便于单测）。
 

@@ -10,7 +10,8 @@ import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, ocr_defer_for_steer,
                                             steer_arrived, steer_arrived_predictive, steer_edge_blocked,
-                                            steer_release_reason, steer_step_target, tap_hold_bounds)
+                                            steer_release_reason, steer_step_target, steer_wall_overshoot,
+                                            tap_hold_bounds)
 
 
 class TestMach25Brain(unittest.TestCase):
@@ -389,6 +390,22 @@ class TestMach25M38Beta(unittest.TestCase):
         b = Mach25Brain('high_score', m3_enabled=True)
         self.assertIsNone(b.plan_lane(Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.50)], invincible=True)))
         self.assertIsNone(b.plan_lane(Mach25State(lane=0.0, hazards=[])))
+
+    def test_wall_overshoot_guard_blocks_outer_overshoot_only(self) -> None:
+        # 12-22 15:00 局复现：lane 1.44、横向速度 5.2、右打、τ=0.28 → 预测停点 2.90 > 2.18 → 立即松手
+        self.assertTrue(steer_wall_overshoot(1.44, 5.2, 1, -2, 2, 0.28, 0.18))
+        # 刚起步 lane 0.52 速度 0 → 预测停点 0.52，安全，不拦
+        self.assertFalse(steer_wall_overshoot(0.52, 0.0, 1, -2, 2, 0.28, 0.18))
+        # 车道 2.0 静止（最外车道中心）不算越过外沿
+        self.assertFalse(steer_wall_overshoot(2.00, 0.0, 1, -2, 2, 0.28, 0.18))
+        # 已滑到 2.12 仍在右打 → 位置已越过 hi+margin/2（2.09）→ 立即松
+        self.assertTrue(steer_wall_overshoot(2.12, 0.0, 1, -2, 2, 0.28, 0.18))
+        # 向外左打对称生效：lane -1.44、v=-5.2 → 停点 -2.90 < -2.18
+        self.assertTrue(steer_wall_overshoot(-1.44, -5.2, -1, -2, 2, 0.28, 0.18))
+        # 从外沿向内回盘永远放行（lane 2.27 左打）
+        self.assertFalse(steer_wall_overshoot(2.27, 0.0, -1, -2, 2, 0.28, 0.18))
+        # 无方向不触发
+        self.assertFalse(steer_wall_overshoot(2.3, 3.0, 0, -2, 2, 0.28, 0.18))
 
 
 if __name__ == '__main__':

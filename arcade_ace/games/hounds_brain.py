@@ -115,6 +115,16 @@ def grid_hard_ratio(grid: list[list[int]]) -> float:
     return (hard / total) if total > 0 else 0.0
 
 
+def board_looks_ended(hard_ratio: float, dog_found: bool, threshold: float = 0.92) -> bool:
+    """0.3.11 H16：是否像「结算/遮罩」盘面（旧判据只看硬格比例）。
+
+    实测活局 Depth166：两侧整列固定 HARD 墙 + 顶部花纹，硬格占比 65~68%，再加 18fps 丢狗一帧
+    也会变 dog=None；旧阈值 0.55 直接把活局判 ended 退出。新判据必须同时满足：
+    几乎全盘 HARD（≥0.92）且本帧完全找不到狗。正常深盘（<0.92）永不触发。
+    """
+    return (not dog_found) and float(hard_ratio) >= float(threshold)
+
+
 @dataclass
 class HoundsState:
     """一帧噬魂犬棋盘的抽象状态。"""

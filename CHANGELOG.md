@@ -2,6 +2,23 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.12
+
+### 真机修复十四（12-22 14:57–15:01 局：蛇盲帧撞墙；噬魂犬误判结束；25马赫平移过冲撞外墙）
+
+- 蛇对蛇 S37（盲帧外推硬护栏）：
+  - 事故：14:58 局蛇头 `(10,3)` 吃完贴墙豆后视觉看丢（`raw.head_cell=None`，ring 23.547s 起 `blind=True`、`solid_near` 只有 `(10,3)`、`food=(10,1)`），tracker 冻结在 `(10,3)`；旧版盲帧分支 `_control` 直接 `return` 保持 LEFT，蛇实际继续前进 0.37s 到达 `(10,1)` 后撞左墙 GAME OVER（15300 分，截图有 `+1200` 与彩色残影）。
+  - 修复：`snake_brain.blind_safety_plan(...)` 纯函数——用 `tracker.head + 当前有效朝向 × floor(头龄/格周期)` 外推投影头（最多 12 格并钳回盘内），检查前方 1..3 格（越界 / grid SOLID 敌蛇 / grid PLAYER / tracker+vision 己身）；命中就选垂直方向，候选需从投影格与「滞后 1 格」探针位起转的下一格都安全，优先 runway 最长、并列按 `(cur+1, cur+3)`（LEFT 先 UP 后 DOWN）；两侧都判堵仍选跑道最长那条，绝不继续直行。
+  - 接入：`snake_duel._control` 盲帧分支（原 543）和 `tracker.stale` 分支先调 `_blind_safety`；同 `(投影头,方向,逃命方向)` 在 `VISION_SAFETY_DEDUP_S=0.12s` 内去重，受 `TURN_INPUT_COOLDOWN_S` 约束；`_blind_safety_turns` 诊断计数。
+- 噬魂犬 H16（取消硬格占比误杀活局）：
+  - 事故：15:00 局 Depth166、8460 分、命×2、能量 50 的明显活局（`hounds_end_1797922825061.png`）因 `grid_hard_ratio=68% ≥ 0.55` 持续 4.5s 被 `finish(True,'ended')`；深盘两侧整列固定 HARD + 顶部花纹本来就让硬格占比 65–68%，旧阈值完全不可靠。
+  - 修复：`hounds_brain.board_looks_ended(hard_ratio, dog_found, threshold=0.92)`——必须「硬格≥92% 且本帧找不到狗」才进入疑似结算；`_BOARD_INVALID_HARD_RATIO 0.55→0.92`。正常深盘（68% 丢狗帧）不再计时/提前退出。真正结束仍靠 HUD `lives<=0`、`_check_end_once` 结算词或视觉长时间丢失。
+- 25 马赫 M40（贴边过冲硬护栏 + 最小按住不再拖晚松手）：
+  - 事故：15:00 局实测 lane 0.52 右打去 2 道，护栏 0.22~0.36s，按满最小 0.22s 才松（日志「松开 right 实测车道 0.52→1.80」，ring 松手时约 1.44、v≈5.2），松手后惯性继续滑到 2.27；车半宽≈0.25 道，右沿≈2.52 越过外墙≈2.5 在 ring t=8.41 左右撞墙，随后车体左滑冻结在 1.75（此后 54.93s 的左打/超时告警都是撞停后的无效帧）。
+  - 修复一：`mach25_brain.steer_wall_overshoot(lane, lane_vel, steer, lo, hi, coast_tau, margin)`——向外打时若预测停点 `lane + 沿向外速度×τ` 越过外沿 `hi+0.18`（左对称 `lo-0.18`）或当前位置已越过 `hi+0.09`，定时器/主循环立即松手（why=`贴边防过冲`），不受 hold_s 约束；向内回盘永远放行。`palette.MACH25_WALL_STOP_MARGIN=0.18`。
+  - 修复二：`_apply_steer` 的最小按住从 `tap_hold_bounds` 下限改为 `max(HOLD_S=0.10, hb_min×MACH25_STEER_HOLD_SCALE=0.55)`（1.48 道目标由 0.22s 降到约 0.12s），让预测到位能提前松；`hb_max` 仍按原上限防抖。
+- 回归/测试：新增 `TestSnakeBlindSafety`（撞墙外推、无危险不乱转、SOLID 敌蛇、己身 body 4 项）、`test_wall_overshoot_guard_blocks_outer_overshoot_only`、H16 `board_looks_ended` 5 断言；全量单测 332 项 OK、AST、strict 校验见提交说明。改动后需彻底退出并重启 ZZZ-OD。
+
 ## v0.3.11
 
 ### 真机修复十三（12-22 14:29–14:34 局：蛇贴墙豆不敢吃+提前转弯撞自己；噬魂犬同色连消/dig_down 按法/狗位抖动；25马赫高速按太短撞锥）

@@ -106,7 +106,7 @@ from ..vision.mach25_vision import Mach25Vision, car_anchor_px_bounds, lane_from
 from .base import BaseArcadeGameOp, ocr_words_with_pos, parse_score_text
 from .mach25_brain import (Mach25Action, Mach25Brain, Mach25State, ocr_defer_for_steer,
                            steer_arrived_predictive, steer_edge_blocked, steer_release_reason, steer_step_target,
-                           tap_hold_bounds)
+                           steer_wall_overshoot, tap_hold_bounds)
 from .score_parse import extract_round_score_from_words
 
 if TYPE_CHECKING:
@@ -822,7 +822,10 @@ class Mach25Op(BaseArcadeGameOp):
         arrived = anchor_ok and steer_arrived_predictive(
             self._lane, self._lane_vel, self._steer_target_lane, self._steer_dir,
             float(palette.MACH25_STEER_ARRIVE_TOL), float(palette.MACH25_STEER_COAST_TAU_S))
-        why = steer_release_reason(held, hold_s, max_s, arrived)
+        wall_guard = anchor_ok and steer_wall_overshoot(
+            self._lane, self._lane_vel, self._steer_dir, self._lo, self._hi,
+            float(palette.MACH25_STEER_COAST_TAU_S), float(palette.MACH25_WALL_STOP_MARGIN))
+        why = '贴边防过冲' if wall_guard else steer_release_reason(held, hold_s, max_s, arrived)
         if why is not None:
             self._release_steer(why, raw)
 
@@ -866,7 +869,10 @@ class Mach25Op(BaseArcadeGameOp):
                 anchor_ok = self._last_anchor_ok
             arrived = bool(anchor_ok) and steer_arrived_predictive(
                 lane, lane_vel, target, steer_dir, tol, float(palette.MACH25_STEER_COAST_TAU_S))
-            why = steer_release_reason(held, hold_s, max_s, arrived)
+            wall_guard = bool(anchor_ok) and steer_wall_overshoot(
+                lane, lane_vel, steer_dir, self._lo, self._hi,
+                float(palette.MACH25_STEER_COAST_TAU_S), float(palette.MACH25_WALL_STOP_MARGIN))
+            why = '贴边防过冲' if wall_guard else steer_release_reason(held, hold_s, max_s, arrived)
             if why is not None:
                 with self._steer_lock:
                     if token != self._steer_token or self._steering is None:
@@ -967,7 +973,11 @@ class Mach25Op(BaseArcadeGameOp):
                 return
             # 0.3.10 M38-beta：按目标距离与当前速度比计算本次按住时长护栏
             hb_min, hb_max = tap_hold_bounds(abs(float(target) - self._lane), self._tap_speed_ratio)
-            hb_min = max(hb_min, float(palette.MACH25_STEER_HOLD_S))
+            # 0.3.11 M40：旧版把 hb_min（如 0.22s）当硬性最小按住，预测已到位也不让松，
+            # 直接拖出 0.05~0.07s 额外按住（lane→1.79 再滑到 2.27 撞外墙）。最小按住只保留
+            # 基础 0.10s 防抖，其余交给预测松手 + 贴边过冲护栏。
+            hold_scale = float(getattr(palette, 'MACH25_STEER_HOLD_SCALE', 0.55))
+            hb_min = max(hb_min * hold_scale, float(palette.MACH25_STEER_HOLD_S))
             hb_max = min(max(hb_max, hb_min + 0.03), float(palette.MACH25_STEER_HOLD_MAX_S))
             self._steer_hold_s = hb_min
             self._steer_max_s = hb_max

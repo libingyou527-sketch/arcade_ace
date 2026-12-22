@@ -625,6 +625,60 @@ class TestSnakeS34WallEntryAndDeadEnd(unittest.TestCase):
         self.assertNotEqual(act.turn_to, int(Dir.LEFT))
 
 
+class TestSnakeBlindSafety(unittest.TestCase):
+    """0.3.11 S37：盲帧外推硬护栏（12-22 14:58 局 (10,3) 丢头后保持 LEFT 撞墙的回归）。"""
+
+    def _grid(self, rows: int = 20, cols: int = 20, extra: dict[tuple[int, int], int] | None = None):
+        grid = [[int(Cell.EMPTY)] * cols for _ in range(rows)]
+        for (r, c), cell in (extra or {}).items():
+            grid[r][c] = int(cell)
+        return grid
+
+    def test_blind_head_extrapolated_to_wall_turns_perpendicular(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+
+        # 12-22 14:58 局复现：头最后在 (10,3) 朝左，身体在 (10,4..12)；0.45s / 0.18s≈2 格外推到 (10,1)，
+        # 前方 (10,0) 退一格即越界 → 必须转 UP/DOWN，不能继续 LEFT 撞墙。
+        body = [(10, c) for c in range(3, 13)]
+        plan = blind_safety_plan(20, 20, self._grid(), (10, 3), int(Dir.LEFT), age=0.45, cell_dt=0.18, body=body)
+        self.assertIsNotNone(plan)
+        br, bc, esc, kind, steps = plan
+        self.assertEqual((br, bc, steps), (10, 1, 2))
+        self.assertIn(esc, (int(Dir.UP), int(Dir.DOWN)))
+        self.assertIn('墙', kind)
+
+    def test_blind_head_no_imminent_block_keeps_direction(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+
+        # 头龄 0：头仍在 (10,3)，前方还有 (10,2)(10,1)(10,0) 三格空间 → 不提前乱转
+        body = [(10, c) for c in range(3, 13)]
+        plan = blind_safety_plan(20, 20, self._grid(), (10, 3), int(Dir.LEFT), age=0.0, cell_dt=0.18, body=body)
+        self.assertIsNone(plan)
+
+    def test_blind_head_avoids_enemy_solid(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+
+        # 朝上，头龄 0，正前方 (9,3) 是 SOLID（敌蛇/障碍）→ 必须转左右
+        body = [(10, 3), (11, 3), (12, 3)]
+        plan = blind_safety_plan(20, 20, self._grid(extra={(9, 3): int(Cell.SOLID)}), (10, 3),
+                                 int(Dir.UP), age=0.0, cell_dt=0.18, body=body)
+        self.assertIsNotNone(plan)
+        br, bc, esc, kind, _steps = plan
+        self.assertEqual((br, bc), (10, 3))
+        self.assertIn(esc, (int(Dir.LEFT), int(Dir.RIGHT)))
+        self.assertIn('敌蛇', kind)
+
+    def test_blind_head_avoids_own_body_tracker(self) -> None:
+        from arcade_ace.games.snake_brain import blind_safety_plan
+
+        # 朝下，正前方 (11,3) 是己身（tracker body，不一定写进 grid）→ 转左右
+        body = [(10, 3), (11, 3), (12, 3)]
+        plan = blind_safety_plan(20, 20, self._grid(), (10, 3), int(Dir.DOWN), age=0.0, cell_dt=0.18, body=body)
+        self.assertIsNotNone(plan)
+        self.assertIn(plan[2], (int(Dir.LEFT), int(Dir.RIGHT)))
+        self.assertIn('己身', plan[3])
+
+
 def replace_state_cell(st: SnakeState, pos: tuple[int, int], cell: int) -> SnakeState:
     grid = [row[:] for row in st.grid]
     grid[pos[0]][pos[1]] = cell

@@ -36,7 +36,8 @@ from ..vision.snake_vision import SnakeRawFrame, SnakeVision, head_reject_reason
 from .base import BaseArcadeGameOp, RoiOcr, find_word_pos, ocr_words_with_pos, rel_roi
 from .score_parse import extract_score_from_words, has_any_keyword
 from .snake_brain import (CELL_EMPTY, CELL_FOOD, CELL_PLAYER, CELL_POWER, CELL_SOLID, DIR_NAMES, DIR_VEC,
-                          OPPOSITE, SnakeAction, SnakeBrain, SnakeState, escape_dir, invincible_straight_turn,
+                          OPPOSITE, SnakeAction, SnakeBrain, SnakeState, blind_safety_plan, escape_dir,
+                          invincible_straight_turn,
                           lookahead_blocked, next_cell_blocked, pick_safety_head, safety_turn, safety_turn_one,
                           shift_state_one_cell, wall_blocked, wall_escape_dir, wall_lookahead_blocked,
                           wall_safety_turn)
@@ -74,6 +75,7 @@ HOT_RESEND_MAX = 3
 HOT_RESEND_GLOBAL_S = 0.30     # 两次 hot 补发之间的全局最小间隔
 EMERG_DEDUP_S = 0.10           # 0.3.9 S31-5：同 (格,方向) 紧急补发去重窗口（下一步会撞时不抑制）
 VISION_SAFETY_DEDUP_S = 0.12   # 0.3.7 C7：视觉兜底同一 (头,逃命方向) 去重窗口（100~150ms，窗口外可补发）
+BLIND_SAFETY_AHEAD_CELLS = 3   # 0.3.11 S37：盲帧外推头前方检查 1..3 格（出界/墙/SOLID/己身）→ 提前选垂直方向逃命
 LEAD_PENDING_TTL_S = 1.2       # 0.3.9 S21：提前一格决策的「待生效转向」最长保留时间（超过视为已失效）
 BOOST_REON_COOLDOWN_S = 0.15   # 0.3.9 修复：加速 OFF 后至少隔这么久才允许再 ON（12-21 14:13 局 4.5s 内 J 键 ON/OFF 抖了 10+ 次）
 START_OCR_DELAY_S = 0.8        # 开局等待：前这么久不跑 OCR（一定是加载/开场动画，不可能弹「点击空白处继续」）
@@ -164,6 +166,10 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._vision_safety_key: tuple[int, int, int] | None = None  # 视觉兜底最近 (头,逃命方向) 键
         self._vision_safety_at: float = -1e9
         self._vision_safety_turns: int = 0                       # 视觉兜底发键次数（诊断）
+        # 0.3.11 S37：盲帧硬护栏（头看丢时按头龄外推位置，提前躲墙/身体；去重键单独记）
+        self._blind_safety_key: tuple[int, int, int, int] | None = None
+        self._blind_safety_at: float = -1e9
+        self._blind_safety_turns: int = 0
         # 同步诊断（门控接受率 / 跨帧补发计数保留字段便于日志格式兼容）
         self._cross_turns: int = 0
         self._sync_ok_frames: int = 0
@@ -289,6 +295,9 @@ class SnakeDuelOp(BaseArcadeGameOp):
         self._vision_safety_key = None
         self._vision_safety_at = -1e9
         self._vision_safety_turns = 0
+        self._blind_safety_key = None
+        self._blind_safety_at = -1e9
+        self._blind_safety_turns = 0
         self._urgent_turns = 0
         self._cross_turns = 0
         self._sync_ok_frames = 0
@@ -538,10 +547,11 @@ class SnakeDuelOp(BaseArcadeGameOp):
             return
 
         # 0.3.9 S26：盲帧（raw.head_cell=None，非彩虹态）→ 不改方向、不按加速、不清 pending（转向键可能
-        # 还在飞行路上）、不喂 tracker、不跑视觉兜底（没有可信蛇头时任何兜底转向都是拿假头赌命）。
-        # 下一帧眼睛重新检出蛇头后走正常门控；pending 由 _effective_dir 按「到达生效格 / 观察头不符 / TTL」清理。
+        # 还在飞行路上）、不喂 tracker。0.3.11 S37：不再无条件直行到死——按头龄把最后确认头沿当前朝向
+        # 外推，前方 1..3 格内若是墙/身体/SOLID 立即发垂直逃命键（12-22 14:58 局吃完贴墙豆后头看丢，
+        # 旧逻辑一直保持 LEFT 0.9s 直接撞墙；用户要求墙/身体绝对不能撞，哪怕判断不出最优路径）。
         if raw is not None and getattr(raw, 'head_cell', None) is None and not bool(getattr(state, 'invincible', False)):
-            self._apply_boost(False)
+            self._blind_safety(state, now)
             return
 
         # 格周期按当前加速档取对应档位的估计（只用来算 phase 护栏；两档独立、绝不混用）
@@ -607,6 +617,8 @@ class SnakeDuelOp(BaseArcadeGameOp):
             self._lead_pending = None
             self._lead_eff = None
             self._apply_boost(False)
+            if self.tracker.stale:
+                self._blind_safety(state, now)
             return
         # 0.3.9 S9：头龄超时（门控卡在同一格/停在旧头超 max(0.6s, 3×cell_dt)）→ 强制进寻回模式
         stalled = self.tracker.stalled(now)
@@ -827,6 +839,44 @@ class SnakeDuelOp(BaseArcadeGameOp):
             else:
                 self._lead_eff = None
         return eff
+
+    def _blind_safety(self, state: SnakeState, now: float) -> None:
+        """0.3.11 S37：盲帧/门控冻结时的外推硬护栏（墙、敌蛇、己身一律不可入）。
+
+        12-22 14:58 局：蛇头在 (10,3) 吃完贴墙豆后视觉看丢（raw.head_cell=None），旧版直接
+        `return` 保持 LEFT；实际蛇继续按 ~0.2s/格 前进，0.9s 后撞墙。这里用
+        `tracker.head + 当前有效朝向 × floor(头龄/格周期)` 外推当前位置，检查前方 1..3 格
+        （墙出界 / grid SOLID / grid PLAYER / tracker.body），命中就挑一条垂直安全方向立刻发键。
+        宁可提前一个路口转弯，也绝不把「墙/身体」赌在视觉恢复上。
+        """
+        self._apply_boost(False)
+        head = self.tracker.head
+        if head is None:
+            return
+        cell_dt = select_cell_dt(self._cell_dt_slow, self._cell_dt_fast, self._boost_down)
+        age = self.tracker.head_age(now)
+        cur_dir = int(self._effective_dir(head, int(self.tracker.dir), now))
+        body = set(self.tracker.body or ()) | set(state.player_body or ())
+        plan = blind_safety_plan(int(state.rows), int(state.cols), state.grid, head, cur_dir, age, cell_dt,
+                                 body=body, ahead_cells=BLIND_SAFETY_AHEAD_CELLS)
+        if plan is None:
+            return
+        base_r, base_c, esc, blocked_kind, steps = plan
+        if now - self._last_input_at < TURN_INPUT_COOLDOWN_S:
+            return
+        key = (int(base_r), int(base_c), int(cur_dir), int(esc))
+        if self._blind_safety_key == key and (now - self._blind_safety_at) < VISION_SAFETY_DEDUP_S:
+            return
+        self._blind_safety_key = key
+        self._blind_safety_at = now
+        self._urgent_turns += 1
+        self._vision_safety_turns += 1
+        self._blind_safety_turns += 1
+        self._send_direction(esc, base_r, base_c, now)
+        log.info('蛇对蛇：%.2fs 盲帧硬护栏 投影头(%d,%d) %s→%s（前方%s不可进入，头龄 %.2fs，%s）',
+                 now - self._play_started_at, base_r, base_c,
+                 DIR_NAMES[cur_dir].upper(), DIR_NAMES[esc].upper(),
+                 blocked_kind, age, '按外推' if steps > 0 else '按最后确认格')
 
     def _vision_safety(self, state: SnakeState, vision_head: tuple[int, int] | None, now: float,
                        raw: SnakeRawFrame | None = None) -> None:
