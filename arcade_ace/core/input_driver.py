@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import itertools
 import queue
 import threading
 from typing import TYPE_CHECKING, Any, Iterable
@@ -54,8 +55,11 @@ class InputDriver:
         self._opened: bool = False
         self._closed: bool = False
         self._switched_to_foreground: bool = False
-        # 异步点按队列：实时对局中方向键按住 50ms 若同步 sleep 会阻塞取帧循环，改由后台线程顺序发送
-        self._tap_queue: queue.Queue[tuple[str, float] | None] = queue.Queue()
+        # 异步点按队列：实时对局中方向键按住 50ms 若同步 sleep 会阻塞取帧循环，改由后台线程顺序发送。
+        # 0.3.21 H31：改为优先级队列（priority 0 = 逃生/急用，紧邻同优先级保持 FIFO），
+        # 紧急横移不再排在旧挖掘 combo 后面。
+        self._tap_queue: queue.PriorityQueue[tuple[int, int, Any]] = queue.PriorityQueue()
+        self._tap_seq = itertools.count()
         self._tap_thread: threading.Thread | None = None
         self._tap_stop: threading.Event = threading.Event()
 
@@ -87,7 +91,7 @@ class InputDriver:
         self._closed = True
         self._tap_stop.set()
         try:
-            self._tap_queue.put_nowait(None)
+            self._tap_queue.put_nowait((0, next(self._tap_seq), None))
         except Exception:
             pass
         th = self._tap_thread
@@ -141,7 +145,7 @@ class InputDriver:
         """后台顺序执行带按住时长的点按，避免 50ms sleep 拖慢实时循环。"""
         while not self._tap_stop.is_set():
             try:
-                item = self._tap_queue.get(timeout=0.2)
+                _priority, _seq, item = self._tap_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             if item is None or self._tap_stop.is_set():
@@ -176,11 +180,14 @@ class InputDriver:
                     log.error('松开组合键 %r 失败', hold_key, exc_info=True)
 
     def tap_combo_async(self, hold_key: str | None, tap_key: str | None,
-                        press_time: float = 0.06) -> None:
+                        press_time: float = 0.06, priority: int = 1) -> None:
         """异步组合键：后台线程先按住 hold_key，再按住并点按 tap_key，最后松开 hold_key。"""
         if not hold_key or not tap_key or self._closed:
             return
-        self._tap_queue.put(('combo', hold_key, tap_key, float(press_time)))
+        self._tap_queue.put((int(priority), next(self._tap_seq), ('combo', hold_key, tap_key, float(press_time))))
+        self._ensure_tap_worker()
+
+    def _ensure_tap_worker(self) -> None:
         th = self._tap_thread
         if th is None or not th.is_alive():
             self._tap_stop.clear()
@@ -188,17 +195,16 @@ class InputDriver:
             self._tap_thread = th
             th.start()
 
-    def tap_async(self, key: str | None, press_time: float = DEFAULT_TAP_PRESS_TIME) -> None:
-        """异步点按：立即返回，由后台线程按 FIFO 顺序按住 press_time 后松开（用于高频转向）。"""
+    def tap_async(self, key: str | None, press_time: float = DEFAULT_TAP_PRESS_TIME,
+                  priority: int = 1) -> None:
+        """异步点按：立即返回，由后台线程按 FIFO 顺序按住 press_time 后松开（用于高频转向）。
+
+        priority=0 用于噬魂犬紧急逃生横移，优先于普通挖掘/点按发送。
+        """
         if not key or self._closed:
             return
-        self._tap_queue.put((key, float(press_time)))
-        th = self._tap_thread
-        if th is None or not th.is_alive():
-            self._tap_stop.clear()
-            th = threading.Thread(target=self._tap_worker, name='arcade-ace-tap', daemon=True)
-            self._tap_thread = th
-            th.start()
+        self._tap_queue.put((int(priority), next(self._tap_seq), (key, float(press_time))))
+        self._ensure_tap_worker()
 
     def hold_keys(self, keys: Iterable[str]) -> None:
         """只按住给定集合中的键，其余已按下的键全部松开（用于八向移动）。"""

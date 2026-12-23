@@ -177,6 +177,14 @@ class Mach25Op(BaseArcadeGameOp):
         # 0.3.19 M52：锁存目标与主动刹车
         self._lane_target: float | None = None
         self._lane_target_until: float = 0.0
+        self._lane_target_set_mono: float = 0.0   # M64：目标设定时刻（大跨度翻转保护）
+        # 0.3.21 M62：失锚重捕获需连续自洽帧；M65：长抓屏口径计数
+        self._anchor_recover_streak: int = 0
+        self._anchor_recover_last: float | None = None
+        self._long_grab_count: int = 0
+        self._max_grab_ms: float = 0.0
+        self._last_long_grab_log_mono: float = -1e9
+        self._ocr_defer_since: float = 0.0
         # 0.3.10 M38-beta：每次按压的时长护栏（由目标距离+速度比计算，定时器读这一对）
         self._steer_hold_s: float = float(palette.MACH25_STEER_HOLD_S)
         self._steer_max_s: float = float(palette.MACH25_STEER_HOLD_MAX_S)
@@ -296,6 +304,17 @@ class Mach25Op(BaseArcadeGameOp):
             save_debug_frame(self.ctx, screen, 'mach25_start')
 
         now = time.time()
+        # M65：长抓屏 = 游戏整帧卡住（12-23 09:28 ring 抓屏 797ms，期间锥几乎不动，恢复后锚点/速度全失真）
+        long_grab = self._last_grab_ms > float(palette.MACH25_LONG_GRAB_MS)
+        if long_grab:
+            self._long_grab_count += 1
+            self._max_grab_ms = max(self._max_grab_ms, self._last_grab_ms)
+            self._reset_motion_samples_for_stall()
+            mono_lg = time.monotonic()
+            if mono_lg - self._last_long_grab_log_mono >= 0.5:
+                self._last_long_grab_log_mono = mono_lg
+                log.warning('25马赫：长抓屏 %.0fms（>%.0fms）——本帧跳过节流决策并清空速度/锥速样本，等待车锚重确认',
+                            self._last_grab_ms, float(palette.MACH25_LONG_GRAB_MS))
 
         # 说明：25马赫的选车切换/未解锁车辆过滤已在进入流程（EnterArcadeGameOperation）
         # 的准备页处理；对局内绝不能再按方向键（否则会操控赛车乱变道）。
@@ -381,6 +400,12 @@ class Mach25Op(BaseArcadeGameOp):
             latch_s = 0.22
         if plan_active and plan is not None and plan.target_lane is not None:
             proposed = clamp(float(plan.target_lane), self._steer_lo, self._steer_hi)
+            # M64：目标刚设定 <0.45s 内禁止 ≥1.5 道大跨度翻转（除非旧目标被锥硬否决）
+            flip_lock = float(getattr(palette, 'MACH25_TARGET_FLIP_LOCK_S', 0.45))
+            if (self._lane_target is not None and abs(proposed - float(self._lane_target)) >= 1.5
+                    and loop_mono - self._lane_target_set_mono < flip_lock
+                    and not self._target_hard_vetoed(float(self._lane_target), raw.hazards)):
+                proposed = float(self._lane_target)
             if prev_target is not None and abs(proposed - prev_target) > 0.12:
                 if (not self._target_hard_vetoed(prev_target, raw.hazards)
                         and abs(prev_target - self._lane) >= 0.15):
@@ -390,6 +415,7 @@ class Mach25Op(BaseArcadeGameOp):
                     or abs(proposed - float(self._lane_target)) > 0.12:
                 self._lane_target = float(proposed)
                 self._lane_target_until = loop_mono + latch_s
+                self._lane_target_set_mono = loop_mono
             else:
                 self._lane_target = float(prev_target) if prev_target is not None else float(proposed)
             tgt = float(self._lane_target)
@@ -411,8 +437,14 @@ class Mach25Op(BaseArcadeGameOp):
                 self._lane_target = None
                 self._lane_target_until = 0.0
         plan_active = bool(action.reason.startswith('lane_plan'))
-        if (not plan_active) and (self._lane > self._steer_hi + 0.05
-                                  or self._lane < self._steer_lo - 0.05):
+        anchor_blind = self._anchor_blind()
+        if anchor_blind:
+            # M62：失锚盲态不贴边回收、不按方向键（旧版拿冻结/假锚车道连续 right 到撞墙）
+            action = Mach25Action(0, 'anchor_blind_keep', round(self._lane, 2))
+            plan_active = False
+        if (not plan_active) and (not anchor_blind) and (
+                self._lane > self._steer_hi + 0.05
+                or self._lane < self._steer_lo - 0.05):
             # 0.3.15 M45：按真实安全中心范围回收（右 1.28 / 左 -1.40），旧 2.30 在实局 lane1.46 就撞右墙
             recover_target = self._steer_hi if self._lane > self._steer_hi else self._steer_lo
             recover_dir = -1 if self._lane > self._steer_hi else 1
@@ -427,19 +459,26 @@ class Mach25Op(BaseArcadeGameOp):
         urgent = action.reason.startswith('lane_plan') or action.reason == 'edge_recover' or (
             action.steer != 0
             and Mach25Brain.threat_at(int(round(clamp(self._lane, self._steer_lo, self._steer_hi))), raw.hazards) >= 0.55)
+        if long_grab:
+            # M65：长抓屏帧不决策；若正在按住则立即松开，避免恢复后继续压键过冲
+            action = Mach25Action(0, 'long_grab_skip', round(self._lane, 2))
+            urgent = False
+            if self._steering is not None:
+                self._release_steer('长抓屏', raw)
         self._poll_steer(raw)                 # 先看正在按住的方向是否到位/超时 → 松手
-        self._apply_steer(action.steer, raw, target_lane=action.target_lane, urgent=urgent,
-                          brake=(action.reason == 'lane_plan_brake'))
+        if not long_grab:
+            self._apply_steer(action.steer, raw, target_lane=action.target_lane, urgent=urgent,
+                              brake=(action.reason == 'lane_plan_brake'))
         # 0.3.17 M49：轨迹选道只做 shadow 日志/ring，不接入控制（先收集 1~2 局数据再决定）
         self._m49_shadow = (self.brain.trajectory_recommend(state, y_rate=self._hazard_y_rate)
-                            if self._m3_enabled and not invincible else None)
+                            if self._m3_enabled and not invincible and not long_grab and not anchor_blind else None)
         self._log_m49_shadow(action, self._m49_shadow, now)
         self._diagnose(screen, raw, action, now, invincible)
         self._record_ring(raw, action, now, invincible)
 
         # M5/M24：结算面板 OCR 也走后台线程（每 0.8s 提交一次，结果在 _drain_ocr_results 里消费，
         # 连续 2 次命中 END_WORDS 才判结束），不再同步阻塞主循环
-        if ((not defer_ocr) and (not self._ocr_deferred())
+        if ((not defer_ocr)
                 and now - self._last_end_ocr_at >= _END_OCR_INTERVAL_S
                 and (not self._ocr_busy_kind('end'))):
             self._last_end_ocr_at = now
@@ -776,6 +815,14 @@ class Mach25Op(BaseArcadeGameOp):
                      ' 无敌' if invincible else '',
                      '开' if self._m3_enabled else '关',
                      self._fps_ema, self._last_grab_ms, self._last_vision_ms, self._hazard_y_rate)
+            # M65：状态行补盲态/推迟/长抓屏计数，便于事后区分“没按”与“按了没生效”
+            lost_ms = (0.0 if self._anchor_lost_since is None
+                       else max(0.0, time.monotonic() - self._anchor_lost_since) * 1000.0)
+            defer_ms = (0.0 if self._ocr_defer_since <= 0
+                        else max(0.0, time.monotonic() - self._ocr_defer_since) * 1000.0)
+            log.info('25马赫：观测 盲态=%s 失锚=%.0fms OCR推迟=%.0fms 长抓屏=%d次/最大%.0fms 目标=%s',
+                     self._anchor_blind(), lost_ms, defer_ms, self._long_grab_count, self._max_grab_ms,
+                     '无' if self._lane_target is None else f'{self._lane_target:+.2f}')
 
     # ------------------------------------------------------------ 诊断环形缓冲（M20）
     def _record_ring(self, raw: Any, action: Any, now: float, invincible: bool) -> None:
@@ -816,6 +863,12 @@ class Mach25Op(BaseArcadeGameOp):
                 'grab_ms': round(self._last_grab_ms, 1),
                 'vision_ms': round(self._last_vision_ms, 1),
                 'y_rate': round(self._hazard_y_rate, 2),
+                'long_grab': bool(self._last_grab_ms > float(palette.MACH25_LONG_GRAB_MS)),
+                'blind': bool(self._anchor_blind()),
+                'anchor_lost_ms': round((0.0 if self._anchor_lost_since is None
+                                         else max(0.0, time.monotonic() - self._anchor_lost_since)) * 1000.0, 0),
+                'ocr_defer_ms': round((0.0 if self._ocr_defer_since <= 0
+                                       else max(0.0, time.monotonic() - self._ocr_defer_since)) * 1000.0, 0),
                 'm49': (None if self._m49_shadow is None else
                         [int(self._m49_shadow.steer), str(self._m49_shadow.reason),
                          None if self._m49_shadow.target_lane is None
@@ -872,6 +925,19 @@ class Mach25Op(BaseArcadeGameOp):
         if abs((w / float(h)) - (16.0 / 9.0)) > 0.03:
             log.warning('25马赫：画面宽高比 %dx%d 非 16:9，按 1920×1080 标定的车道透视（K/YH）可能不适用',
                         w, h)
+
+    def _reset_motion_samples_for_stall(self) -> None:
+        """M65：长抓屏/整体卡顿后清空横移与锥速样本，避免用跨卡顿两帧算出的假速度。"""
+        with self._steer_lock:
+            self._lane_samples = []
+            self._lane_vel = 0.0
+            self._lane_vel_fast = 0.0
+            self._lane_vel_slow = 0.0
+            self._lane_sample_lane = None
+            self._lane_sample_mono = 0.0
+        self._haz_rate_prev = []
+        self._haz_rate_prev_mono = 0.0
+        self._haz_tracks = []
 
     def _update_motion_estimates(self, raw: Any, now_mono: float) -> None:
         """0.3.10 M38-beta：更新速度比与锥纵向逼近速度（每帧，纯观测，不改控制）。"""
@@ -987,20 +1053,62 @@ class Mach25Op(BaseArcadeGameOp):
             pass
 
     def _update_lane_from_anchor(self, raw: Any) -> None:
-        """0.3.9 M7/M8 / 0.3.19 M51：self._lane 只由实测车锚 car_x 换算；横向速度用最近 8 帧最小二乘拟合。"""
+        """0.3.9 M7/M8 / 0.3.19 M51 / 0.3.21 M62：self._lane 只由实测车锚 car_x 换算。
+
+        M62：① abs(raw_measured) 超过护栏直接视作丢锚（旧版 clamp 到 ±3.2 产生 36.5 后假锚撞墙）；
+        ② 连续丢锚 ≥0.12s 后重新捕获需连续 3 帧自洽（差 ≤0.30 道）才接受，并清空速度样本。
+        """
         anchor_ok = bool(getattr(raw, 'anchor_ok', False))
         self._last_anchor_ok = anchor_ok
+        now_mono = time.monotonic()
         if not anchor_ok:
             if self._anchor_lost_since is None:
-                self._anchor_lost_since = time.monotonic()
+                self._anchor_lost_since = now_mono
+            self._anchor_recover_streak = 0
+            self._anchor_recover_last = None
             self._anchor_fallback_frames += 1
             return
-        self._anchor_lost_since = None
-        self._anchor_fallback_frames = 0
         raw_measured = lane_from_car_x(float(raw.car_x), float(getattr(raw, 'car_y', 0.0)) or None)
         guard = float(getattr(palette, 'MACH25_LANE_ANCHOR_GUARD', 3.2))
+        if abs(raw_measured) > guard + 0.05:
+            self._last_anchor_ok = False
+            if self._anchor_lost_since is None:
+                self._anchor_lost_since = now_mono
+            self._anchor_recover_streak = 0
+            self._anchor_recover_last = None
+            self._anchor_fallback_frames += 1
+            return
         measured = clamp(raw_measured, -guard, guard)
-        now_mono = time.monotonic()
+        lost_since = self._anchor_lost_since
+        was_long_lost = (lost_since is not None
+                         and now_mono - lost_since >= float(palette.MACH25_ANCHOR_LOST_RELEASE_S))
+        if was_long_lost:
+            tol = float(palette.MACH25_ANCHOR_RECOVER_TOL)
+            need = int(palette.MACH25_ANCHOR_RECOVER_STREAK)
+            if self._anchor_recover_last is not None and abs(measured - self._anchor_recover_last) <= tol:
+                self._anchor_recover_streak += 1
+            else:
+                self._anchor_recover_streak = 1
+            self._anchor_recover_last = measured
+            if self._anchor_recover_streak < need:
+                self._last_anchor_ok = False
+                self._anchor_fallback_frames += 1
+                return
+            # 重捕获成功：连续自洽已满足，清空旧速度样本重新起步
+            self._anchor_recover_streak = 0
+            self._anchor_recover_last = None
+            with self._steer_lock:
+                self._lane_samples = []
+                self._lane_vel = 0.0
+                self._lane_vel_fast = 0.0
+                self._lane_vel_slow = 0.0
+                self._lane_sample_lane = None
+                self._lane_sample_mono = 0.0
+        else:
+            self._anchor_recover_streak = 0
+            self._anchor_recover_last = None
+        self._anchor_lost_since = None
+        self._anchor_fallback_frames = 0
         with self._steer_lock:
             prev_lane = self._lane_sample_lane
             prev_mono = self._lane_sample_mono
@@ -1020,6 +1128,16 @@ class Mach25Op(BaseArcadeGameOp):
             self._lane = measured
             self._lane_sample_lane = measured
             self._lane_sample_mono = now_mono
+
+    def _anchor_blind(self) -> bool:
+        """M62：车锚连续丢失 ≥ ANCHOR_LOST_RELEASE_S 的盲态（假锚重捕获确认前也保持盲态）。"""
+        ls = self._anchor_lost_since
+        return ls is not None and (time.monotonic() - ls) >= float(palette.MACH25_ANCHOR_LOST_RELEASE_S)
+
+    def _near_cone_y(self, raw: Any, half: float | None = None) -> float:
+        hz = list(getattr(raw, 'hazards', []) or [])
+        h = float(palette.MACH25_SAFETY_LANE_HALF) if half is None else float(half)
+        return max((float(z.y) for z in hz if abs(float(z.lane) - self._lane) < h), default=0.0)
 
     def _poll_steer(self, raw: Any) -> None:
         """0.3.9 M19：闭环松手（按满 0.20s 起看实测车锚，到位即松；MAX=0.30s 兜底超时）。
@@ -1042,7 +1160,7 @@ class Mach25Op(BaseArcadeGameOp):
         hold_s = float(getattr(self, '_steer_hold_s', palette.MACH25_STEER_HOLD_S))
         max_s = float(getattr(self, '_steer_max_s', palette.MACH25_STEER_HOLD_MAX_S))
         held = time.monotonic() - self._steer_started_mono
-        anchor_ok = bool(getattr(raw, 'anchor_ok', False))
+        anchor_ok = bool(getattr(raw, 'anchor_ok', False)) and not self._anchor_blind()
         if anchor_lost_expired(anchor_ok, self._anchor_lost_since, time.monotonic(),
                                float(palette.MACH25_ANCHOR_LOST_RELEASE_S)):
             self._release_steer('车锚丢失', raw)
@@ -1225,10 +1343,25 @@ class Mach25Op(BaseArcadeGameOp):
                         direction, held, self._lane, self._steer_start_car_x, float(raw.car_x))
 
     def _ocr_deferred(self) -> bool:
-        """0.3.9 M14：按住方向键中 / 刚松手 `MACH25_OCR_DEFER_AFTER_RELEASE_S` 内 → 本帧推迟 HUD/结算 OCR。"""
-        return ocr_defer_for_steer(self._steering is not None,
-                                   time.monotonic() - self._steer_released_mono,
-                                   float(palette.MACH25_OCR_DEFER_AFTER_RELEASE_S))
+        """0.3.9 M14 / 0.3.21 M63：按住方向键中 / 刚松手 0.12s 内推迟 OCR；
+        但连续推迟 ≥0.35s 或失锚 ≥0.25s 时强制放行，避免旧版 0.00s 空转使 OCR 永久饿死。"""
+        raw_deferred = ocr_defer_for_steer(self._steering is not None,
+                                           time.monotonic() - self._steer_released_mono,
+                                           float(palette.MACH25_OCR_DEFER_AFTER_RELEASE_S))
+        if not raw_deferred:
+            self._ocr_defer_since = 0.0
+            return False
+        mono = time.monotonic()
+        if self._ocr_defer_since <= 0.0:
+            self._ocr_defer_since = mono
+        if mono - self._ocr_defer_since >= float(palette.MACH25_OCR_DEFER_MAX_S):
+            self._ocr_defer_since = 0.0
+            return False
+        ls = self._anchor_lost_since
+        if ls is not None and mono - ls >= 0.25:
+            self._ocr_defer_since = 0.0
+            return False
+        return True
 
     def _apply_steer(self, steer: int, raw: Any, target_lane: int | float | None = None,
                      urgent: bool = False, brake: bool = False) -> None:
@@ -1246,19 +1379,28 @@ class Mach25Op(BaseArcadeGameOp):
         if not self._m3_enabled:
             return  # M3 关闭：不发方向键（brain 已返回 keep，这里再兜一道）
         with self._steer_lock:
-            if self._steering is not None:
-                return
             mono = time.monotonic()
+            if self._steering is not None:
+                # M64：当前车道已有近锥（y≥0.55）且策略要求反向 → 不等定时器按满，立即松手并下一帧反打
+                if (not brake and self._steer_dir != 0 and steer == -self._steer_dir
+                        and self._near_cone_y(raw) >= float(palette.MACH25_EARLY_REVERSE_HAZARD_Y)):
+                    log.info('25马赫：急反打提前松手 %s（实测车道 %.2f 近锥 y=%.2f）',
+                             self._steering, self._lane, self._near_cone_y(raw))
+                    self._release_steer('急反打提前松手', raw)
+                return
+            if self._anchor_blind():
+                return  # M62：失锚盲态不按键（旧版每 100ms 按下+0.00s 松手空转并饿死 OCR）
             since_release = mono - self._steer_released_mono
             if ((not brake) and self._last_released_dir != 0 and steer == -self._last_released_dir
                     and self._last_release_against
                     and since_release < float(palette.MACH25_STEER_REVERSE_CANCEL_S)):
-                # 0.3.17 M47：反向滑行刚松手后不立刻反打（锥已贴脸 y≥0.78 的紧急避让仍放行）
-                hz = list(getattr(raw, 'hazards', []) or [])
-                cur_t = max((float(h.y) for h in hz
-                             if abs(float(h.lane) - self._lane)
-                             < float(palette.MACH25_SAFETY_LANE_HALF)), default=0.0)
-                if cur_t < float(palette.MACH25_SAFETY_REVERSE_OVERRIDE_Y):
+                # 0.3.17 M47 / 0.3.21 M64：反向滑行刚松手后不立刻反打；锥已贴脸 y≥0.78，或 M64 急反打场景
+                # （紧急策略 + 当前车道近锥 y≥0.55）才放行。
+                cur_t = self._near_cone_y(raw)
+                override_y = float(palette.MACH25_SAFETY_REVERSE_OVERRIDE_Y)
+                if urgent:
+                    override_y = min(override_y, float(palette.MACH25_EARLY_REVERSE_HAZARD_Y))
+                if cur_t < override_y:
                     if mono - self._m47_last_log_mono >= 0.30:
                         self._m47_last_log_mono = mono
                         log.info('25马赫：M47_SUPPRESS 反向滑行刚松手 %.0fms 内不立刻反打 %s（实测车道 %.2f 横速 %+.2f）',

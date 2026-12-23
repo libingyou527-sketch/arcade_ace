@@ -15,8 +15,9 @@ from .. import const
 from ..core.frame_reader import save_debug_frame
 from ..vision.hounds_vision import HoundsRawFrame, HoundsVision, parse_hounds_hud
 from .base import BaseArcadeGameOp, RoiOcr, parse_score_text, rel_roi
-from .hounds_brain import (Facing, HoundCell, HoundsAction, HoundsBrain, HoundsState,
-                           board_looks_invalid, grid_hard_ratio)
+from .hounds_brain import (Facing, HOUNDS_MOVE_ESCAPE_RETRY_TAP_S, HOUNDS_MOVE_ESCAPE_TAP_S,
+                           HOUNDS_MOVE_ESCAPE_THROTTLE_S, HoundCell, HoundsAction, HoundsBrain,
+                           HoundsState, board_looks_invalid, grid_hard_ratio)
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -68,7 +69,9 @@ HOUNDS_STRICT_HOLD_MAX_S = 0.35  # 0.3.10 H14：逃生阀 0.9→0.35s，动画�
 _HOUNDS_URGENT_REASONS = ('dodge_drop', 'overhead_break_up', 'hit_spartan', 'break_spartan', 'spike_escape', 'spike_escape_dig',
                           'spike_escape_up', 'spike_escape_jump', 'breakout_drop', 'breakout_dig',
                           'breakout_side', 'breakout_up', 'breakout_jump', 'laser',
-                          'white_escape', 'white_escape_jump', 'falling_block_escape', 'falling_white_escape')
+                          'white_escape', 'white_escape_jump', 'falling_block_escape', 'falling_white_escape',
+                          # 0.3.21 H30/H33/H34：未知格最后逃生 / 低能量向下挖 / 振荡强制产出，不受 H1 稳定门控压制
+                          'dodge_drop_unknown', 'energy_dig', 'anti_oscillation_dig', 'anti_oscillation_drop')
 _HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up')  # H14：drop 立即发（下落加速/下落攻击安全且提速）
 # 0.3.8 H2：生命减少时把最近 1.5s 诊断环形缓冲落盘（限条数/大小，每局最多 3 次；不是每帧写盘）
 HOUNDS_RING_SECONDS = 1.5
@@ -122,6 +125,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # B6：横移生效判据——连续 2 帧狗列 != 发起横移时的列才算生效（防单帧狗位抖动/掉落动画误判）
         self._move_from_col: int | None = None
         self._col_change_streak: int = 0
+        self._move_busy_until: float = 0.0   # H31：横移键按住期间不重复入队，避免 0.15s 长按叠加成长按连走
         self._board_lost_since: float = 0.0
         self._debug_saved: bool = False
         # 诊断：狗丢失/动作切换/等待原因日志（旧版全程静默，无法区分未识别还是未发键）
@@ -639,10 +643,19 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._prev_dog = dog
 
     # ------------------------------------------------------------ 动作执行
-    def _tap_dir_async(self, direction: str, press_time: float = HOUNDS_TAP_TIME_S) -> None:
+    def _tap_dir_async(self, direction: str, press_time: float = HOUNDS_TAP_TIME_S,
+                       priority: int = 1) -> None:
         key = self.key_map().get(direction)
         if key:
-            self.driver.tap_async(key, press_time)
+            try:
+                self.driver.tap_async(key, press_time, priority=priority)
+            except TypeError:
+                self.driver.tap_async(key, press_time)
+
+    @staticmethod
+    def _is_escape_move(action: HoundsAction) -> bool:
+        return action.reason.startswith('dodge') or action.reason.startswith('falling') \
+            or action.reason in _HOUNDS_URGENT_REASONS
 
     def _maybe_execute(self, action: HoundsAction, state: HoundsState,
                        grid: list[list[int]], now: float) -> None:
@@ -693,9 +706,14 @@ class SoulHoundsOp(BaseArcadeGameOp):
             return
 
         if kind in ('move_left', 'move_right'):
+            # H31：上一次横移键还在按住/刚落下的保护间隔内不再叠加，防止长按连走两格
+            if now < self._move_busy_until:
+                return
             # B6：横移节流/卡住判据都改看「狗列是否真的变了」（连续 2 帧确认），grid 变化只进日志
+            move_throttle = (HOUNDS_MOVE_ESCAPE_THROTTLE_S if self._is_escape_move(action)
+                             else HOUNDS_MOVE_THROTTLE_S)
             if same_action and self._move_from_col is not None and not move_effective \
-                    and now - self._last_action_at < HOUNDS_MOVE_THROTTLE_S:
+                    and now - self._last_action_at < move_throttle:
                 return
             move_blocked = (same_action and self._move_from_col is not None and not move_effective
                             and dog is not None and int(dog[1]) == self._move_from_col)
@@ -750,9 +768,21 @@ class SoulHoundsOp(BaseArcadeGameOp):
         jump_key = str(getattr(self.config, 'key_jump', 'k') or 'k')
 
         if kind == 'move_left':
-            self._tap_dir_async('left', HOUNDS_MOVE_TAP_S)
+            if self._is_escape_move(action):
+                dur = HOUNDS_MOVE_ESCAPE_RETRY_TAP_S if self._stuck_count >= 1 else HOUNDS_MOVE_ESCAPE_TAP_S
+                self._tap_dir_async('left', dur, priority=0)
+                self._move_busy_until = time.monotonic() + dur + 0.03
+            else:
+                self._tap_dir_async('left', HOUNDS_MOVE_TAP_S)
+                self._move_busy_until = time.monotonic() + HOUNDS_MOVE_TAP_S + 0.03
         elif kind == 'move_right':
-            self._tap_dir_async('right', HOUNDS_MOVE_TAP_S)
+            if self._is_escape_move(action):
+                dur = HOUNDS_MOVE_ESCAPE_RETRY_TAP_S if self._stuck_count >= 1 else HOUNDS_MOVE_ESCAPE_TAP_S
+                self._tap_dir_async('right', dur, priority=0)
+                self._move_busy_until = time.monotonic() + dur + 0.03
+            else:
+                self._tap_dir_async('right', HOUNDS_MOVE_TAP_S)
+                self._move_busy_until = time.monotonic() + HOUNDS_MOVE_TAP_S + 0.03
         elif kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
             direction, target = {
                 'dig_down': ('down', (r + 1, c)),
@@ -858,7 +888,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
 
 _HOUNDS_CHAR = {
     0: '.', 1: 'R', 2: 'B', 3: 'P', 4: 'W', 5: 'S', 6: 'H', 7: 'O', 8: 'D', 9: '?', 10: 'L', 11: '!',
-    12: 'C',
+    12: 'C', 13: 'I',
 }
 
 

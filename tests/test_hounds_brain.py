@@ -45,6 +45,7 @@ _CHAR = {
     'G': HoundCell.POMEGRANATE,
     'D': HoundCell.DOG,
     'O': HoundCell.OTHER,
+    'I': HoundCell.COIN,
     'L': HoundCell.LAYER,
     '!': HoundCell.SPIKE,
 }
@@ -173,9 +174,18 @@ class TestHoundsM31OverheadEscape(unittest.TestCase):
         self.assertEqual(a2.reason, 'overhead_cornered')
 
     def test_overhead_break_up_when_triple_condition(self) -> None:
-        # 0.3.13 H18：正上方普通软块(紧贴) + 左右/下方全堵 → 向上击块把落石源头打掉
+        # 0.3.21 H33：静态悬块（未确认下落）不再原地抬头上击；左右/下方全堵时只跳/等待
         g = blank(fill='H')
         g[4][3] = 'D'; g[3][3] = 'B'; g[5][3] = 'S'
+        g[3][2] = 'H'; g[3][4] = 'H'
+        st = make_state(to_rows(g), dog=(4, 3))
+        act = HoundsBrain('depth').decide(st)
+        self.assertEqual(act.kind, 'jump')
+
+    def test_overhead_break_up_when_unknown_drop_confirmed(self) -> None:
+        # 0.3.21 H30/H33：头顶紧贴 ?（OTHER，正在下落闪烁）且左右/下全堵 → 允许向上击块
+        g = blank(fill='H')
+        g[4][3] = 'D'; g[3][3] = 'O'; g[5][3] = 'S'
         g[3][2] = 'H'; g[3][4] = 'H'
         st = make_state(to_rows(g), dog=(4, 3))
         act = HoundsBrain('depth').decide(st)
@@ -634,7 +644,7 @@ class TestHoundsH13ScrollResetAndRiskCommit(unittest.TestCase):
             'PRHRP..',
             'PRSRR..',
             'WPRW.D.',
-            'OHHHHHH',
+            'IHHHHHH',
             'PRRWPWW',
             'RRPHHWP',
             'WRHHHHP',
@@ -768,7 +778,7 @@ class TestHoundsH21EdgeSpartanNotSpike(unittest.TestCase):
     def test_depth116_left_edge_spartan_is_planned_and_dug(self) -> None:
         # 12-22 16:43 局原网格（边缘 S 被旧视觉读成 ! 时全程 wait(stuck_wait)）
         rows = ['....RPP', 'R...RWS', 'R.HHHPW', 'P....PP', 'S.D..RW',
-                'OHHHHHH', 'RPRWWRP', 'WRWRWHW', 'WRHRSWP']
+                'IHHHHHH', 'RPRWWRP', 'WRWRWHW', 'WRHRSWP']
         b = HoundsBrain('safe')
         st = make_state(rows, dog=(4, 2), energy=19.0, depth=116)
         act = b.decide(st)
@@ -837,7 +847,7 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
         self.assertEqual((act.kind, act.reason), ('move_left', 'adjacent_pomegranate_left'))
 
     def test_early_adjacent_item_is_eaten(self) -> None:
-        g = blank(); g[4][3] = 'D'; g[4][4] = 'O'
+        g = blank(); g[4][3] = 'D'; g[4][4] = 'I'
         st = make_state(to_rows(g), dog=(4, 3), energy=85.0, depth=26)
         act = HoundsBrain('safe').decide(st)
         self.assertEqual((act.kind, act.reason), ('move_right', 'adjacent_item_right'))
@@ -849,7 +859,7 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
             '.......',
             '.......',
             '.......',
-            '..D.O..',
+            '..D.I..',
             '.......',
             '.......',
             '.......',
@@ -866,7 +876,7 @@ class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
             '.......',
             '.......',
             '.......',
-            '..D.O..',
+            '..D.I..',
             '.......',
             '.......',
             '.......',
@@ -1118,3 +1128,55 @@ class TestHoundsH27H28ShakeAndBreakout(unittest.TestCase):
         self.assertIsNotNone(act)
         self.assertEqual(act.kind, 'dig_down')
         self.assertEqual(act.reason, 'breakout_dig')
+
+
+class TestHoundsH30ToH34UnknownOscillation(unittest.TestCase):
+    """0.3.21 H30–H34：OTHER 不再当道具/安全落点；下落追踪兼容 ? 闪烁；确认下落才上击；抗振荡。"""
+
+    def test_h30_adjacent_other_is_not_eaten(self) -> None:
+        g = blank(); g[4][3] = 'D'; g[4][4] = 'O'
+        st = make_state(to_rows(g), dog=(4, 3), energy=85.0, depth=26)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual(act.kind, 'drop')   # 下方空 → 直接下落，不再被未知格诱骗横移
+
+    def test_h30_other_is_not_walkable(self) -> None:
+        self.assertFalse(is_walkable(int(HoundCell.OTHER)))
+        self.assertTrue(is_walkable(int(HoundCell.COIN)))
+
+    def test_h30_escape_falls_back_to_other_only_when_boxed(self) -> None:
+        g = blank(fill='H')
+        g[4][3] = 'D'; g[3][3] = 'O'        # 头顶紧贴未知（确认高风险）
+        g[4][2] = 'O'                       # 左格也是未知：仅作为最后逃生备选
+        g[5][3] = 'S'
+        st = make_state(to_rows(g), dog=(4, 3))
+        act = HoundsBrain('depth').decide(st)
+        self.assertEqual((act.kind, act.reason), ('move_left', 'dodge_drop_unknown'))
+
+    def test_h32_unknown_flicker_still_counts_as_falling(self) -> None:
+        brain = HoundsBrain('safe')
+        act = None
+        for i, ch in enumerate(('W', 'O', 'W')):
+            rows = [['.'] * 7 for _ in range(9)]
+            for rr in (6, 7, 8):
+                for cc in range(7):
+                    rows[rr][cc] = 'H'
+            rows[5][1] = 'H'; rows[5][5] = 'H'; rows[5][3] = 'D'
+            rows[i][3] = ch
+            st = make_state([''.join(rr) for rr in rows], dog=(5, 3), energy=80.0,
+                            ts=10.0 + i * 0.08)
+            act = brain.decide(st)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.reason, 'falling_block_escape')
+
+    def test_h34_oscillation_forbids_return_col_and_forces_dig(self) -> None:
+        from unittest import mock
+        brain = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            for pos in ((4, 3), (4, 4), (4, 3), (4, 4)):
+                brain._update_oscillation(*pos)
+        st = make_state(to_rows(blank(fill='H')), dog=(4, 4), energy=20.0, depth=121)
+        self.assertIn(3, brain._osc_forbid_cols)
+        self.assertTrue(brain._moves_into_forbidden(4, HoundsAction('move_left', 'item_path')))
+        anti = brain._anti_oscillation_action(st, 4, 4, int(HoundCell.BLOCK_RED))
+        self.assertIsNotNone(anti)
+        self.assertEqual((anti.kind, anti.reason), ('dig_down', 'anti_oscillation_dig'))

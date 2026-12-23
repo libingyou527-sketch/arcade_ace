@@ -365,7 +365,13 @@ MACH25_STEER_RESPONSE_LATENCY_S = 0.08
 MACH25_STEER_MODEL_ACCEL = 24.0
 MACH25_STEER_CONTROL_DEADBAND = 0.10
 MACH25_STEER_BRAKE_OVERSHOOT = 0.18
-MACH25_TARGET_LATCH_S = 0.28       # 0.3.20 M59：0.22→0.28 防目标反复横跳（21:52 局 1.28→1.0→1.28→0.46）
+MACH25_TARGET_LATCH_S = 0.36       # 0.3.21 M64：0.28→0.36 防目标反复横跳
+MACH25_TARGET_FLIP_LOCK_S = 0.45   # M64：目标刚设定后 <0.45s 禁止 ≥1.5 道的大跨度翻转（除非硬否决）
+MACH25_OCR_DEFER_MAX_S = 0.35      # M63：OCR 被反复推迟的上限，超过则强制做终局 OCR
+MACH25_ANCHOR_RECOVER_STREAK = 3   # M62：失锚后重新捕获需连续 3 帧自洽车锚才接受
+MACH25_ANCHOR_RECOVER_TOL = 0.30   # M62：重捕获自洽容差（车道）
+MACH25_LONG_GRAB_MS = 250.0        # M65：单次抓屏超过此耗时为长抓屏（游戏整体卡顿），该帧不做控制并清速度样本
+MACH25_EARLY_REVERSE_HAZARD_Y = 0.55  # M64：当前车道锥 y≥此值允许提前松手反打（低于 M47 的 0.78 安全阈值）
 # 0.3.19 M54：双参数锥尺寸标定 h=K*(y-Y0)（21:09 局 76 样本拟合 K=0.3288,Y0=0.3605）
 MACH25_CONE_MODEL_K = 0.3288
 MACH25_CONE_MODEL_Y0 = 0.3605
@@ -409,6 +415,7 @@ MACH25_END_HITS_REQUIRED = 2
 MACH25_END_WORDS: tuple[str, ...] = (
     'GAME OVER', '本轮得分', '最高得分', '按[J]键继续', '再次挑战', '本轮成绩',
     '再来一次', '重新开始', '本局得分', '挑战结束', '最高分', '游戏结束', '本局成绩', '再来一局',
+    '开始游戏',   # M63：机台开始页（12-23 09:29 第二局误把开始页当赛道，35s 后假锚撞墙）
 )
 
 # ============================================================ 怪奇旅伴

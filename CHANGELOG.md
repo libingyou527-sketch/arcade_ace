@@ -2,6 +2,44 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.21（测试版 / beta）
+
+> 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
+
+### 噬魂犬 H30–H34（未知格/问号币分离 / 紧急横移 / 下落追踪 / H18 收紧 / 抗振荡低能量防饿死）
+
+- 证据（12-23 09:26–09:27 两局 `hounds_ring_1797989218116_lives3to2.json`、`hounds_ring_1797989224156_lives2to1.json`）：
+  - 第 1 次掉命 68.34–68.79 在 (4,1) 连续 8 帧 `move_left(dodge_drop)` 未挪动，68.60 左格变 `?`，68.86 转 `dig_up(overhead_break_up)` 被静态悬块砸死；`shaking=[]`（H27 抖动观测不成立）。
+  - 第 2 次掉命 74.48–74.76 连续 6 帧 `move_right(switch_col_4)` 未挪动，转 `dig_down(hit_spartan)` ~1s，75.78 头顶才现 `?` 后 80ms 掉命。
+  - 末段 09:27:43–52 在 (4,0)/(4,1) 振荡：同一右格在 `?`(OTHER)、`H`、`!`(SPIKE) 间变，`adjacent_item_right(OTHER)` 与 `switch_col_0` 互拉；下方 (5,0)=R 被抢占没连挖。
+- 修复：
+  - H30 未知格与问号币分离：新增 `HoundCell.COIN=13`，`hounds_vision.py` 金/银问号币映射 `COIN`；`is_walkable` 仅 EMPTY/POMEGRANATE/COIN，`OTHER` 不再可走/当道具；`_adjacent_collectible_action` 与 `_plan_to_collectible` 只认 POMEGRANATE+COIN；`_escape_overhead` 中邻格 `OTHER` 仅作成本 50 的最后逃生备选（`dodge_drop_unknown`）。
+  - H31 紧急横移：`HOUNDS_MOVE_ESCAPE_TAP_S=.15`、二次失败 `RETRY=.18`、节流 `.14`；`soul_hounds.py` 对逃生横移使用 priority=0；`InputDriver` 异步点按队列升级为 `PriorityQueue(priority, seq)`，紧急横移插队到旧挖掘 combo 之前；`_move_busy_until` 防长按重复入队叠加连走两格。
+  - H32 下落追踪兼容闪烁：`GridMotionTracker._nearest_block` 将 `OTHER/COIN` 也按占位格参与帧间下移；`_falling_compatible` 允许未知/问号占位与可落块类别兼容；`_walk_in_safe/_escape_overhead` 不再往头顶有未知悬格/抖动列躲。
+  - H33 H18 收紧：`_escape_overhead(confirmed_fall=...)` 仅当头顶紧贴 `?`（`_unknown_overhead`）或帧间下落已确认时才允许 `dig_up(overhead_break_up)`；静态悬块不再原地抬头挖；确认下落可打断 H13 提交/连挖；H27 抖动仅保留提前预警，不再作为“确定要砸”的依据。
+  - H34 抗振荡/防饿死：`_update_oscillation` 记录同一行 1.2s 内列切换，≥3 次往返则禁止回到另一列（`_osc_forbid_cols`）并强制 `_anti_oscillation_action` 向下挖软块/向下落；`_edge/_plan_to_*/forced_breakout` 与 `_cell_penalty` 避开禁列；`energy_dig/anti_oscillation_dig/anti_oscillation_drop/dodge_drop_unknown` 加入 urgent 集合，不被 H1 稳定门控压住。
+  - 单测：全量 396→402 项（`test_hounds_brain` 新增 H30/H32/H33/H34 与 H18 `?` 触发共 6 项、旧 H13/H21/H23 板面不含 `I` 问号币的部分按新语义改为 `I`；`test_hounds_vision` 金/银问号币改断言 `COIN`）。
+- 回归：`test_hounds_brain` 回放本轮两份 ring 无异常；第 2 次掉命末帧由旧 `switch_col_4` 改走 `dodge_drop` 逃生。
+
+### 25 马赫 M61–M65（无锥保持居中 / 失锚盲态与重捕获 / OCR 防饿死 / 控制翻转与滞回 / 长抓屏兜底）
+
+- 证据（12-23 09:28–09:41 两局 `mach25_ring_1797989310130.json`、`mach25_start_1797989299630/1797989353335.png`、`mach25_nohazard_1797989375587.png`）：
+  - 第一局 09:28:19–30：无锥时 `plan_lane` 无 hazards 且整数道返回 None → 回落旧 `decide()` 价值 DP 选 ±2 道 `switch`，下一帧 `lane_plan_ctrl` 又拉回 → 左右摆；26.34–27.36 目标 1.0/-1.0/-2.0 翻转、车线 0.45s 从 1.89 扫到 -1.01、横速 ±10；27.735 前同车道有锥(-0.97,y=.505)，`grab_ms=797ms`，ring 7.364→8.177 断档且锥 y .505→.508 几乎不动（抓屏/游戏整体卡住），恢复后 anchor_ok=False、lane 冻结 -1.07，30.127 GAME OVER 2262。
+  - 第二局 09:29:13–41：20.779 后 anchor x 冻 .434；21.007 起每 ~100ms `按下 right` + `松开 right（车锚丢失，按住 0.00s）`，`_ocr_deferred()` 因刚松手始终 True → OCR 饿死；35.586 `mach25_nohazard` 诊断帧实际是机台开始页“25马赫 1/开始游戏”；36.5 后假锚 lane -1.79→-3.20（正是 `MACH25_LANE_ANCHOR_GUARD=3.2` 钳位值）触发 edge_recover 连续 right 至手动暂停。
+- 修复：
+  - M61 `mach25_brain.plan_lane`：无 hazards（含过滤后为空）时已整数中心返回 `Mach25Action(0,'lane_plan_keep',near_int)`、半道回正；有锥但当前整数道安全也显式 keep；不再返回 None 回落 decide 左右摆。
+  - M62 `mach25.py`：`_update_lane_from_anchor` 对 `abs(raw_measured)>guard+.05` 直接视作丢锚（不再 clamp 成 ±3.2 假锚）；丢锚 ≥.12s 后重新捕获需连续 3 帧自洽（差 ≤.30 道）才接受并清空速度样本；`_anchor_blind()` 盲态禁止 `_apply_steer` 按键、禁止 `edge_recover` 与 M49 shadow；`_poll_steer` 盲态强制松手。
+  - M63：`_ocr_deferred` 记录连续推迟起点，≥.35s 或失锚 ≥.25s 强制放行 OCR；移除结算 OCR 处重复调用 `_ocr_deferred()` 造成刚放行又重置的饿死路径；`MACH25_END_WORDS` 补 `开始游戏`（机台开始页两次命中退出）。
+  - M64：`_apply_steer` 支持急反打提前松手（当前车道近锥 y≥.55 且策略反向 → 立即 `_release_steer('急反打提前松手')`）；M47 反向滑行抑制在 urgent 且当前车道 y≥.55 时放行；`MACH25_TARGET_LATCH_S=.28→.36`，新增 `MACH25_TARGET_FLIP_LOCK_S=.45` 防目标刚设定即 ≥1.5 道大翻转（旧目标被硬否决除外）。
+  - M65：抓屏耗时 >250ms 记长抓屏 `long_grab_count/max_grab_ms`，`_reset_motion_samples_for_stall` 清空横移/锥速/逐锥轨迹样本，该帧跳过控制并立即松开正在按住的键；ring/状态行新增 `long_grab/blind/anchor_lost_ms/ocr_defer_ms/长抓屏/盲态` 观测。
+  - 单测：`test_mach25_brain` 4 项无锥/当前道安全用例由 `assertIsNone` 改为断言 `lane_plan_keep`（M61 新契约）。
+- 回归：402 项全量单测 OK；AST 61 文件 0 错；strict 通过；测试版声明见 README。
+
+### 验证
+
+- 全量单测 402 项 OK、AST 61 文件 0 错、strict 通过；版本 v0.3.21 / versionCode 42（测试版）。改动后需彻底退出并重启 ZZZ-OD。
+- 真机关注：噬魂犬 `?` 闪烁时是否及时横移/上击、末段 (4,0)/(4,1) 是否再振荡、`dodge_drop_unknown` 是否只在无路时出现；25 马赫无锥段是否保持居中、长抓屏后是否先松手等 3 帧重捕获、OCR 推迟是否 ≤350ms、结算/开始页是否正常退出。
+
 ## v0.3.20（测试版 / beta）
 
 > 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。

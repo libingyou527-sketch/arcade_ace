@@ -361,7 +361,8 @@ class HoundsVision:
                 dog_cands.append((wf + rf * 2.0 + (0.5 if strict else 0.0), idx))
                 # 仍做常规分类作为非狗格兜底；最终只把最高分候选格标为 DOG
 
-            # 0.3.18 H23：问号币（灰色/金色）判 OTHER，必须排在方块/空格/地刺之前
+            # 0.3.18 H23 / 0.3.21 H30：问号币（灰色/金色）独立为 COIN，必须排在方块/空格/地刺之前；
+            # 未知 OTHER 仍只作未知占格，不再被当道具吸过去
             is_gold_item = (gf >= palette.HOUNDS_ITEM_GOLD_MIN_FRACTION
                             and wf < palette.HOUNDS_ITEM_MAX_WHITE
                             and rf < 0.08)
@@ -370,7 +371,7 @@ class HoundsVision:
                               and rf < 0.05 and bf < 0.15 and gf < 0.08
                               and pf < 0.25 and hpf < palette.HOUNDS_HARD_PATTERN_MIN_FRACTION)
             if is_gold_item or is_silver_item:
-                flat[idx] = int(HoundCell.OTHER)
+                flat[idx] = int(HoundCell.COIN)
             elif wf >= palette.HOUNDS_BLOCK_COLOR_MIN:
                 flat[idx] = int(HoundCell.BLOCK_WHITE)
             elif rf >= palette.HOUNDS_BLOCK_COLOR_MIN:

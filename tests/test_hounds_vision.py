@@ -86,19 +86,19 @@ class TestHoundsH23ItemVision(unittest.TestCase):
         rgb[board.y1:board.y2, board.x1:board.x2] = crop
         return rgb
 
-    def test_silver_coin_is_other(self) -> None:
+    def test_silver_coin_is_coin(self) -> None:
         from arcade_ace.games.hounds_brain import HoundCell
         from arcade_ace.vision.hounds_vision import HoundsVision
         frame = self._frame_with_cell((4, 2), (120, 5, 150))
         raw = HoundsVision().analyze(frame)
-        self.assertEqual(raw.grid[4][2], int(HoundCell.OTHER))
+        self.assertEqual(raw.grid[4][2], int(HoundCell.COIN))
 
-    def test_gold_coin_is_other(self) -> None:
+    def test_gold_coin_is_coin(self) -> None:
         from arcade_ace.games.hounds_brain import HoundCell
         from arcade_ace.vision.hounds_vision import HoundsVision
         frame = self._frame_with_cell((4, 4), (21, 118, 207))
         raw = HoundsVision().analyze(frame)
-        self.assertEqual(raw.grid[4][4], int(HoundCell.OTHER))
+        self.assertEqual(raw.grid[4][4], int(HoundCell.COIN))
 
 
 if __name__ == '__main__':

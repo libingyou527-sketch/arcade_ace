@@ -1013,8 +1013,11 @@ class Mach25Brain:
         if abs(near_int_early - cur) >= PLAN_CENTER_SNAP_MIN:
             snap_early = Mach25Action(1 if near_int_early > cur else -1, 'lane_plan', round(near_int_early, 2))
         if not state.hazards:
-            # M59：无锥时若车停在半道，也先回最近整数中心，不再长期停在 0.38/0.46 半道
-            return snap_early
+            # M61：无锥时不再返回 None 回落 decide 的价值 DP（那会为了道具左右摆）；半道则回正，
+            # 已在整数道则显式 keep 居中。
+            if snap_early is not None:
+                return snap_early
+            return Mach25Action(0, 'lane_plan_keep', round(near_int_early, 2))
         car_y = 0.84
         half = PLAN_LANE_HALF
         rate = max(0.14, min(1.2, float(y_rate or 0.35)))
@@ -1025,7 +1028,9 @@ class Mach25Brain:
                    if 0.36 <= hazard_effective_y(h) <= car_y + 0.03
                    and hz_lo <= float(h.lane) <= hz_hi]
         if not hazards:
-            return snap_early
+            if snap_early is not None:
+                return snap_early
+            return Mach25Action(0, 'lane_plan_keep', round(near_int_early, 2))
         horizon = PLAN_TIME_HORIZON_S
         dt = PLAN_TIME_DT
         max_t = (len(simulate_plan_trajectory(cur, 0.0, cur, horizon, dt)) - 1) * dt
@@ -1103,7 +1108,8 @@ class Mach25Brain:
                 et, _mg = evaluate(near_int)
                 if et == float('inf'):
                     return Mach25Action(1 if near_int > cur else -1, 'lane_plan', round(near_int, 2))
-            return None
+            # M61：有锥但当前整数道全程安全 → keep，不回落 decide
+            return Mach25Action(0, 'lane_plan_keep', round(near_int, 2))
 
         scored: list[tuple[tuple[float, ...], float, float, float]] = []
         for c in cands:

@@ -371,7 +371,10 @@ class TestMach25M38Beta(unittest.TestCase):
         b = Mach25Brain('high_score', m3_enabled=True)
         st = Mach25State(lane=-0.01, hazards=[Hazard(-2.52, 0.49), Hazard(1.11, 0.48)],
                          items=[TrackItem('boost', -0.25, 0.50)], lane_count=5)
-        self.assertIsNone(b.plan_lane(st))
+        act = b.plan_lane(st)
+        # 0.3.21 M61：当前整数道安全时显式 keep，不再返回 None 回落 decide（会为道具左右摆）
+        self.assertIsNotNone(act)
+        self.assertEqual((act.steer, act.reason), (0, 'lane_plan_keep'))
 
     def test_plan_lane_moves_early_one_lane_away(self) -> None:
         b = Mach25Brain('high_score', m3_enabled=True)
@@ -393,7 +396,9 @@ class TestMach25M38Beta(unittest.TestCase):
     def test_plan_lane_skips_invincible_and_no_hazard(self) -> None:
         b = Mach25Brain('high_score', m3_enabled=True)
         self.assertIsNone(b.plan_lane(Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.50)], invincible=True)))
-        self.assertIsNone(b.plan_lane(Mach25State(lane=0.0, hazards=[])))
+        act = b.plan_lane(Mach25State(lane=0.0, hazards=[]))
+        self.assertEqual((act.steer, act.reason), (0, 'lane_plan_keep'))
+        self.assertEqual(act.target_lane, 0.0)
 
     def test_wall_overshoot_guard_blocks_outer_overshoot_only(self) -> None:
         # 12-22 15:00 局复现：lane 1.44、横向速度 5.2、右打、τ=0.28 → 预测停点 2.90 > 2.18 → 立即松手
@@ -602,7 +607,8 @@ class TestMach25M51M54ControlAndConeModel(unittest.TestCase):
         b = Mach25Brain('high_score', m3_enabled=True)
         st = Mach25State(lane=0.0, lane_count=5,
                          hazards=[Hazard(-2.4, 0.45), Hazard(2.2, 0.42)])
-        self.assertIsNone(b.plan_lane(st, y_rate=0.35))
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertEqual((act.steer, act.reason), (0, 'lane_plan_keep'))
 
     def test_m54_dual_parameter_cone_model_and_track_ttc(self) -> None:
         # 合成透视逼近样本：Z=1.00/.85/.70/.55，C=.2307，dt=.05 → 碰撞零点 TTC≈.333s
@@ -642,7 +648,9 @@ class TestMach25M55M59FiveLaneAndProgressGate(unittest.TestCase):
         b = Mach25Brain('high_score', m3_enabled=True)
         # 只有 ±3.0 墙外鬼影 → 完全忽略
         st_far = Mach25State(lane=0.0, lane_count=5, hazards=[Hazard(-3.0, 0.7), Hazard(3.0, 0.7)])
-        self.assertIsNone(b.plan_lane(st_far, y_rate=0.35))
+        act_far = b.plan_lane(st_far, y_rate=0.35)
+        self.assertIsNotNone(act_far)
+        self.assertEqual((act_far.steer, act_far.reason), (0, 'lane_plan_keep'))
         # +2.1 是真外侧锥：车在 +1.5 应向左避，不可当鬼影过滤后继续右靠
         st_real = Mach25State(lane=1.5, lane_count=5, hazards=[Hazard(2.1, 0.72)])
         act = b.plan_lane(st_real, y_rate=0.35)
