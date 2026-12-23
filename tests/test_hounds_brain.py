@@ -48,6 +48,8 @@ _CHAR = {
     'I': HoundCell.COIN,
     'L': HoundCell.LAYER,
     '!': HoundCell.SPIKE,
+    'X': HoundCell.SPIKE_TRAP,
+    'T': HoundCell.SHELTER,
 }
 _CHAR_INV = {int(v): k for k, v in _CHAR.items()}
 
@@ -183,14 +185,14 @@ class TestHoundsM31OverheadEscape(unittest.TestCase):
         self.assertEqual(act.kind, 'jump')
 
     def test_overhead_break_up_when_unknown_drop_confirmed(self) -> None:
-        # 0.3.21 H30/H33：头顶紧贴 ?（OTHER，正在下落闪烁）且左右/下全堵 → 允许向上击块
+        # 0.3.26 H52 反向修正：头顶 ?（OTHER）可能是下落块占位格，稳定帧也绝不抬头挖；只允许跳/等
         g = blank(fill='H')
         g[4][3] = 'D'; g[3][3] = 'O'; g[5][3] = 'S'
         g[3][2] = 'H'; g[3][4] = 'H'
         st = make_state(to_rows(g), dog=(4, 3))
         act = HoundsBrain('depth').decide(st)
-        self.assertEqual(act.kind, 'dig_up')
-        self.assertEqual(act.reason, 'overhead_break_up')
+        self.assertNotEqual(act.kind, 'dig_up')
+        self.assertEqual(act.kind, 'jump')
 
 
 class TestHoundsM31WhiteNeighbor(unittest.TestCase):
@@ -430,10 +432,15 @@ class TestHoundsM31MoveFailure(unittest.TestCase):
             nxt = brain.decide(st)
             self.assertNotEqual(nxt.kind, 'move_left')
             self.assertEqual(nxt.kind, 'dig_down')   # 换路去打下方斯巴达
-            # 0.8s 后拉黑过期，左移恢复可选
+            # H53：0.8s 短拉黑过期后，2.5s 假可走格仍拦着同一格左移（不自动反向，改走别的动作）
             with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0 + MOVE_BLOCK_S + 0.1):
                 again = brain.decide(st)
-                self.assertEqual(again.kind, 'move_left')
+                self.assertNotEqual(again.kind, 'move_left')
+                self.assertNotEqual(again.kind, 'move_right')   # 保 M31：不自动反向
+            # 2.5s 假可走格过期后，左移恢复可选
+            with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0 + 2.5 + 0.1):
+                again2 = brain.decide(st)
+                self.assertEqual(again2.kind, 'move_left')
 
     def test_different_dog_cell_resets_send_counter(self) -> None:
         g = blank(); g[4][3] = 'D'; g[4][2] = '.'
@@ -832,19 +839,34 @@ class TestHoundsH22SpartanNotExhausted(unittest.TestCase):
             b._sync_tracking(st, 4, 6)
             b._sync_tracking(st, 4, 6)
             self.assertNotIn((5, 6), b._exhausted)
-            self.assertEqual(b._spartan_hits, 4)
+            # 0.3.25 H47：第 1 个失败周期重置到 need-1=4 续打；连续 2 周期仍失败 → 短冷却释放（绝不永久拉黑）
+            if b._spartan_pos is not None:
+                self.assertEqual(b._spartan_hits, 4)
+            else:
+                self.assertTrue(b._spartan_cooling((5, 6)))
 
 
 class TestHoundsH23EarlyHarvestAndWhiteFall(unittest.TestCase):
     """0.3.18 H23：100 层前吃左右石榴/问号币；白块掉落躲避；标题页/商店页结束判定。"""
 
-    def test_early_adjacent_pomegranate_under_stack_is_eaten_before_100(self) -> None:
-        # 20:25:55 实局：狗 (4,5)、石榴 (4,4) 紧邻左侧但头顶压 S；100 层前应吃一口就撤
+    def test_early_adjacent_pomegranate_under_gap0_stack_is_not_eaten_before_100(self) -> None:
+        # 20:25:55 实局：狗 (4,3)、石榴 (4,4) 紧邻但目标格正上方 gap0 压 W；
+        # 0.3.29 H63 安全闸：100 层前也不允许在 gap0 悬块正下方横移贪吃（旧 H23 允许，已收紧）
         rows = ['PBP..SB', 'WSW.PWW', 'PBS.PSP', 'RPS.WRP', 'SSGDPSW',
                 'WPSWRRP', 'RPBWRPW', 'RRRRWRR', 'RPWBWBR']
         st = make_state(rows, dog=(4, 3), energy=46.0, depth=46)
         act = HoundsBrain('safe').decide(st)
-        self.assertEqual((act.kind, act.reason), ('move_left', 'adjacent_pomegranate_left'))
+        self.assertNotEqual(act.reason, 'adjacent_pomegranate_left')
+
+    def test_early_adjacent_pomegranate_under_gap2_static_stack_is_eaten(self) -> None:
+        # 0.3.29 H63：仅上方 gap≥2 的静态悬块允许 100 层前“吃一口就撤”
+        g = blank(7, 7)
+        g[1][4] = 'R'     # 与狗行相隔 2 个空格（gap=2）
+        g[4][3] = 'D'
+        g[4][4] = 'G'
+        st = make_state(to_rows(g), dog=(4, 3), energy=46.0, depth=46)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual((act.kind, act.reason), ('move_right', 'adjacent_pomegranate_right'))
 
     def test_early_adjacent_item_is_eaten(self) -> None:
         g = blank(); g[4][3] = 'D'; g[4][4] = 'I'
@@ -1300,3 +1322,863 @@ class TestHoundsH35ToH39PocketSpartan(unittest.TestCase):
         forced = brain._forced_breakout(st, 4, 4)
         self.assertIsNotNone(forced)
         self.assertNotEqual(forced.kind, 'move_right')
+
+
+class TestHoundsH40TrapTrap(unittest.TestCase):
+    """0.3.23 H40–H44：双蓝火刺砖机关识别/邻格危险/自触发逃逸/延时保持。"""
+
+    @staticmethod
+    def _grid_with_trap(extra: dict[tuple[int, int], str] | None = None) -> list[list[str]]:
+        g = blank(7, 7)
+        g[4][4] = 'X'
+        for (r, c), ch in (extra or {}).items():
+            g[r][c] = ch
+        return g
+
+    def test_h40_adjacent_pomegranate_on_trap_danger_cell_not_eaten(self) -> None:
+        g = self._grid_with_trap({(4, 3): 'G'})
+        st = make_state(to_rows(g), dog=(4, 2), ts=100.0)
+        brain = HoundsBrain('safe')
+        act = brain.decide(st)
+        self.assertNotEqual(act.reason, 'adjacent_pomegranate_right')
+        # 机关邻格高罚分，明显高于普通格
+        self.assertGreaterEqual(brain._cell_penalty(st, 4, 3), 500.0)
+
+    def test_h41_stepping_into_trap_neighbour_immediately_escapes_away(self) -> None:
+        g = self._grid_with_trap({(4, 3): 'D'})
+        st = make_state(to_rows(g), dog=(4, 3), ts=100.0)
+        brain = HoundsBrain('safe')
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'move_left')
+        self.assertEqual(act.reason, 'trap_escape')
+        self.assertTrue(brain._is_trap_deadly(4, 3))
+
+    def test_h41_boxed_trigger_digs_side_block(self) -> None:
+        g = self._grid_with_trap({(4, 3): 'D', (4, 2): 'R', (3, 3): 'H', (5, 3): 'H'})
+        st = make_state(to_rows(g), dog=(4, 3), ts=100.0)
+        act = HoundsBrain('safe').decide(st)
+        self.assertEqual((act.kind, act.reason), ('dig_left', 'trap_escape_dig'))
+
+    def test_h43_self_trigger_hold_blocks_reentry_until_expire(self) -> None:
+        g = self._grid_with_trap({(4, 3): 'D'})
+        st = make_state(to_rows(g), dog=(4, 3), ts=100.0)
+        brain = HoundsBrain('safe')
+        brain.decide(st)
+        self.assertTrue(brain._is_trap_deadly(4, 3))
+        # 逃到左侧安全格后，保持期内绝不往触发格回走（直接下落，不走右）
+        g2 = self._grid_with_trap({})
+        st2 = make_state(to_rows(g2), dog=(4, 2), ts=100.2)
+        act2 = brain.decide(st2)
+        self.assertNotEqual(act2.kind, 'move_right')
+        self.assertTrue(brain._is_trap_deadly(4, 3))
+        # 超过 TRAP_HOLD_S 后 deadly 解除，但邻格仍是高罚分危险格
+        st3 = make_state(to_rows(g2), dog=(4, 2), ts=102.0)
+        brain.decide(st3)
+        self.assertFalse(brain._is_trap_deadly(4, 3))
+        self.assertTrue(brain._is_trap_danger(4, 3))
+
+    def test_h40_trap_memory_survives_one_vision_flicker(self) -> None:
+        g = self._grid_with_trap({})
+        st = make_state(to_rows(g), dog=(4, 2), ts=100.0, spike_traps=[(4, 4, 0, 0)])
+        brain = HoundsBrain('safe')
+        brain.decide(st)
+        self.assertTrue(brain._is_trap_danger(4, 3))
+        # 下一帧视觉丢失机关（grid 也没有 X），记忆期内仍视邻格为危险
+        g2 = blank(7, 7)
+        st2 = make_state(to_rows(g2), dog=(4, 2), ts=100.2, spike_traps=[])
+        brain.decide(st2)
+        self.assertTrue(brain._is_trap_danger(4, 3))
+        # 超过记忆窗口后清除
+        st3 = make_state(to_rows(g2), dog=(4, 2), ts=102.0, spike_traps=[])
+        brain.decide(st3)
+        self.assertFalse(brain._is_trap_danger(4, 3))
+
+    def test_h40_trap_mask_single_side_limits_danger_cells(self) -> None:
+        g = self._grid_with_trap({})
+        # 仅左侧(bit=2)危险：机关在 (4,4)，(4,3) 危险，(4,5)/(3,4)/(5,4) 安全
+        st = make_state(to_rows(g), dog=(4, 2), ts=100.0, spike_traps=[(4, 4, 0b0100, 0)])
+        brain = HoundsBrain('safe')
+        brain.decide(st)
+        self.assertTrue(brain._is_trap_danger(4, 3))
+        self.assertFalse(brain._is_trap_danger(4, 5))
+        self.assertFalse(brain._is_trap_danger(3, 4))
+
+
+class TestHoundsH45ShakingBlock(unittest.TestCase):
+    """0.3.24 H45：头顶抖动块=确认下落立即逃；relaxed 风险兜底也不得进入抖动列/gap0 未知悬格。"""
+
+    ROWS = [
+        'HH...HH',
+        'HH..PHH',
+        'HHH.HHH',
+        'HHP.PHH',
+        'HH.D.HH',
+        'HHPHHHH',
+        'HHBBPHH',
+        'HHPBPHH',
+        'HHHHPHH',
+    ]
+
+    def _feed_shake(self, brain: HoundsBrain) -> None:
+        # 同格 (3,2) 最近 3 帧横向质心左右交替，满足 ShakeTracker 连续反向位移阈值
+        for i, t in enumerate((1.0, 1.1, 1.2, 1.3)):
+            brain._shake.update(t, {(3, 2): 0.49 if i % 2 == 0 else 0.52})
+        info = brain._shake.shaking_cells(make_state(self.ROWS, dog=(4, 3)).grid, (4, 3))
+        self.assertIn(2, info)
+        brain._shaking_info = info
+
+    def test_h45a_shaking_block_overhead_bypasses_risk_commit_and_escapes(self) -> None:
+        import time as _time
+        brain = HoundsBrain('safe')
+        self._feed_shake(brain)
+        # 模拟 H13 风险兜底提交刚进入 (4,2)，且头顶 (3,2) 紫块正在抖动（原狗位 (4,3) 应恢复为空）
+        rows = list(self.ROWS)
+        rows[4] = 'HHD..HH'
+        st = make_state(rows, dog=(4, 2), ts=1.4, shake_obs={(3, 2): 0.49})
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'move_right')
+        self.assertEqual(act.reason, 'dodge_drop')
+
+    def test_h45b_relaxed_fallback_never_enters_shaking_column_cell(self) -> None:
+        brain = HoundsBrain('safe')
+        self._feed_shake(brain)
+        st = make_state(self.ROWS, dog=(4, 3), ts=1.4, shake_obs={(3, 2): 0.49})
+        act = brain.decide(st)
+        # 兜底不得把狗横移进 (4,2)（正上方 (3,2) 抖动紫块，下一帧就会砸下）
+        self.assertNotEqual(act.kind, 'move_left')
+
+
+class TestHoundsH46ToH50(unittest.TestCase):
+    """0.3.25 H46–H50：wait 不饿死连击、斯巴达看门狗、跳墙、透明保护格、抬头挖安全闸。"""
+
+    def test_h46_wait_does_not_update_last_cmd_and_starve_combo(self) -> None:
+        from arcade_ace.games.hounds_brain import executor_ignores_wait
+        # 操作层 _maybe_execute 以该判据在入口直接 return wait：wait 不刷新 _last_cmd_at/_last_action_key，
+        # 斯巴达确认帧夹在两次 dig 之间（65ms 间隔）不会把下一拍饿死在 0.11s 最小出招间隔外。
+        self.assertTrue(executor_ignores_wait('wait'))
+        for k in ('dig_right', 'dig_left', 'dig_down', 'dig_up', 'move_left', 'move_right', 'drop', 'jump_right'):
+            self.assertFalse(executor_ignores_wait(k))
+
+    def test_h47_depth156_failed_spartan_yields_to_pocket_exit(self) -> None:
+        rows = [
+            'RP..PSS',
+            'PP..SRP',
+            'RR..PPS',
+            'SR.R.RR',
+            'RCDC.RR',
+            'OHHHHHH',
+            'RRPWPRW',
+            'WRRRHRW',
+            'SRRPPWP',
+        ]
+        st = make_state(rows, dog=(4, 2), stable=True, energy=3.0, depth=156)
+        b = HoundsBrain('safe')
+        b._spartan_pos = (4, 3)
+        b._spartan_need = SPARTAN_HITS_TO_BREAK
+        b._spartan_hits = 4
+        # 第 5 下：先发 break_spartan，随后两帧确认仍未清 → 口袋有左出口 (4,1)，立即短冷却并让路
+        first = b.decide(st)
+        self.assertEqual((first.kind, first.reason), ('dig_right', 'break_spartan'))
+        b.note_dig_executed(4, 3, int(HoundCell.SPARTAN_CRACKED))
+        hold = b.decide(st)
+        self.assertEqual((hold.kind, hold.reason), ('wait', 'spartan_confirm_hold'))
+        after = b.decide(st)
+        self.assertIsNone(b._spartan_pos)
+        self.assertTrue(b._spartan_cooling((4, 3)))
+        self.assertEqual(after.kind, 'dig_left')
+        self.assertNotEqual(after.kind, 'dig_right')
+
+    def test_h47_cracked_first_hit_not_clear_escalates_to_five(self) -> None:
+        rows = ['.......'] * 4 + ['..DC...', '..HH...', '.......', '.......', '.......']
+        st = make_state(rows, dog=(4, 2), stable=True, energy=30.0, depth=120)
+        b = HoundsBrain('safe')
+        b.note_dig_executed(4, 3, int(HoundCell.SPARTAN_CRACKED))
+        self.assertEqual((b._spartan_need, b._spartan_hits), (1, 1))
+        b.decide(st)   # confirm 1
+        b.decide(st)   # confirm 2 → C 未清，升级 5 连击
+        self.assertEqual(b._spartan_need, SPARTAN_HITS_TO_BREAK)
+        self.assertEqual(b._spartan_hits, 1)
+        self.assertIn((4, 3), b._spartan_full_need)
+
+    def test_h48_depth146_hard_pit_jumps_out_without_waiting(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '.......',
+            '..HDH..',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        st = make_state(rows, dog=(4, 3), stable=True, energy=80.0, depth=146)
+        b = HoundsBrain('safe')
+        act = b.decide(st)
+        self.assertIn(act.kind, ('jump_left', 'jump_right'))
+        self.assertTrue(act.reason.startswith('climb_jump_'))
+
+    def test_h49_sheltered_dog_holds_under_overhead_and_laser_still_first(self) -> None:
+        # 0.3.30 H65：左右都堵死（无安全横移出口）时仍在透明格等待；有安全列则立即横移逃生
+        rows = [
+            '.......',
+            '.......',
+            '...R...',
+            '.......',
+            '..HDH..',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        st = make_state(rows, dog=(4, 3), stable=True, energy=40.0, depth=116)
+        st.dog_sheltered = True
+        b = HoundsBrain('safe')
+        act = b.decide(st)
+        self.assertEqual((act.kind, act.reason), ('wait', 'shelter_hold'))
+        # 激光不享受透明格保护，仍优先下蹲
+        st_laser = make_state(rows, dog=(4, 3), stable=True, energy=40.0, depth=116, laser_cols=(3,))
+        st_laser.dog_sheltered = True
+        act_laser = HoundsBrain('safe').decide(st_laser)
+        self.assertEqual((act_laser.kind, act_laser.reason), ('crouch', 'laser'))
+
+    def test_h49_shelter_breaks_after_two_lost_frames_and_attracts_escape(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '...R...',
+            '.......',
+            '..HDH..',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        b = HoundsBrain('safe')
+        st = make_state(rows, dog=(4, 3), stable=True, energy=40.0, depth=116)
+        st.dog_sheltered = True
+        self.assertEqual(b.decide(st).reason, 'shelter_hold')
+        # 透明格消失第 1 帧仍按保护态（2 帧确认）
+        st_left = make_state(rows, dog=(4, 3), stable=True, energy=40.0, depth=116)
+        self.assertEqual(b.decide(st_left).reason, 'shelter_hold')
+        # 第 2 帧确认消失 → 恢复普通逃生，不允许抬头挖（稳定但 gap1 静态悬块仍触发普通躲）
+        act3 = b.decide(st_left)
+        self.assertNotEqual(act3.reason, 'shelter_hold')
+        self.assertNotEqual(act3.kind, 'dig_up')
+        # 相邻透明格即使所在列头顶有块，也作为优先逃生目标
+        rows2 = list(rows)
+        rows2[2] = '..RR...'
+        rows2[4] = '..TD...'
+        st_move = make_state(rows2, dog=(4, 3), stable=True, energy=40.0, depth=116)
+        act_move = HoundsBrain('safe').decide(st_move)
+        self.assertEqual((act_move.kind, act_move.reason), ('move_left', 'dodge_drop'))
+
+    def test_h49_shelter_blocks_falling_block_below(self) -> None:
+        rows = [
+            '.......',
+            '...R...',
+            '.......',
+            '...T...',
+            '...D...',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        st = make_state(rows, dog=(4, 3), stable=True, energy=60.0)
+        b = HoundsBrain('safe')
+        self.assertIsNone(b._overhead_threat(st, 4, 3))
+        self.assertEqual(b._cell_penalty(st, 4, 3), 0.0)
+
+    def test_h50_overhead_dig_up_blocked_when_unstable_or_falling(self) -> None:
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '...O...',
+            '..HDH..',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        # H52：头顶 OTHER/COIN 即使紧贴且左右/下堵死也绝不抬头挖（跳/等）；不抖动时同样不挖
+        st_stable = make_state(rows, dog=(4, 3), stable=True, energy=80.0)
+        act_stable = HoundsBrain('safe').decide(st_stable)
+        self.assertNotEqual(act_stable.kind, 'dig_up')
+        st_unstable = make_state(rows, dog=(4, 3), stable=False, energy=80.0)
+        act_unstable = HoundsBrain('safe').decide(st_unstable)
+        self.assertNotEqual(act_unstable.kind, 'dig_up')
+        # 明确 allow_dig_up=False 也绝不抬头挖
+        b = HoundsBrain('safe')
+        esc = b._escape_overhead(st_stable, 4, 3, (0, int(HoundCell.OTHER)), confirmed_fall=True, allow_dig_up=False)
+        self.assertIsNotNone(esc)
+        self.assertNotEqual(esc.kind, 'dig_up')
+
+    def test_h52_shaking_soft_overhead_only_dig_up_after_streak_and_cap(self) -> None:
+        # 明确普通软块（R）+ 本帧确认抖动 + 狗位连续 2 帧 + 左右/下全堵 → 允许最后手段抬头挖
+        rows = [
+            '.......',
+            '.......',
+            '.......',
+            '...R...',
+            '..HDH..',
+            '...H...',
+            '.......',
+            '.......',
+            '.......',
+        ]
+        b = HoundsBrain('safe')
+        obs = [0.50, 0.45, 0.55, 0.50, 0.55]
+        acts = []
+        for i, x in enumerate(obs[:3]):
+            st = make_state(rows, dog=(4, 3), stable=True, energy=80.0, ts=10.0 + i * 0.1,
+                            shake_obs={(3, 3): x})
+            acts.append(b.decide(st))
+        self.assertEqual((acts[-1].kind, acts[-1].reason), ('dig_up', 'overhead_break_up'))
+        # 同一头顶格连续 2 次上击未破坏 → _overhead_spent 生效，第 3 帧不再 dig_up
+        b.note_action(acts[-1])
+        b.note_action(acts[-1])
+        self.assertIn((3, 3), b._overhead_spent)
+        st3 = make_state(rows, dog=(4, 3), stable=True, energy=80.0, ts=10.3, shake_obs={(3, 3): 0.50})
+        act3 = b.decide(st3)
+        self.assertNotEqual(act3.kind, 'dig_up')
+
+
+class TestHoundsH51ToH53(unittest.TestCase):
+    """0.3.26 H51–H53：跳墙提交锁、无进展看门狗、假可落/假可走格。"""
+
+    def test_h51_jump_commit_ignores_wall_projection_and_clears_on_landing(self) -> None:
+        g = blank(fill='H')
+        g[4][1] = 'D'; g[4][2] = 'H'; g[3][2] = 'H'
+        st0 = make_state(to_rows(g), dog=(4, 1))
+        b = HoundsBrain('safe')
+        b.decide(st0)
+        b.note_action(HoundsAction('jump_right', 'pit_jump_right'))
+        self.assertIsNotNone(b._jump_commit)
+        # 翻墙过渡帧：视觉把狗短暂投影到右侧 HARD 墙格 → 必须 wait(jump_commit)，不能反向 move_left
+        st_mid = make_state(to_rows(g), dog=(4, 2))
+        act = b.decide(st_mid)
+        self.assertEqual((act.kind, act.reason), ('wait', 'jump_commit'))
+        # 到达落点 (3,2) → 提交提前解除
+        st_land = make_state(to_rows(g), dog=(3, 2))
+        b.decide(st_land)
+        self.assertIsNone(b._jump_commit)
+
+    def test_h51_jump_commit_breaks_for_overhead_threat(self) -> None:
+        g = blank(fill='H')
+        g[4][1] = 'D'; g[4][2] = 'H'; g[3][2] = 'H'; g[3][1] = 'O'
+        st0 = make_state(to_rows(g), dog=(4, 1))
+        b = HoundsBrain('safe')
+        b.decide(st0)
+        b.note_action(HoundsAction('jump_right', 'pit_jump_right'))
+        act = b.decide(st0)
+        self.assertNotEqual((act.kind, act.reason), ('wait', 'jump_commit'))
+        self.assertIsNone(b._jump_commit)
+
+    def test_h53_drop_no_progress_adds_phantom_and_stops_drop(self) -> None:
+        g = blank()
+        g[4][3] = 'D'
+        st = make_state(to_rows(g), dog=(4, 3), depth=100)
+        b = HoundsBrain('safe')
+        a0 = b.decide(st)
+        self.assertEqual(a0.kind, 'drop')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.note_action(a0)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0 + 0.5):
+            a1 = b.decide(st)
+        self.assertIn((5, 3), b._drop_phantom)
+        self.assertNotEqual(a1.kind, 'drop')
+        # 深度变化（滚屏）后清空假可落格
+        st2 = make_state(to_rows(g), dog=(4, 3), depth=101)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.6):
+            b.decide(st2)
+        self.assertNotIn((5, 3), b._drop_phantom)
+
+
+class TestHoundsH54ToH57(unittest.TestCase):
+    """0.3.27 H54–H57：gap0 提交让位、二段逃生、头顶下落列记忆、紧迫横移长按重试。"""
+
+    def test_h54_gap0_commit_yields_to_strict_safe_lateral(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'R'      # 头顶紧贴可落块 gap=0
+        g[4][3] = 'D'
+        g[5][3] = 'H'      # 正下方堵住 → 只能横移
+        st = make_state(to_rows(g), dog=(4, 3), depth=100)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b._commit_pos = (4, 3)
+            b._commit_until = 101.0
+            act = b.decide(st)
+        self.assertIn(act.kind, ('move_left', 'move_right'))
+        self.assertEqual(act.reason, 'dodge_drop')
+        self.assertTrue(b.is_gap0_escape_move(act))
+
+    def test_h55_gap0_secondary_escape_when_no_strict_safe_column(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'R'      # 狗头顶 gap=0
+        g[3][4] = 'R'      # 右邻列上方也有悬块 → 不算严格安全列
+        g[4][3] = 'D'
+        g[4][2] = 'H'      # 左邻格硬块，不可一次挖
+        g[5][3] = 'H'      # 正下方堵住
+        # 右邻格 (4,4) 与下方 (5,4) 均可走 → 二段逃生应向右
+        st = make_state(to_rows(g), dog=(4, 3), depth=100)
+        b = HoundsBrain('safe')
+        act = b.decide(st)
+        self.assertEqual((act.kind, act.reason), ('move_right', 'dodge_drop_secondary'))
+        self.assertTrue(b.is_gap0_escape_move(act))
+
+    def test_h56_overhead_fall_memory_survives_hard_empty_flicker_and_clears(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'R'
+        g[4][3] = 'D'
+        b = HoundsBrain('safe')
+        st1 = make_state(to_rows(g), dog=(4, 3), depth=100, ts=1.0)
+        a1 = b.decide(st1)
+        self.assertEqual(a1.reason, 'dodge_drop')
+        # 下一帧视觉把正在下落的头顶块读成 HARD → H56 应把该列按 gap0 确认威胁继续逃
+        g[3][3] = 'H'
+        st2 = make_state(to_rows(g), dog=(4, 3), depth=100, ts=1.1)
+        a2 = b.decide(st2)
+        self.assertEqual(a2.reason, 'dodge_drop')
+        self.assertEqual(b._overhead_fall_hit_cell, int(HoundCell.HARD))
+        # 同一直接位重新出现稳定实体 R → 清除下落记忆
+        g[3][3] = 'R'
+        st3 = make_state(to_rows(g), dog=(4, 3), depth=100, ts=1.2)
+        b.decide(st3)
+        self.assertNotIn((3, 3), b._overhead_fall_mem)
+
+    def test_h57_gap0_escape_qualifier_only_for_move(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'R'
+        g[4][3] = 'D'
+        b = HoundsBrain('safe')
+        st = make_state(to_rows(g), dog=(4, 3), depth=100)
+        act = b.decide(st)
+        self.assertIn(act.kind, ('move_left', 'move_right'))
+        self.assertTrue(b.is_gap0_escape_move(act))
+        self.assertFalse(b.is_gap0_escape_move(HoundsAction(act.kind, 'dodge_drop_unknown')))
+        self.assertFalse(b.is_gap0_escape_move(HoundsAction('wait', act.reason)))
+
+
+class TestHoundsH58ToH60(unittest.TestCase):
+    """0.3.28 H58–H60：横移失败目标格拉黑+探针、能量感知护盾退场、挖掘无进展看门狗。"""
+
+    def test_h58_move_failure_blocks_target_and_triggers_probe(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'
+        g[3][2] = 'I'      # 左侧问号币：正常应优先顺手吃
+        g[4][3] = 'H'      # 下方硬块，逼出横移/等待
+        st = make_state(to_rows(g), dog=(3, 3), depth=100)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            a0 = b.decide(st)
+            self.assertEqual((a0.kind, a0.reason), ('move_left', 'adjacent_item_left'))
+            b.note_action(a0)
+            b.note_move_failure(a0)
+            self.assertGreater(b._move_target_blocked.get((3, 2), 0.0), 100.0)
+            self.assertIsNotNone(b._dig_probe_pending)
+            a1 = b.decide(st)
+            self.assertEqual((a1.kind, a1.reason), ('dig_left', 'move_fail_probe'))
+            # 探针只发一次
+            a2 = b.decide(st)
+            self.assertNotEqual(a2.reason, 'move_fail_probe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=101.0):
+            # 目标格拉黑期间也不会再反复 move_left 去吃同一格
+            self.assertTrue(b._cell_move_blocked(3, 2))
+
+    def test_h58_recently_changed_cell_qualifies_for_probe(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'
+        g[3][4] = 'H'
+        b = HoundsBrain('safe')
+        st0 = make_state(to_rows(g), dog=(3, 3), depth=100)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st0)
+        g[3][4] = '.'   # 上一帧硬块 → 本帧可走：可疑误判格
+        st1 = make_state(to_rows(g), dog=(3, 3), depth=100)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.2):
+            b.decide(st1)
+            self.assertIn((3, 4), b._cell_changed_until)
+            b.note_move_failure(HoundsAction('move_right', 'probe_test'))
+            self.assertEqual(b._dig_probe_pending, ((3, 3), (3, 4), 'dig_right'))
+            b.note_action(HoundsAction('move_right', 'probe_test'))
+
+    def test_h59_shelter_holds_static_block_without_timeout_when_cornered(self) -> None:
+        # 0.3.30 H65：左右/下都堵死时留盾等待，取消 0.9s/1.6s 强制离场；有安全横移列才立即利用
+        g = blank(7, 7)
+        g[3][3] = 'D'
+        g[2][3] = 'R'     # 正上方紧贴软块（静态悬块）
+        g[3][2] = 'H'; g[3][4] = 'H'; g[4][3] = 'H'
+        st_ok = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=20.0)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            a0 = b.decide(st_ok)
+            self.assertEqual((a0.kind, a0.reason), ('wait', 'shelter_hold'))
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=101.0):
+            a1 = b.decide(st_ok)
+            self.assertEqual((a1.kind, a1.reason), ('wait', 'shelter_hold'))
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=103.0):
+            a1b = b.decide(st_ok)
+            self.assertEqual((a1b.kind, a1b.reason), ('wait', 'shelter_hold'))
+        # 低能量 + 下方硬块堵死 → 不横向送死，仍留盾
+        st_low = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=0.5)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=200.0):
+            a2 = HoundsBrain('safe').decide(st_low)
+            self.assertEqual((a2.kind, a2.reason), ('wait', 'shelter_hold'))
+        # 有安全横移列且能量低 → 立即横移（H65）
+        g2 = blank(7, 7)
+        g2[3][3] = 'D'; g2[2][3] = 'R'
+        st_safe = make_state(to_rows(g2), dog=(3, 3), depth=100, dog_sheltered=True, energy=0.5)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=200.0):
+            a3 = HoundsBrain('safe').decide(st_safe)
+            self.assertEqual(a3.reason, 'dodge_drop_shelter')
+            self.assertIn(a3.kind, ('move_left', 'move_right'))
+
+    def test_h59_confirmed_fall_escapes_lateral_when_safe_else_holds(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'
+        g[2][3] = 'R'
+        b = HoundsBrain('safe')
+        st0 = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=20.0)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st0)
+        g[2][3] = '.'   # 上一帧实块→本帧空：H56 下落列记忆确认正在下落
+        st1 = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=0.2)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.1):
+            a1 = b.decide(st1)
+            self.assertEqual(a1.reason, 'dodge_drop_shelter')
+            self.assertIn(a1.kind, ('move_left', 'move_right'))
+        # 左右堵死时即使确认下落且低能量也留盾
+        gb = blank(7, 7)
+        gb[3][3] = 'D'; gb[2][3] = 'R'; gb[3][2] = 'H'; gb[3][4] = 'H'; gb[4][3] = 'H'
+        b2 = HoundsBrain('safe')
+        st_b0 = make_state(to_rows(gb), dog=(3, 3), depth=100, dog_sheltered=True, energy=20.0)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b2.decide(st_b0)
+        gb[2][3] = '.'
+        st_b1 = make_state(to_rows(gb), dog=(3, 3), depth=100, dog_sheltered=True, energy=0.2)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.1):
+            ab = b2.decide(st_b1)
+            self.assertEqual((ab.kind, ab.reason), ('wait', 'shelter_hold'))
+
+    def test_h60_non_spartan_dig_no_progress_long_probe_then_block(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'
+        g[3][4] = 'R'      # 右侧普通块
+        g[3][2] = 'H'      # 左/上/下硬块，逼出 dig_right
+        g[2][3] = 'H'
+        g[4][3] = 'H'
+        st = make_state(to_rows(g), dog=(3, 3), depth=100)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            a0 = b.decide(st)
+            self.assertEqual(a0.kind, 'dig_right')
+            b.note_action(a0)
+            b.note_dig_executed(3, 4, int(HoundCell.BLOCK_RED))
+            a1 = b.decide(st)
+            self.assertEqual(a1.kind, 'dig_right')
+            b.note_action(a1)
+            b.note_dig_executed(3, 4, int(HoundCell.BLOCK_RED))
+            a2 = b.decide(st)
+            self.assertEqual(a2.kind, 'dig_right')
+            b.note_action(a2)
+            b.note_dig_executed(3, 4, int(HoundCell.BLOCK_RED))
+            a3 = b.decide(st)
+            self.assertEqual((a3.kind, a3.reason), ('dig_right', 'dig_long_probe'))
+            b.note_action(a3)
+            b.note_dig_executed(3, 4, int(HoundCell.BLOCK_RED), long_probe=True)
+            a4 = b.decide(st)
+            self.assertIn((3, 4), b._dig_blocked)
+            self.assertNotEqual((a4.kind, a4.reason), ('dig_right', 'dig_long_probe'))
+            self.assertNotEqual(a4.kind, 'dig_right')
+
+    def test_h60_spartan_and_layer_not_handled_as_generic_dig_watch(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'
+        g[3][4] = 'S'
+        b = HoundsBrain('safe')
+        st = make_state(to_rows(g), dog=(3, 3), depth=100)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st)
+            for _ in range(3):
+                b.note_dig_executed(3, 4, int(HoundCell.SPARTAN))
+            self.assertIsNone(b._dig_watch)
+        g[3][4] = 'L'
+        b2 = HoundsBrain('safe')
+        st2 = make_state(to_rows(g), dog=(3, 3), depth=100)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b2.decide(st2)
+            for _ in range(3):
+                b2.note_dig_executed(3, 4, int(HoundCell.LAYER))
+            self.assertIsNone(b2._dig_watch)
+
+
+class TestHoundsH61ToH64(unittest.TestCase):
+    """0.3.29 H61–H64：护盾静态独立计时 / 无响应帧不记账 / 贪吃安全闸 / H55 提交锁。"""
+
+    def test_h61_local_flicker_does_not_reset_shelter_timer(self) -> None:
+        g = blank(7, 7)
+        g[2][3] = 'R'
+        g[3][3] = 'D'
+        g[3][2] = 'H'; g[3][4] = 'H'; g[4][3] = 'H'   # H65：左右/下堵死才留盾
+        # 局部闪烁/落块（非整行平移、<35% 格变化）不应清护盾计时
+        g[0][0] = 'R'; g[1][6] = 'P'; g[5][1] = 'B'; g[6][5] = 'S'
+        st = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=40.0)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            a0 = b.decide(st)
+            self.assertEqual(a0.reason, 'shelter_hold')
+            self.assertAlmostEqual(b._shelter_hold_since, 100.0)
+        g[0][0] = '.'; g[1][6] = '.'; g[5][1] = '.'; g[6][5] = '.'
+        st2 = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=40.0)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.5):
+            a1 = b.decide(st2)
+            self.assertEqual(a1.reason, 'shelter_hold')
+            self.assertAlmostEqual(b._shelter_hold_since, 100.0)   # 未被局部变化重置
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=101.0):
+            a2 = b.decide(st2)
+            # H65：不再按 0.9s 定时退场，封死时继续留盾
+            self.assertEqual((a2.kind, a2.reason), ('wait', 'shelter_hold'))
+
+    def test_h61_row_shift_real_scroll_still_clears(self) -> None:
+        b = HoundsBrain('safe')
+        prev = [['.'] * 7 for _ in range(7)]
+        for r in range(7):
+            for c in range(7):
+                prev[r][c] = 'PBRSW'[(r * 7 + c) % 5] if (r, c) != (4, 3) else '.'
+        nextg = [prev[0][:] if r == 0 else prev[r - 1][:] for r in range(7)]
+        nextg[4][3] = 'D'
+        prev[4][3] = 'D'
+        st_prev = make_state(to_rows(prev), dog=(4, 3), depth=50)
+        st_next = make_state(to_rows(nextg), dog=(4, 3), depth=50)
+        b.decide(st_prev)
+        b._exhausted.add((5, 3))
+        b.decide(st_next)
+        self.assertEqual(b._exhausted, set())
+
+    def test_h62_life_change_clears_and_blocks_accounting_window(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'; g[3][4] = 'H'
+        b = HoundsBrain('safe')
+        st3 = make_state(to_rows(g), dog=(3, 3), depth=100, lives=3)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st3)
+            b.note_move_failure(HoundsAction('move_right', 'x'))
+            self.assertIn((3, 4), b._move_target_blocked)
+        st2 = make_state(to_rows(g), dog=(3, 3), depth=100, lives=2)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.1):
+            b.decide(st2)
+            self.assertEqual(b._move_target_blocked, {})
+            self.assertGreater(b._life_recovery_until, 100.1)
+            b.note_move_failure(HoundsAction('move_right', 'x'))
+            self.assertEqual(b._move_target_blocked, {})
+
+    def test_h62_suppressed_long_probe_not_counted(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'; g[3][4] = 'H'
+        b = HoundsBrain('safe')
+        st = make_state(to_rows(g), dog=(3, 3), depth=100)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st)
+            b.note_dig_executed(3, 4, int(HoundCell.HARD))
+            b.note_dig_executed(3, 4, int(HoundCell.HARD))
+            b._dig_watch['attempts'] = 3
+            b._update_dig_watch(st, 3, 3)
+            self.assertEqual(b._dig_long_pending, ((3, 4), 'dig_right'))
+            b.note_action_suppressed(HoundsAction('dig_right', 'dig_long_probe'))
+            self.assertFalse(b._dig_watch.get('pending'))
+            # H66：被压住不是失败，不写 suppressed_until / 冷却，下一帧可立即重新请求长探针
+            self.assertEqual(b._dig_watch.get('suppressed_until', 0.0), 0.0)
+            self.assertEqual(b._dig_long_cooldown_until, {})
+            self.assertEqual(b._dig_long_counts, {})
+            b._update_dig_watch(st, 3, 3)
+            self.assertEqual(b._dig_long_pending, ((3, 4), 'dig_right'))
+
+    def test_h63_recent_change_above_target_rejects_early_harvest(self) -> None:
+        g = blank(7, 7)
+        g[4][3] = 'D'; g[4][4] = 'I'
+        b = HoundsBrain('safe')
+        st = make_state(to_rows(g), dog=(4, 3), energy=60.0, depth=30)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b._cell_changed_until[(3, 4)] = 100.6   # 目标格正上方刚从实体变成可走：可疑误判/下落
+            act = b.decide(st)
+            self.assertNotEqual(act.reason, 'adjacent_item_right')
+
+    def test_h64_secondary_commit_lock_keeps_side(self) -> None:
+        g = blank(7, 7)
+        g[3][2] = 'W'; g[3][3] = 'R'; g[3][4] = 'W'
+        g[4][3] = 'D'
+        st = make_state(to_rows(g), dog=(4, 3), depth=100)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st)
+            # 锁定左侧：即使右侧评分更高/同分且 _prev_dir 向右，仍应继续向左
+            b._prev_dir = 1
+            b._secondary_lock_dir = -1
+            b._secondary_lock_until = 100.45
+            escape = b._escape_overhead(st, 4, 3, (0, int(HoundCell.BLOCK_RED)), allow_secondary=True)
+            self.assertIsNotNone(escape)
+            self.assertEqual((escape.kind, escape.reason), ('move_left', 'dodge_drop_secondary'))
+            self.assertEqual(b._secondary_lock_dir, -1)
+
+    def test_h64_repeat_flips_prefer_down_not_pingpong(self) -> None:
+        g = blank(7, 7)
+        g[3][2] = 'W'; g[3][3] = 'R'; g[3][4] = 'W'
+        g[4][3] = 'D'; g[4][4] = 'H'   # 右侧被堵，只剩左
+        st = make_state(to_rows(g), dog=(4, 3), depth=100)
+        b = HoundsBrain('safe')
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b._secondary_flip_hist = [(99.6, 4, 1), (99.7, 4, -1), (99.8, 4, 1)]
+            escape = b._escape_overhead(st, 4, 3, (0, int(HoundCell.BLOCK_RED)), allow_secondary=True)
+            self.assertNotEqual((getattr(escape, 'kind', ''), getattr(escape, 'reason', '')),
+                                ('move_left', 'dodge_drop_secondary'))
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+class TestHoundsH65ToH68(unittest.TestCase):
+    """0.3.30 H65–H68：护盾安全横向逃生 / 抑制语义拆分 / 已发键无位移升级 / 低能量保命。"""
+
+    def test_h65_shelter_escape_180ms_and_blocked_waits(self) -> None:
+        g = blank(7, 7)
+        g[3][3] = 'D'; g[2][3] = 'R'; g[3][4] = 'H'
+        st = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=40.0)
+        a = HoundsBrain('safe').decide(st)
+        self.assertEqual((a.kind, a.reason), ('move_left', 'dodge_drop_shelter'))
+        # 左右都不可走（HARD）但下方可走 → 低能量才向下退出
+        g[3][2] = 'H'; g[4][3] = '.'
+        b = HoundsBrain('safe')
+        st_hi = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=40.0)
+        self.assertEqual((b.decide(st_hi).kind, b.decide(st_hi).reason), ('wait', 'shelter_hold'))
+        st_lo = make_state(to_rows(g), dog=(3, 3), depth=100, dog_sheltered=True, energy=5.0)
+        a_lo = HoundsBrain('safe').decide(st_lo)
+        self.assertEqual((a_lo.kind, a_lo.reason), ('drop', 'shelter_energy_exit'))
+
+    def test_h66_suppressed_probe_clears_pending_without_cooldown(self) -> None:
+        g = blank(7, 7); g[3][3] = 'D'; g[4][3] = 'H'
+        b = HoundsBrain('safe')
+        st = make_state(to_rows(g), dog=(3, 3), depth=100)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b.decide(st)
+            b.note_dig_executed(4, 3, int(HoundCell.HARD))
+            b.note_dig_executed(4, 3, int(HoundCell.HARD))
+            b.note_dig_executed(4, 3, int(HoundCell.HARD))
+            b._update_dig_watch(st, 3, 3)
+            self.assertEqual(b._dig_long_pending, ((4, 3), 'dig_down'))
+            b.note_action_suppressed(HoundsAction('dig_down', 'dig_long_probe'))
+            self.assertIsNone(b._dig_long_pending)
+            self.assertEqual(b._dig_long_cooldown_until, {})
+            self.assertEqual(b._dig_long_counts, {})
+            b._update_dig_watch(st, 3, 3)
+            self.assertEqual(b._dig_long_pending, ((4, 3), 'dig_down'))
+
+    def test_h67_sent_no_move_escalation_helper(self) -> None:
+        from arcade_ace.games.hounds_brain import (sent_no_move_dig_excluded,
+                                                  sent_no_move_escalation_action)
+        # 原方向 move_right 没位移 → 同方向 jump_right；边界列向左
+        e1 = sent_no_move_escalation_action('move_right', 4, 0, 7)
+        self.assertEqual((e1.kind, e1.reason), ('jump_right', 'sent_no_move_escape'))
+        e2 = sent_no_move_escalation_action('move_right', 4, 6, 7)
+        self.assertEqual((e2.kind, e2.reason), ('jump_left', 'sent_no_move_escape'))
+        # 等待卡住：优先右跳，已在最右则左跳
+        self.assertEqual(sent_no_move_escalation_action('wait', 4, 0, 7).kind, 'jump_right')
+        self.assertEqual(sent_no_move_escalation_action('wait', 4, 6, 7).kind, 'jump_left')
+        # H69：dig_down 不再进入 H67 升级（只统计横移/横挖 + wait(stuck_wait)），纯函数仍可按安全侧选边
+        self.assertEqual(sent_no_move_escalation_action('dig_down', 4, 0, 7).kind, 'jump_right')
+        # 已是跳类返回 None，不叠跳
+        self.assertIsNone(sent_no_move_escalation_action('jump_right', 4, 0, 7))
+        # H70：原方向不安全 → 换另一侧；两侧都不安全 → 不升级跳
+        self.assertEqual(sent_no_move_escalation_action(
+            'move_right', 4, 3, 7, left_safe=True, right_safe=False).kind, 'jump_left')
+        self.assertEqual(sent_no_move_escalation_action(
+            'move_left', 4, 3, 7, left_safe=False, right_safe=True).kind, 'jump_right')
+        self.assertIsNone(sent_no_move_escalation_action(
+            'move_right', 4, 3, 7, left_safe=False, right_safe=False))
+        self.assertIsNone(sent_no_move_escalation_action(
+            'wait', 4, 3, 7, left_safe=False, right_safe=False))
+        # 斯巴达/百层连击排除
+        self.assertTrue(sent_no_move_dig_excluded('dig_right', int(HoundCell.SPARTAN)))
+        self.assertTrue(sent_no_move_dig_excluded('dig_right', int(HoundCell.LAYER)))
+        self.assertFalse(sent_no_move_dig_excluded('dig_right', int(HoundCell.BLOCK_RED)))
+        self.assertFalse(sent_no_move_dig_excluded('move_right', int(HoundCell.SPARTAN)))
+
+    def test_h70_jump_side_safety(self) -> None:
+        def grid_with(col: int, cell: str = '.', below: str = '.', above1: str = '.', above2: str = '.') -> list[list[str]]:
+            g = blank(7, 7)
+            g[3][col] = cell
+            g[4][col] = below
+            g[2][col] = above1
+            g[1][col] = above2
+            return g
+        b = HoundsBrain('safe')
+        # 相邻横格可走 + 下方有支撑 → 安全；无支撑 → 不安全（H70：防跳孤立柱）
+        st = make_state(to_rows(grid_with(4, '.', 'H')), dog=(3, 3))
+        self.assertTrue(b.h67_jump_side_safe(st, 3, 3, 1))
+        st_no_support = make_state(to_rows(grid_with(4, '.', '.')), dog=(3, 3))
+        self.assertFalse(b.h67_jump_side_safe(st_no_support, 3, 3, 1))
+        # 目标列上方 gap=0/1 可落块拒绝；gap=2 按普通可走列放行
+        st_gap0 = make_state(to_rows(grid_with(4, '.', 'H', 'R')), dog=(3, 3))
+        self.assertFalse(b.h67_jump_side_safe(st_gap0, 3, 3, 1))
+        st_gap1 = make_state(to_rows(grid_with(4, '.', 'H', '.', 'R')), dog=(3, 3))
+        self.assertFalse(b.h67_jump_side_safe(st_gap1, 3, 3, 1))
+        st_gap2 = make_state(to_rows(grid_with(4, '.', 'H', '.', '.')), dog=(3, 3))
+        st_gap2.grid[0][4] = int(HoundCell.BLOCK_RED)
+        self.assertTrue(b.h67_jump_side_safe(st_gap2, 3, 3, 1))
+        # 未知占位 / 抖动列 / 刺 / 拉黑列 / 越界拒绝
+        st_unk = make_state(to_rows(grid_with(4, '.', 'H', 'O')), dog=(3, 3))
+        self.assertFalse(b.h67_jump_side_safe(st_unk, 3, 3, 1))
+        st_shake = make_state(to_rows(grid_with(4, '.', 'H')), dog=(3, 3))
+        b._shaking_info = {4: (2, 3)}
+        self.assertFalse(b.h67_jump_side_safe(st_shake, 3, 3, 1))
+        b._shaking_info = {}
+        st_spike = make_state(to_rows(grid_with(4, 'X', 'H')), dog=(3, 3))
+        self.assertFalse(b.h67_jump_side_safe(st_spike, 3, 3, 1))
+        b._move_target_blocked[(3, 4)] = 9e9
+        self.assertFalse(b.h67_jump_side_safe(st, 3, 3, 1))
+        b._move_target_blocked.clear()
+        b._osc_forbid_cols.add(4)
+        self.assertFalse(b.h67_jump_side_safe(st, 3, 3, 1))
+        b._osc_forbid_cols.clear()
+        # H67 的本意是横移失败时用跳离：方向键被 H53 拉黑不应连带否决同一侧安全跳跃
+        b._move_block_until[((3, 3), 'move_right')] = 9e9
+        self.assertTrue(b.h67_jump_side_safe(st, 3, 3, 1))
+        b._move_block_until.clear()
+        self.assertFalse(b.h67_jump_side_safe(st, 3, 6, 1))
+        # H48 保留：可跳到相邻 1 格高实体块顶；顶部有 gap0 悬块则拒绝
+        st_climb = make_state(to_rows(grid_with(4, 'H', '.', '.', '.')), dog=(3, 3))
+        self.assertTrue(b.h67_jump_side_safe(st_climb, 3, 3, 1))
+        st_climb_over = make_state(to_rows(grid_with(4, 'H', '.', 'R')), dog=(3, 3))
+        self.assertFalse(b.h67_jump_side_safe(st_climb_over, 3, 3, 1))
+        # 透明格本身可站且自带头顶保护
+        st_shelter = make_state(to_rows(grid_with(4, 'T', 'H', 'R')), dog=(3, 3))
+        self.assertTrue(b.h67_jump_side_safe(st_shelter, 3, 3, 1))
+
+    def test_h68_low_energy_pomegranate_relaxes_change_above_only(self) -> None:
+        # 能量≤15：目标上方 gap≥2 静态悬块 + change_above → 允许吃一口
+        g = blank(7, 7); g[4][3] = 'D'; g[4][4] = 'G'; g[1][4] = 'R'
+        b = HoundsBrain('safe')
+        st = make_state(to_rows(g), dog=(4, 3), energy=10.0, depth=50)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b._cell_changed_until[(3, 4)] = 100.8
+            a = b.decide(st)
+            self.assertEqual((a.kind, a.reason), ('move_right', 'adjacent_pomegranate_right'))
+            self.assertEqual(b._pomegranate_reject_reason, '')
+        # gap≤1 仍拒绝并记录原因
+        g2 = blank(7, 7); g2[4][3] = 'D'; g2[4][4] = 'G'; g2[3][4] = 'R'
+        b2 = HoundsBrain('safe')
+        st2 = make_state(to_rows(g2), dog=(4, 3), energy=10.0, depth=50)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            a2 = b2.decide(st2)
+            self.assertNotEqual(a2.reason, 'adjacent_pomegranate_right')
+            self.assertEqual(b2._pomegranate_reject_reason, 'gap_lt2')
+        # 低能量同一格反复无进展挖掘：第 2 次尝试后拒绝 energy_dig
+        g3 = blank(7, 7); g3[4][3] = 'D'; g3[5][3] = 'R'
+        b3 = HoundsBrain('safe'); st3 = make_state(to_rows(g3), dog=(4, 3), energy=6.0, depth=50)
+        with mock.patch('arcade_ace.games.hounds_brain.time.monotonic', return_value=100.0):
+            b3._dig_watch = {'pos': (5, 3), 'kind': 'dig_down', 'since': 99.0,
+                             'attempts': 2, 'pending': False, 'long_sent': False}
+            self.assertFalse(b3._energy_dig_allowed(5, 3))
+            b3._dig_watch = None
+            self.assertTrue(b3._energy_dig_allowed(5, 3))

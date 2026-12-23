@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 PROFILES: tuple[str, ...] = ('high_score', 'pacifist', 'first_crash', 'invincible_hunt', 'survive')
 
@@ -75,6 +75,11 @@ PLAN_HARD_VETO_S = 0.55
 PLAN_TARGET_BONUS = 0.45
 PLAN_TARGET_TOL = 0.18
 PLAN_CENTER_SNAP_MIN = 0.20     # 无近锥时离整数中心超过此值就吸附回车道中心
+# 0.3.23 M71–M72：目标承诺（仅安全且可达时延续）+ 扫掠可达性（TTC 误差窗/目标可达距离）
+PLAN_TARGET_CLEAR_HORIZON_S = 1.0   # M71：旧目标车道必须未来 1.0s 无锥才允许覆盖新规划
+PLAN_SWEEP_HALF_S = 0.08            # M72：撞击时刻前后扫掠采样半窗（覆盖 TTC 抖动）
+PLAN_REACH_TOL = 0.55               # M72：1.4s 模拟终点离目标 ≤ 此值才算可达
+PLAN_UNREACHABLE_PENALTY = 0.8      # M72：安全但不可达目标的软惩罚（不越过保命排序）
 
 
 def steer_arrived(lane: float, target_lane: float, direction: int, tol: float) -> bool:
@@ -136,6 +141,31 @@ def steer_motion_against(lane: float, lane_vel: float, start_lane: float, steer_
     if moved < -STEER_AGAINST_PROGRESS:
         return True
     return float(lane_vel) * d < -STEER_AGAINST_VEL
+
+
+def brake_reverse_extend_allowed(lane: float, lane_vel: float, start_lane: float, steer_dir: int,
+                                 held: float, max_s: float, is_brake: bool = False,
+                                 near_guard: bool = False, extend_s: float = 0.26,
+                                 against_speed_min: float = 0.8) -> bool:
+    """0.3.23 M73：制动/近锥保护下，反向滑行是否允许继续按住刹停。
+
+    旧 M46 只要 `steer_motion_against` 就拒绝延长；但刹车场景车仍带 -8.5 道/s 反向惯性时，
+    松手会直接滑向危险侧。仅 brake 或近锥保护且反向速度 > 阈值、未超 max_s+extend_s 时延长。
+    """
+    if not steer_motion_against(lane, lane_vel, start_lane, steer_dir):
+        return False
+    if not (is_brake or near_guard):
+        return False
+    against_speed = -float(lane_vel) * int(steer_dir)
+    return against_speed > float(against_speed_min) and float(held) < float(max_s) + float(extend_s)
+
+
+def anchor_recovery_required(lost_since: float | None, now: float, release_s: float,
+                             long_streak: int, short_streak: int) -> int:
+    """0.3.23 M75：上一帧失锚后重捕获所需连续自洽帧数（0=当前未失锚）。"""
+    if lost_since is None:
+        return 0
+    return int(long_streak) if (float(now) - float(lost_since)) >= float(release_s) else int(short_streak)
 
 
 def steer_step_target(lane: float, steer: int, target_lane: float | None, lo: float, hi: float) -> float:
@@ -349,11 +379,16 @@ def steer_progress_ready(lane: float, start_lane: float, target_lane: float,
     lane = float(lane)
     target = float(target_lane)
     tol = max(0.0, float(tol))
-    if d > 0 and lane >= target - tol:
-        return True
-    if d < 0 and lane <= target + tol:
-        return True
-    return (lane - float(start_lane)) * d >= max(0.0, float(min_progress))
+    mp = max(0.0, float(min_progress))
+    # 0.3.29 M99：容差提前放行只对「起始就在容差内」或默认 min_progress 的旧调用生效；
+    # M96 贴脸近锥把 min_progress 提到 0.55 时，必须真实沿方向位移 ≥ min_progress 才允许到位松手
+    # （09.751 只按 0.22s/位移 +0.22 就判到位，绕过 min_progress，导致人还在锥旁就松手）。
+    start_in_tol = ((d > 0 and float(start_lane) >= target - tol)
+                    or (d < 0 and float(start_lane) <= target + tol))
+    if (d > 0 and lane >= target - tol) or (d < 0 and lane <= target + tol):
+        if mp <= PLAN_MOVE_MIN_PROGRESS + 1e-9 or start_in_tol:
+            return True
+    return (lane - float(start_lane)) * d >= mp
 
 
 def lateral_control_steer(lane: float, lane_vel: float, target_lane: float | None,
@@ -473,6 +508,240 @@ _CONE_TTC_MIN_SAMPLES = 4
 _CONE_TTC_TRACK_N = 5
 _CONE_TTC_REL_TOL = 0.30
 _CONE_TTC_JUMP_MAX_S = 0.15
+# 0.3.24 M76–M80：横格优先的简化避让架构（用户定稿：避让第一优先，安全时才吃道具）。
+# 注意：横格尺失效/低置信时必须回退 y/ttc 兜底（M68/M74 的横格只在有效时可信）。
+M76_COLLISION_HALF = 0.95          # 车+锥横向碰撞半宽（连续车道，不能用四舍五入整数）
+M76_TRIGGER_RUNG = 5.0            # 当前车道锥 ≤5 横格 → 立即避让
+M76_SAFE_RUNG = 7.0               # 候选/道具车道 ≤7 横格有锥不算安全
+M76_FALLBACK_Y = 0.68             # 横格无效兜底：锥 y≥此值视为近锥
+M76_FALLBACK_TTC = 0.45           # 横格无效兜底：TTC≤此值视为近锥
+M76_FALLBACK_DIST = 4.0           # 横格无效但兜底命中时，等效横格距离（同时触发 5/7 阈值）
+M76_RUNG_CONF_MIN = 0.45
+M76_TARGET_LOCK_S = 0.35
+M76_FLIP_ADVANTAGE_RUNG = 2.5
+M76_ABORT_RUNG = 3.5
+M76_RUNG_CAP = 12.0
+M76_CLEAR_INF = 99.0
+# 0.3.25 M81–M85：横格优先架构修正
+M81_RUNG_FAR_SUSPECT = 14.0       # 横格峰值显示超 12 的 clamp 上限（仅诊断标记用，仍 clamp 到 RUNG_CAP）
+M82_FALLBACK_MIN_Y = 0.50         # 地平线噪声门槛：eff_y < 0.50 一律按未知远处理，不走 y/TTC 兜底
+M82_FALLBACK_NEAR_Y = 0.60        # eff_y≥0.60 才允许仅凭 TTC 判近锥
+M82_FALLBACK_MIN_H_FAR = 0.035    # eff_y<0.68 时锥像素高度至少 3.5% 屏高
+M82_FALLBACK_MIN_H_MID = 0.06     # 0.50≤eff_y<0.60 时至少 6% 屏高（挡地平线小噪点）
+# 0.3.26 M86–M88：横格非单调/TTC 冲突交叉校验、目标道未来占用预测、降噪门槛细分
+M86_RUNG_CONFLICT_TTC_S = 0.55
+M86_RUNG_CONFLICT_MIN_Y = 0.55
+M86_RUNG_CONFLICT_MIN_H = 0.04
+M86_RUNG_JUMP_ABS = 1.5
+M86_RUNG_JUMP_RATIO = 0.45
+M87_PRED_HORIZON_S = 0.25
+M87_SWEEP_MIN_VEL = 0.8
+M87_OLD_ABORT_RUNG = M76_TRIGGER_RUNG
+M88_FALLBACK_MIN_H_NEAR = 0.04    # 0.56≤eff_y<0.60 的真实锥样本 h≈0.052；0.50~0.56 仍按 0.06 挡噪
+# 0.3.27 M89：小尺寸同车道近锥被横格尺标成 far(12) 的冲突补齐。
+# 注意下限 0.32s：M81 历史远锥样本（y=.534/h=.03/ttc=.30/far=12）正处于这一带，必须仍按 12 格，不能回归。
+M89_RUNG_CONFLICT_MIN_TTC_S = 0.32
+M89_RUNG_CONFLICT_TTC_S = 0.65
+M89_RUNG_CONFLICT_MIN_Y = 0.47
+M89_RUNG_CONFLICT_MIN_H = 0.025
+# 0.3.27 M90–M92：朝锥侧刹车禁止 / 密集带目标提交 / 近锥反打延长 / 疑似撞击诊断收紧
+M90_BRAKE_CONE_TTC_S = 0.70
+M90_DENSE_COMMIT_S = 0.35
+M90_DENSE_EMERGENCY_TTC_S = 0.30
+M91_REVERSE_EXTEND_PROGRESS = 0.30
+M91_REVERSE_EXTEND_S = 0.26
+M92_IMPACT_CONFIRM_WINDOW_S = 0.35
+# 0.3.28 M93–M97：加速段预测松手 / 动态可达边界与最小清锥目标 / 压边优先 / 近锥紧急清锥 / 压边冻结诊断
+M93_ACCEL_SPEED_KMH = 350
+M93_ACCEL_RISE_KMH = 40.0
+M93_ACCEL_RISE_WINDOW_S = 1.0
+M93_ACCEL_COAST_TAU_S = 0.12
+M93_ACCEL_ARRIVE_TOL = 0.14
+M93_ACCEL_MAX_HOLD_S = 0.22
+M94_EDGE_STALL_HOLD_S = 0.18
+M94_EDGE_STALL_MOVE = 0.05
+M94_EDGE_STALL_COUNT = 2
+M94_EDGE_MARGIN = 0.15
+M94_CONE_CLEAR = 0.75
+M95_EDGE_PRED_MARGIN = 0.10
+M96_NEAR_CONE_Y = 0.65
+M96_NEAR_CONE_HALF = 0.75
+M96_NEAR_CONE_CLEAR = 0.75
+M96_NEAR_CONE_MIN_MOVE = 0.55
+M96_LONG_BLIND_NEAR_Y = 0.68
+M96_LONG_BLIND_HOLD_S = 0.28
+M97_EDGE_FREEZE_MARGIN = 0.45
+
+
+M98_M96_ACCEL_ONLY = True
+M100_RUNG_BRAKE_WIDE_HALF = 1.25
+M100_RUNG_BRAKE_WIDE_TTC_S = 0.85
+M100_FLIP_LOCK_S = 0.35
+M100_SWEPT_Y = 0.55
+M100_SWEPT_HALF = 0.70
+# 0.3.30 M101–M104：刹车重定向 / 轨迹深度禁刹 / 方向迟滞+速度感知 / M96 加速段提前触发
+M102_TRAJ_OVERLAP_HALF = 0.45
+M102_TRAJ_TTC_S = 0.45
+M102_TRAJ_MIN_TTC_S = 0.12
+M102_TRAJ_MAX_LANE_SEP = 1.0
+M103_COMMIT_LOCK_S = 0.55
+M103_SPEED_LOCK_S = 0.50
+M103_SPEED_MIN = 1.0
+M103_TARGET_TOL = 0.25
+M103_SWEPT_Y = 0.58
+M103_BOOST_KMH = 398
+M103_BOOST_EXTEND_S = 0.20
+M104_EARLY_Y = 0.52
+M104_PRED_TTC_S = 0.45
+M104_PRED_OVERLAP = 0.45
+M104_TOWARD_SEP = 0.65
+
+def m93_acceleration_phase(speed_kmh: int | None, recent_speeds: list[float] | None = None,
+                           threshold_kmh: float = M93_ACCEL_SPEED_KMH,
+                           rise_kmh: float = M93_ACCEL_RISE_KMH) -> bool:
+    """M93：加速段判定——当前速度≥350 或近期 1s 内速度抬升≥40 KM/H。"""
+    try:
+        cur = float(speed_kmh) if speed_kmh is not None else None
+    except Exception:
+        cur = None
+    if cur is not None and cur >= float(threshold_kmh):
+        return True
+    if cur is not None and recent_speeds:
+        vals = [float(v) for v in recent_speeds if v is not None and float(v) > 0.0]
+        if vals and (cur - min(vals)) >= float(rise_kmh) and cur >= 280.0:
+            return True
+    return False
+
+
+def m93_control_coast_tau(accel_phase: bool, high_speed: bool,
+                          accel_tau: float = M93_ACCEL_COAST_TAU_S,
+                          normal_tau: float = 0.34, high_tau: float = 0.04) -> float:
+    """M93：控制/松手预测用的滑行 tau；加速段优先用 0.12s，其余保持 M44/M52 原值。"""
+    if bool(accel_phase):
+        return float(accel_tau)
+    return float(high_tau) if bool(high_speed) else float(normal_tau)
+
+
+def m93_accel_hold_cap(hold_s: float, max_s: float, accel_phase: bool,
+                       cap_s: float = M93_ACCEL_MAX_HOLD_S) -> tuple[float, float]:
+    """M93：加速段单次按住上限收紧到 0.22s（普通段原样返回）。"""
+    h = float(hold_s)
+    m = float(max_s)
+    if not bool(accel_phase):
+        return h, m
+    m = min(m, float(cap_s))
+    h = min(h, m)
+    return max(0.06, h), max(h, m)
+
+
+def m94_dynamic_safe_bounds(steer_lo: float, steer_hi: float,
+                            dyn_edge_lo: float | None, dyn_edge_hi: float | None,
+                            margin: float = M94_EDGE_MARGIN) -> tuple[float, float]:
+    """M94：未观测到压边时沿用原边界；观测到压边后向内收 margin 作为可达边界。"""
+    lo = float(steer_lo)
+    hi = float(steer_hi)
+    if dyn_edge_lo is not None and float(dyn_edge_lo) > lo + 0.01:
+        lo = max(lo, float(dyn_edge_lo) + float(margin))
+    if dyn_edge_hi is not None and float(dyn_edge_hi) < hi - 0.01:
+        hi = min(hi, float(dyn_edge_hi) - float(margin))
+    if lo > hi:
+        mid = 0.5 * (float(steer_lo) + float(steer_hi))
+        lo = min(mid, hi)
+    return lo, hi
+
+
+def m94_update_edge_bound(side: int, lane: float, edge_lo: float, edge_hi: float,
+                          prev_lo: float | None, prev_hi: float | None) -> tuple[float, float]:
+    """M94：把实测压边车道写为动态边界（右侧只收紧 hi，左侧只收紧 lo）。"""
+    if int(side) > 0:
+        return float(edge_lo), min(float(edge_hi), float(lane))
+    if int(side) < 0:
+        return max(float(edge_lo), float(lane)), float(edge_hi)
+    return float(edge_lo), float(edge_hi)
+
+
+def m94_compact_dodge_target(lane: float, target: float, hazards: list[Hazard] | None,
+                             safe_lo: float, safe_hi: float,
+                             clear: float = M94_CONE_CLEAR) -> float:
+    """M94：把“选过头的远车道目标”收紧为刚好清出最近侧锥的最小目标，并钳到动态可达边界。
+
+    例：车 0.91、锥最右 +0.60，原目标 2.0 → 清锥线 1.35（取 1.40 左右），不再冲到右边缘。
+    """
+    x = float(lane)
+    tgt = max(float(safe_lo), min(float(safe_hi), float(target)))
+    hazards = list(hazards or [])
+    if abs(tgt - x) <= 0.05 or not hazards:
+        return tgt
+    if tgt > x:
+        need = x
+        for h in hazards:
+            hl = float(h.lane)
+            req = hl + float(clear)
+            if x < req <= tgt:
+                need = max(need, req)
+        if need > x + 0.08:
+            tgt = min(tgt, need)
+    else:
+        need = x
+        for h in hazards:
+            hl = float(h.lane)
+            req = hl - float(clear)
+            if tgt <= req < x:
+                need = min(need, req)
+        if need < x - 0.08:
+            tgt = max(tgt, need)
+    return max(float(safe_lo), min(float(safe_hi), tgt))
+
+
+def m96_near_cone_escape_target(lane: float, hazards: list[Hazard] | None,
+                                safe_lo: float, safe_hi: float,
+                                clear: float = M96_NEAR_CONE_CLEAR,
+                                half: float = M96_NEAR_CONE_HALF,
+                                near_y: float = M96_NEAR_CONE_Y,
+                                car_y: float = CAR_Y) -> tuple[int, float, float] | None:
+    """M96/M99：重捕获/近锥贴脸时给出“最小清锥位移目标”（dir, target, 最近锥y）；无近锥返回 None。
+
+    0.3.29 M99 方向与最小位移修正：
+      - 只选车当前所在的一侧（lane ≥ 锥车道 → 只往右；lane < 锥车道 → 只往左），绝不朝锥中线反穿；
+      - 只有几乎压在锥中线（|lane-cone.lane|<0.15）才按左右边界余量选侧；
+      - 目标必须离该锥 ≥ clear 且相对当前同向移动 ≥0.18；被动态边界压得清不开就返回 None
+        （不再用 x + clear 兜底硬凑目标）。
+    """
+    x = float(lane)
+    hz = [h for h in list(hazards or [])
+          if abs(float(h.lane) - x) <= float(half)
+          and float(near_y) <= hazard_effective_y(h) <= float(car_y) + 0.10]
+    if not hz:
+        return None
+    nearest = max(hz, key=lambda h: hazard_effective_y(h))
+    cl = float(nearest.lane)
+    if x >= cl + 0.15:
+        d = 1
+    elif x <= cl - 0.15:
+        d = -1
+    else:
+        d = 1 if (float(safe_hi) - x) >= (x - float(safe_lo)) else -1
+    tgt = max(float(safe_lo), min(float(safe_hi), cl + d * float(clear)))
+    if abs(tgt - cl) < float(clear) - 1e-6:
+        return None   # 动态边界/外墙压住，这一侧清不开锥
+    if (tgt - x) * d < 0.18:
+        return None   # 同向真实位移不够
+    cur_sep = min(abs(x - float(h.lane)) for h in hz)
+    best_sep = min(abs(tgt - float(h.lane)) for h in hz)
+    if best_sep <= cur_sep + 0.08:
+        return None
+    return int(d), round(float(tgt), 2), float(hazard_effective_y(nearest))
+
+
+def m97_impact_kind(reason: str, lane: float, safe_lo: float, safe_hi: float,
+                    margin: float = M97_EDGE_FREEZE_MARGIN) -> str:
+    """M97：把疑似撞击确认细分：靠边冻结=压边擦碰（非致命），其余=撞锥候选。"""
+    if not reason:
+        return ''
+    if '冻结' in str(reason) and (float(lane) >= float(safe_hi) - float(margin)
+                                  or float(lane) <= float(safe_lo) + float(margin)):
+        return 'anchor_freeze_edge'
+    return 'impact_cone'
 
 
 @dataclass
@@ -492,6 +761,9 @@ class Hazard:
     ttc: float = 0.0
     rung_dist: float = 0.0   # 0.3.22 M66：本帧离车横格距离（正=在前方；0=无效）
     rung_ttc: float = 0.0    # 0.3.22 M67：横格距离序列拟合出的 TTC（秒；0=未估计）
+    rung_valid: bool = False  # 0.3.25 M81：横格距离已由有效横格尺评估（即使为 0/已越过，也不再回落 y/TTC）
+    rung_far: bool = False    # 0.3.25 M81：横格尺有效但距离 > RUNG_CAP，已 clamp 到 RUNG_CAP，不喂回归
+    rung_unreliable: bool = False  # 0.3.26 M86：y 增大但横格反向变大/剧烈跳变，本帧横格不可信
 
 
 def hazard_effective_y(h: Hazard) -> float:
@@ -571,6 +843,437 @@ def fuse_rung_ttc(ttc_old: float, ttc_rung: float, rung_dist: float = 0.0,
         return max(0.0, float(ttc_old or 0.0))
 
 
+def rung_approach_unreliable(prev_rung: float, rung_dist: float,
+                             prev_y: float, y: float) -> bool:
+    """M86：锥在靠近（y 增大）但横格反而变大/单帧剧烈跳变 → 本帧横格尺不可信。"""
+    try:
+        pr, rd, py, yy = float(prev_rung), float(rung_dist), float(prev_y), float(y)
+    except Exception:
+        return False
+    if pr <= 0.0 or rd <= 0.0 or yy <= py + 0.004:
+        return False
+    if rd - pr >= M86_RUNG_JUMP_ABS:
+        return True
+    if pr >= 4.0 and (pr - rd) >= M86_RUNG_JUMP_RATIO * pr:
+        return True
+    return False
+
+
+def rung_ttc_conflict(h: Hazard, y_rate: float = 0.35, car_y: float = CAR_Y,
+                      car_lane: float | None = None) -> bool:
+    """M86/M89：横格显示“远”(>7格/far) 但尺寸/TTC 已逼近 → 横格不可信，按近锥处理。
+
+    M89 增补：同车道（|lane-car_lane|≤M76_COLLISION_HALF）的小尺寸近锥（y≥0.47、h≥0.025），
+    横格仍报 12/far 且 TTC 落在 (0.32, 0.65] 秒时，也判冲突走 4 格回退；下限刻意避开
+    M81 历史远锥 ttc≈0.30 样本，防止“远锥洗白”修复回归。
+    """
+    far = bool(getattr(h, 'rung_far', False))
+    d = float(getattr(h, 'rung_dist', 0.0) or 0.0)
+    if not far and d <= M76_SAFE_RUNG:
+        return False
+    eff = hazard_effective_y(h)
+    hh = float(getattr(h, 'h', 0.0) or 0.0)
+    ttc = hazard_ttc(h, y_rate, car_y)
+    # M86 原有判据保持不变
+    if eff >= M86_RUNG_CONFLICT_MIN_Y and hh >= M86_RUNG_CONFLICT_MIN_H:
+        if 0.0 < ttc <= M86_RUNG_CONFLICT_TTC_S:
+            return True
+        if bool(getattr(h, 'rung_unreliable', False) and eff >= 0.62):
+            return True
+    # M89：同车道小尺寸近锥盲区（例如 13.5s 实局 x=1.04,y=.493,h=.031,ttc=.59,rung=12）
+    if (car_lane is not None
+            and eff >= M89_RUNG_CONFLICT_MIN_Y and hh >= M89_RUNG_CONFLICT_MIN_H
+            and M89_RUNG_CONFLICT_MIN_TTC_S < ttc <= M89_RUNG_CONFLICT_TTC_S
+            and abs(float(h.lane) - float(car_lane)) <= M76_COLLISION_HALF):
+        return True
+    return False
+
+
+def brake_side_cone_threat(lane: float, brake_dir: int, hazards: list[Hazard] | None,
+                           y_rate: float = 0.35, car_y: float = CAR_Y,
+                           lane_half: float = M76_COLLISION_HALF,
+                           ttc_max: float = M90_BRAKE_CONE_TTC_S,
+                           wide: bool = False) -> bool:
+    """M90：刹车方向（左=-1/右=+1）是否有 TTC≤0.70s 且横向落在撞击带内的逼近锥。
+
+    同车道锥无论左右刹车都算（“含当前同车道锥”）；已越过车头的锥不算。
+    0.3.29 M100：`wide=True`（rung dodge 目标专用）把横向门槛扩到相邻锥道（≥1.25 道）、
+    TTC 门槛放宽到 0.85s，且不再跳过位于刹车侧方向的相邻车道锥——横向过冲刹车不得朝锥侧反打。
+    """
+    d = int(brake_dir or 0)
+    if d == 0:
+        return False
+    x = float(lane)
+    if bool(wide):
+        half = max(float(lane_half), float(M100_RUNG_BRAKE_WIDE_HALF))
+        ttc_max = max(float(ttc_max), float(M100_RUNG_BRAKE_WIDE_TTC_S))
+    else:
+        half = float(lane_half)
+    for h in list(hazards or []):
+        hl = float(getattr(h, 'lane', 0.0))
+        if abs(hl - x) > half:
+            continue
+        if (not bool(wide)):
+            if d < 0 and hl > x + 0.05:
+                continue
+            if d > 0 and hl < x - 0.05:
+                continue
+        if hazard_effective_y(h) > float(car_y) + 0.08:
+            continue
+        ttc = hazard_ttc(h, y_rate, car_y)
+        if 0.0 < ttc <= float(ttc_max):
+            return True
+    return False
+
+
+def brake_trajectory_cone_threat(lane: float, lane_vel: float, brake_dir: int,
+                                 hazards: list[Hazard] | None, y_rate: float = 0.35,
+                                 car_y: float = CAR_Y,
+                                 ttc_max: float = M102_TRAJ_TTC_S,
+                                 overlap: float = M102_TRAJ_OVERLAP_HALF,
+                                 max_lane_sep: float = M102_TRAJ_MAX_LANE_SEP) -> bool:
+    """0.3.30 M102：按刹车方向持续操作后，TTC 内预测轨迹是否真会压到锥。
+
+    - 仅用于 rung dodge 且车锚有效时；失锚/非 rung 调用方仍用原 M90 窄口径；
+    - 已快擦过车头（TTC<0.12s）或横向 >1.0 道的锥不参与禁刹；
+    - 刹车方向与当前横速相反时按 decay 衰减位移（刹车不会立刻让车反向）；
+      同向时按全速外推。只有预测落点与锥横向重叠 ≤0.45 道才禁止。
+    """
+    d = int(brake_dir or 0)
+    if d == 0:
+        return False
+    x = float(lane)
+    v = float(lane_vel or 0.0)
+    for h in list(hazards or []):
+        if hazard_effective_y(h) > float(car_y) + 0.08:
+            continue
+        hl = float(getattr(h, 'lane', 0.0))
+        if abs(hl - x) > float(max_lane_sep):
+            continue
+        ttc = hazard_ttc(h, y_rate, car_y)
+        if ttc < float(M102_TRAJ_MIN_TTC_S) or ttc > float(ttc_max):
+            continue
+        factor = 0.35 if (v * d < -0.05) else 1.0
+        pred = x + v * ttc * factor + d * 0.30 * ttc
+        if abs(hl - pred) <= float(overlap):
+            return True
+    return False
+
+
+def m101_redirect_side(lane: float, target: float, safe_lo: float, safe_hi: float,
+                       fallback_dir: int = 0) -> int:
+    """0.3.30 M101：禁刹时不能原地不动——选净空方向立即给有效转向（贴墙护栏优先）。
+
+    优先朝原目标侧；该侧已贴动态边界/无空间时换另一侧；两侧都无空间时取空间更大侧。
+    """
+    x = float(lane)
+    tgt = float(target)
+    lo, hi = float(safe_lo), float(safe_hi)
+
+    def usable(d: int) -> bool:
+        if d > 0:
+            return (hi - x) > 0.04
+        if d < 0:
+            return (x - lo) > 0.04
+        return False
+
+    go = 1 if tgt > x + 0.03 else (-1 if tgt < x - 0.03 else int(fallback_dir or 0))
+    if go and usable(go):
+        return int(go)
+    other = -go if go else (1 if (hi - x) >= (x - lo) else -1)
+    if usable(other):
+        return int(other)
+    return 1 if (hi - x) >= (x - lo) else -1
+
+
+def m103_commit_target_clear(target: float, hazards: list[Hazard] | None,
+                             y_min: float = 0.45, half: float = 0.55) -> bool:
+    """0.3.30 M103：提交目标附近是否仍无已逼近的锥（旧方向仍清锥才继续锁）。"""
+    tgt = float(target)
+    for h in list(hazards or []):
+        if hazard_effective_y(h) < float(y_min):
+            continue
+        if hazard_effective_y(h) > CAR_Y + 0.10:
+            continue
+        if abs(float(h.lane) - tgt) <= float(half):
+            return False
+    return True
+
+
+def m104_early_trigger_hazards(lane: float, lane_vel: float,
+                               hazards: list[Hazard] | None,
+                               y_rate: float = 0.35, car_y: float = CAR_Y,
+                               near_y: float = M104_EARLY_Y,
+                               half: float = M96_NEAR_CONE_HALF,
+                               ttc_max: float = M104_PRED_TTC_S,
+                               overlap: float = M104_PRED_OVERLAP,
+                               toward_sep: float = M104_TOWARD_SEP) -> list[Hazard]:
+    """0.3.30 M104：加速段 M96 提前触发过滤——y≥0.52 且预测 TTC 内会重叠，或横速正朝锥侧且间距<0.65 道。"""
+    x = float(lane)
+    v = float(lane_vel or 0.0)
+    out: list[Hazard] = []
+    for h in list(hazards or []):
+        y = hazard_effective_y(h)
+        if y < float(near_y) or y > float(car_y) + 0.10:
+            continue
+        hl = float(h.lane)
+        if abs(hl - x) > float(half):
+            continue
+        ttc = hazard_ttc(h, y_rate, car_y)
+        if ttc > float(ttc_max):
+            continue
+        pred = x + v * ttc
+        hit = abs(pred - hl) <= float(overlap)
+        toward = bool(v != 0.0 and (hl - x) * v > 0.0 and abs(hl - x) < float(toward_sep))
+        if hit or toward:
+            out.append(h)
+    return out
+
+def m91_reverse_extend_allowed(lane: float, lane_vel: float, start_lane: float,
+                               steer_dir: int, held: float, max_s: float,
+                               is_near_guard: bool = False, is_brake: bool = False,
+                               progress_needed: float = M91_REVERSE_EXTEND_PROGRESS,
+                               extend_s: float = M91_REVERSE_EXTEND_S) -> bool:
+    """M91：近锥保护/制动保护下，反打方向真实位移未达 0.30 道时，即使反向残留速度已 <0.8
+    也继续延长（上限 max_s+extend_s）；普通转向不适用（仍走 M46）。"""
+    if not (bool(is_near_guard) or bool(is_brake)):
+        return False
+    sd = int(steer_dir or 0)
+    if sd == 0:
+        return False
+    if not steer_motion_against(float(lane), float(lane_vel), float(start_lane), sd):
+        return False
+    moved = (float(lane) - float(start_lane)) * sd
+    if moved >= float(progress_needed):
+        return False
+    return float(held) < float(max_s) + float(extend_s)
+
+
+def m92_impact_confirm_reason(pending: dict | None, anchor_ok: bool, car_x: float,
+                              speed_kmh: int | None, now: float) -> str:
+    """M92：核对疑似撞击候选窗口内的后续证据；返回确认原因，空串表示未确认/已过期。"""
+    if not pending:
+        return ''
+    if float(now) > float(pending.get('until', 0.0)):
+        return ''
+    if not bool(anchor_ok):
+        return '车锚丢失'
+    cx = float(car_x)
+    if abs(cx - float(pending.get('car_x', cx))) <= 0.0025:
+        return '车锚x冻结'
+    spd = speed_kmh
+    pspd = pending.get('speed')
+    if spd is not None and pspd is not None and float(pspd) - float(spd) >= 40.0:
+        return '速度骤降%.0f→%.0fkm/h' % (float(pspd), float(spd))
+    return ''
+
+
+def hazard_lane_rung_distance(h: Hazard, y_rate: float = 0.35, car_y: float = CAR_Y,
+                              rung_ok: bool = True, rung_conf: float = 1.0,
+                              car_lane: float | None = None) -> float | None:
+    """M76/M81/M82/M86/M89：单个锥在「当前车道」上的有效横格距离。
+
+    - 横格尺有效（ok、conf≥0.45）：优先用 h.rung_dist / h.rung_far；若 M81 的 rung_valid=True
+      表示本锥已由横格尺评估（dist=0 即已越过/在车后），直接返回 None，绝不回落 y/TTC 兜底；
+    - M86 交叉校验：横格 >7 格/far 但锥已到中近景（y≥0.55、h≥0.04）且 TTC≤0.55s（或横格非单调）
+      → 不允许“越近越远”洗白，按近锥 M76_FALLBACK_DIST=4 格处理；
+    - M89 同车道小尺寸近锥（y≥0.47、h≥0.025、TTC 0.32~0.65s）也按冲突回退；
+    - 横格尺无效/旧测试手造 Hazard 未评估：才走 y/TTC 兜底；M82/M88 细标定尺寸门槛。
+    """
+    if rung_ok and float(rung_conf or 0.0) >= M76_RUNG_CONF_MIN:
+        base: float | None = None
+        if bool(getattr(h, 'rung_far', False)):
+            base = M76_RUNG_CAP
+        else:
+            d = float(getattr(h, 'rung_dist', 0.0) or 0.0)
+            if 0.0 < d <= M76_RUNG_CAP:
+                base = min(M76_RUNG_CAP, d)
+            elif bool(getattr(h, 'rung_valid', False)):
+                return None   # 横格尺已评估但为 0 → 已越过/在车后，不回落兜底误判
+        if base is not None:
+            if base > M76_SAFE_RUNG and rung_ttc_conflict(h, y_rate, car_y, car_lane=car_lane):
+                return min(base, M76_FALLBACK_DIST)
+            return base
+    eff = hazard_effective_y(h)
+    if eff > float(car_y) + 0.08:
+        return None
+    hh = float(getattr(h, 'h', 0.0) or 0.0)
+    if hh > 0.0:
+        # M82：地平线小噪点/远锥不因低 TTC 被“反转”成近锥（15:52 局 13 格远锥误杀安全道）
+        if eff < M82_FALLBACK_MIN_Y:
+            return None
+        # M88：0.50~0.56 仍要求 6% 挡噪；0.56~0.60 真实锥样本 h≈0.052，门槛降为 4%
+        if eff < 0.56 and hh < M82_FALLBACK_MIN_H_MID:
+            return None
+        if eff < M82_FALLBACK_NEAR_Y and hh < M88_FALLBACK_MIN_H_NEAR:
+            return None
+        if eff < M76_FALLBACK_Y and hh < M82_FALLBACK_MIN_H_FAR:
+            return None
+    if eff >= M76_FALLBACK_Y or hazard_ttc(h, y_rate, car_y) <= M76_FALLBACK_TTC:
+        return M76_FALLBACK_DIST
+    return None
+
+
+# ---- M85 短失锚保命（纯函数，供 mach25.py 与单测共用）----
+MACH25_BLIND_DODGE_MIN_MS = 120.0
+MACH25_BLIND_DODGE_MAX_MS = 350.0
+MACH25_BLIND_DODGE_MIN_CONF = 0.45
+MACH25_BLIND_DODGE_MAX_RUNG = 12.0
+
+
+def short_blind_dodge_window_ok(lost_ms: float, recover_streak: int = 0,
+                                min_ms: float = MACH25_BLIND_DODGE_MIN_MS,
+                                max_ms: float = MACH25_BLIND_DODGE_MAX_MS) -> bool:
+    """M85：仅失锚 120~350ms 且不在 M75 重捕获待确认期才允许短失锚避让。"""
+    if int(recover_streak or 0) > 0:
+        return False
+    return float(min_ms) <= float(lost_ms) <= float(max_ms)
+
+
+def filter_real_rung_hazards(hazards: list[Hazard] | None,
+                             max_rung: float = MACH25_BLIND_DODGE_MAX_RUNG) -> list[Hazard]:
+    """M85：只保留真正由横格尺量过的锥；剔除 y/TTC 兜底假近锥。"""
+    real: list[Hazard] = []
+    for h in list(hazards or []):
+        valid = bool(getattr(h, 'rung_valid', False))
+        d = float(getattr(h, 'rung_dist', 0.0) or 0.0)
+        far = bool(getattr(h, 'rung_far', False))
+        if valid or (0.0 < d <= float(max_rung) and not far):
+            real.append(h)
+    return real
+
+
+def short_blind_dodge_action(brain: 'Mach25Brain', state: 'Mach25State',
+                             hazards: list[Hazard] | None, rung_ok: bool, rung_conf: float,
+                             now: float, y_rate: float = 0.35,
+                             max_rung: float = MACH25_BLIND_DODGE_MAX_RUNG):
+    """M85：短失锚时按最后有效车道 + 真实横格余量做一次保命避让；无真实横格锥返回 None。"""
+    if not rung_ok or float(rung_conf or 0.0) < MACH25_BLIND_DODGE_MIN_CONF:
+        return None
+    real_hz = filter_real_rung_hazards(hazards, max_rung=max_rung)
+    if not real_hz:
+        return None
+    st = replace(state, hazards=real_hz, rung_ok=True, rung_conf=1.0)
+    act = brain.rung_priority_action(st, now=now, y_rate=y_rate, rung_ok=True, rung_conf=1.0)
+    if act is not None and str(act.reason).startswith('rung_dodge') and int(act.steer) != 0:
+        return act
+    return None
+
+
+def lane_rung_clearance(lane: float, hazards: list[Hazard], y_rate: float = 0.35,
+                        car_y: float = CAR_Y, rung_ok: bool = True, rung_conf: float = 1.0,
+                        lane_half: float = M76_COLLISION_HALF) -> float:
+    """M76：某条车道（连续车道坐标）前方最近的横格距离；无已知锥返回 CLEAR_INF。"""
+    best = M76_CLEAR_INF
+    lf = float(lane)
+    for h in hazards:
+        if abs(float(h.lane) - lf) >= float(lane_half):
+            continue
+        d = hazard_lane_rung_distance(h, y_rate, car_y, rung_ok, rung_conf, car_lane=lf)
+        if d is not None and d < best:
+            best = d
+    return best
+
+
+def predicted_sweep_blocked(lane: float, lane_vel: float, target: float | None,
+                            hazards: list[Hazard], y_rate: float = 0.35,
+                            car_y: float = CAR_Y, rung_ok: bool = True, rung_conf: float = 1.0,
+                            horizon_s: float = M87_PRED_HORIZON_S,
+                            lane_half: float = M76_COLLISION_HALF) -> bool:
+    """M87：按当前横向速度做 0.25s 惯性预测，若滑行轨迹会更深进入某逼近锥碰撞带 → 禁止。
+
+    只处理“当前已有明显横向速度”且预测位置比现在更靠近锥的情况；若车已在锥带内且正在远离，
+    不阻拦（避免把合法逃生/制动误判成继续深入）。target 参数保留给调用方语义与单测可读性。
+    """
+    v = float(lane_vel or 0.0)
+    if abs(v) < M87_SWEEP_MIN_VEL or not hazards:
+        return False
+    delta = max(-1.5, min(1.5, v * float(horizon_s)))
+    p1 = float(lane) + delta
+    for h in hazards:
+        d = hazard_lane_rung_distance(h, y_rate, car_y, rung_ok, rung_conf, car_lane=float(lane))
+        if d is None or d > M76_SAFE_RUNG:
+            continue
+        hl = float(h.lane)
+        lo, hi = min(float(lane), p1), max(float(lane), p1)
+        if hi < hl - lane_half or lo > hl + lane_half:
+            continue
+        cur_d = abs(float(lane) - hl)
+        pred_d = abs(p1 - hl)
+        if cur_d < lane_half:
+            # 已在碰撞带内：只有预测更靠近（继续深入）才判阻挡，正在远离则放行
+            if pred_d < cur_d - 0.05:
+                return True
+        else:
+            return True
+    return False
+
+
+def rung_lane_threatened(lane: float, hazards: list[Hazard], y_rate: float = 0.35,
+                         car_y: float = CAR_Y, rung_ok: bool = True, rung_conf: float = 1.0,
+                         trigger: float = M76_TRIGGER_RUNG,
+                         lane_half: float = M76_COLLISION_HALF) -> bool:
+    """M76：当前连续车道是否被锥威胁（连续 car_lane，不用四舍五入，避免 -1.21 漏掉 -2.01 的锥）。"""
+    return lane_rung_clearance(lane, hazards, y_rate, car_y, rung_ok, rung_conf,
+                               lane_half) <= float(trigger)
+
+
+def _m76_candidate_score(cand: int, lane: float, lane_vel: float = 0.0) -> tuple[float, float, int]:
+    """M76/M84：相邻安全车道排序——按 0.12s 惯性预测位置距离、防贴边。"""
+    pred = float(lane) + max(-0.5, min(0.5, float(lane_vel or 0.0) * 0.12))
+    return (abs(float(cand) - pred) + 0.25 * abs(float(cand)), abs(float(cand)), int(cand))
+
+
+def rung_adjacent_safe_lanes(lane: float, lane_count: int, hazards: list[Hazard],
+                             y_rate: float = 0.35, car_y: float = CAR_Y,
+                             rung_ok: bool = True, rung_conf: float = 1.0,
+                             safe_rung: float = M76_SAFE_RUNG,
+                             lane_vel: float = 0.0) -> list[int]:
+    """M76：当前车道左右相邻整数车道中，≤safe_rung 横格无锥的安全候选（按偏好排序）。"""
+    lo, hi = Mach25Brain.lane_bounds(lane_count)
+    cur_int = max(lo, min(hi, int(round(float(lane)))))
+    cands = [c for c in (cur_int - 1, cur_int + 1) if lo <= c <= hi]
+    safe = [c for c in cands
+            if lane_rung_clearance(c, hazards, y_rate, car_y, rung_ok, rung_conf) > float(safe_rung)
+            and not predicted_sweep_blocked(lane, lane_vel, c, hazards, y_rate, car_y,
+                                            rung_ok, rung_conf)]
+    safe.sort(key=lambda c: _m76_candidate_score(c, float(lane), lane_vel))
+    return safe
+
+
+def rung_best_item_target(lane: float, lane_count: int, hazards: list[Hazard],
+                          items: list[TrackItem], y_rate: float = 0.35, car_y: float = CAR_Y,
+                          rung_ok: bool = True, rung_conf: float = 1.0,
+                          safe_rung: float = M76_SAFE_RUNG) -> int | None:
+    """M77④：只有当前车道安全时才为时钟/加速道具选目标车道（相邻或当前道，≤7 横格无锥）。"""
+    lo, hi = Mach25Brain.lane_bounds(lane_count)
+    cur_clear = lane_rung_clearance(lane, hazards, y_rate, car_y, rung_ok, rung_conf)
+    if cur_clear <= float(safe_rung):
+        return None
+    cur_int = max(lo, min(hi, int(round(float(lane)))))
+    best: tuple[float, int, int] | None = None
+    for it in items:
+        kind = str(getattr(it, 'kind', '') or '')
+        if kind not in ('clock', 'boost'):
+            continue
+        y = float(getattr(it, 'y', 0.0) or 0.0)
+        rd = float(getattr(it, 'rung_dist', 0.0) or 0.0)
+        if rd <= 0.0 and y >= float(car_y):
+            continue  # 已越过/在车后
+        il = max(lo, min(hi, int(round(float(it.lane)))))
+        if abs(il - cur_int) > 1:
+            continue
+        if abs(float(it.lane) - float(il)) >= M76_COLLISION_HALF:
+            continue
+        if lane_rung_clearance(il, hazards, y_rate, car_y, rung_ok, rung_conf) <= float(safe_rung):
+            continue
+        dist = rd if rd > 0.0 else max(0.0, (float(car_y) - y) * 100.0)
+        score = (dist, abs(il - cur_int), 0 if kind == 'clock' else 1)
+        if best is None or score < best[0:3]:
+            best = (*score, il)
+    return None if best is None else int(best[3])
+
+
 def fit_rung_approach(history: list[tuple[float, float]]) -> tuple[float, float]:
     """M67：用逐锥横格距离序列 (t, R) 拟合逼近速度与 TTC。
 
@@ -585,6 +1288,18 @@ def fit_rung_approach(history: list[tuple[float, float]]) -> tuple[float, float]
         return 0.0, 0.0
     if pts[-1][0] - pts[0][0] < 0.09:
         return 0.0, 0.0
+    # 0.3.23 M74：5 点序列允许剔除 1 个「单帧跳增又立即回落」的横格峰链离群点（实测
+    # 10.66→13.57→6.95 这种单帧反向跳增把旧判据整段拒掉，导致近锥 TTC 长时间退回 0）；
+    # 4 点短序列仍保持旧严格单调判据，避免放宽历史回归。
+    if len(pts) >= 5:
+        kept: list[tuple[float, float]] = []
+        for i, p in enumerate(pts):
+            r = p[1]
+            if i > 0 and r > pts[i - 1][1] * 1.08 and i < len(pts) - 1 and pts[i + 1][1] < pts[i - 1][1]:
+                continue
+            kept.append(p)
+        if len(kept) >= 4:
+            pts = kept
     rs = [p[1] for p in pts]
     if rs[-1] >= rs[0] * 0.94 or any(rs[i + 1] > rs[i] * 1.08 for i in range(len(rs) - 1)):
         return 0.0, 0.0
@@ -750,6 +1465,8 @@ class Mach25State:
     clocks_collected: int = 0         # 距离触发无敌已吃的时钟数（0/1/2）
     lane_vel: float = 0.0             # 0.3.17 M46/M49：实测横向速度（道/秒，带符号）
     target_lane: float | None = None  # 0.3.19 M52/M53：上一帧锁存目标（用于目标迟滞与轨迹连续性）
+    rung_ok: bool = True              # 0.3.24 M76：本帧横格尺是否有效（无效时回退 y/ttc 兜底）
+    rung_conf: float = 1.0            # 0.3.24 M76：横格尺置信度
 
 
 @dataclass
@@ -781,6 +1498,12 @@ class Mach25Brain:
     def __init__(self, profile: str = 'high_score', m3_enabled: bool = False) -> None:
         self.profile: str = profile if profile in PROFILES else 'high_score'
         self.m3_enabled: bool = bool(m3_enabled)
+        # 0.3.24 M78：横格优先控制器的目标锁存（0.35s 防抖，与旧 plan_lane 的 _lane_target 独立）
+        self._rung_target: float | None = None
+        self._rung_target_until: float = 0.0
+        # 0.3.27 M90：密集多锥无严格安全车道时的方向提交（至少 0.35s 不左右翻）
+        self._rung_dense_side: int = 0
+        self._rung_dense_until: float = 0.0
 
     # ------------------------------------------------------------ 工具
     @staticmethod
@@ -1097,6 +1820,23 @@ class Mach25Brain:
 
         return solve(0, cur)
 
+    # ------------------------------------------------------------ 0.3.23 M71 目标承诺安全门
+    @staticmethod
+    def target_lane_clear_horizon(target: float, hazards: list[Hazard],
+                                  y_rate: float = 0.35, horizon: float | None = None,
+                                  car_y: float = 0.84) -> bool:
+        """M71：锁存旧目标是否仍「未来 horizon 秒内无锥」。只有安全才允许覆盖新规划目标。"""
+        hz = float(PLAN_TARGET_CLEAR_HORIZON_S if horizon is None else horizon)
+        tgt = float(target)
+        for h in list(hazards or []):
+            try:
+                if abs(float(h.lane) - tgt) < float(PLAN_LANE_HALF):
+                    if hazard_ttc(h, float(y_rate or 0.35), float(car_y)) <= hz:
+                        return False
+            except Exception:
+                continue
+        return True
+
     # ------------------------------------------------------------ 0.3.10 M38-beta / 0.3.19 M53 时序轨迹防守选道
     def plan_lane(self, state: Mach25State, y_rate: float = 0.35) -> Mach25Action | None:
         """M53：先保命、再靠中/延续目标的时序轨迹选道（返回 None = 当前无威胁交给 decide）。
@@ -1149,20 +1889,26 @@ class Mach25Brain:
             return float(xs[i]) * (1.0 - frac) + float(xs[i + 1]) * frac
 
         def evaluate(target: float) -> tuple[float, float]:
-            """返回 (最早碰撞 TTC, 全程最小横向余量)；余量=abs(x-h.lane)-half，负=撞。"""
+            """返回 (最早碰撞 TTC, 全程最小横向余量)；余量=abs(x-h.lane)-half，负=撞。
+
+            M72：每个锥不只看 t_hit 单点，而是扫掠 t_hit±PLAN_SWEEP_HALF_S 三个采样点取最小余量，
+            避免 TTC 跳变/帧间延迟导致「恰好在单点擦过」被误判为安全。
+            """
             xs = simulate_plan_trajectory(cur, float(state.lane_vel), float(target), horizon, dt)
             earliest = float('inf')
             min_margin = float('inf')
+            sweep = float(PLAN_SWEEP_HALF_S)
             for h in hazards:
                 t_hit = hazard_ttc(h, rate, car_y)
                 if t_hit > max_t + 1e-9:
                     continue
-                x_at = sample_x(xs, t_hit)
-                margin = abs(x_at - float(h.lane)) - half
-                if margin < min_margin:
-                    min_margin = margin
-                if margin < 0.0 and t_hit < earliest:
-                    earliest = float(t_hit)
+                for t_s in (max(0.0, t_hit - sweep), t_hit, min(max_t, t_hit + sweep)):
+                    x_at = sample_x(xs, t_s)
+                    margin = abs(x_at - float(h.lane)) - half
+                    if margin < min_margin:
+                        min_margin = margin
+                    if margin < 0.0 and t_hit < earliest:
+                        earliest = float(t_hit)
             if min_margin == float('inf'):
                 min_margin = 10.0
             return earliest, min_margin
@@ -1208,7 +1954,7 @@ class Mach25Brain:
                 pt = max(ROAD_CENTER_MIN, min(ROAD_CENTER_MAX, float(prev_target)))
                 if abs(pt - cur) >= 0.15:
                     et, _mg = evaluate(pt)
-                    if et > PLAN_HARD_VETO_S:
+                    if et == float('inf'):
                         return Mach25Action(1 if pt > cur else -1, 'lane_plan', round(pt, 2))
             near_int = float(max(lo, min(hi, round(cur))))
             if abs(near_int - cur) >= PLAN_CENTER_SNAP_MIN:
@@ -1225,6 +1971,13 @@ class Mach25Brain:
             near_veto = 1.0 if earliest <= PLAN_HARD_VETO_S else 0.0
             dist = abs(c - cur)
             soft = 0.70 * dist + 0.20 * abs(c)
+            # M72：目标在当前横向动力学下 1.4s 内是否真能到达；不可达只加软惩罚，不影响保命/安全优先
+            try:
+                end_x = simulate_plan_trajectory(cur, float(state.lane_vel), c, horizon, dt)[-1]
+                if abs(float(end_x) - float(c)) > float(PLAN_REACH_TOL):
+                    soft += float(PLAN_UNREACHABLE_PENALTY)
+            except Exception:
+                pass
             if prev_target is not None and abs(c - float(prev_target)) <= PLAN_TARGET_TOL:
                 soft -= PLAN_TARGET_BONUS * 2.0
             if safe == 0.0:
@@ -1314,6 +2067,159 @@ class Mach25Brain:
             _, _, s, target = safe[0]
             return Mach25Action(s, 'm49_shadow', round(target, 2))
         return Mach25Action(0, 'm49_no_safe', round(cur, 2))
+
+    # ------------------------------------------------------------ 0.3.24 M76–M80 横格优先
+    def rung_priority_action(self, state: Mach25State, now: float | None = None,
+                             y_rate: float = 0.35, rung_ok: bool | None = None,
+                             rung_conf: float | None = None) -> Mach25Action:
+        """M76–M78：简化横格优先控制器（避让第一，安全才吃道具）。
+
+        M77 优先级：① 当前车道（连续 car_lane）有横格威胁 → 左右相邻安全车道中选最近、不贴边；
+        ② 两侧都不可用 → 回当前车道中心制动/保持（reason=rung_no_safe，主循环可交给 plan_lane 救援）；
+        ③ 当前道无威胁但 ≤7 横格有锥（尚未到 5 格触发线）→ 提前换到相邻安全道；
+        ④ 当前道及目标道都安全（≤7 横格无锥）→ 才考虑时钟/加速道具；
+        ⑤ 其余 → 回正当前安全车道中心。
+        M78 目标锁 0.35s：旧目标仍安全时，只有新候选安全余量多 ≥2.5 横格或旧目标 ≤3.5 横格危险区
+        （或旧目标已不满足 7 格安全线而新目标安全）才允许翻转。
+        """
+        lo, hi = self.lane_bounds(state.lane_count)
+        lane = float(state.lane)
+        cur_int = max(lo, min(hi, int(round(lane))))
+        if self.profile == 'first_crash':
+            return Mach25Action(0, 'first_crash_no_steer', cur_int)
+        if not self.m3_enabled:
+            return Mach25Action(0, 'm3_disabled_keep', cur_int)
+        rok = bool(state.rung_ok if rung_ok is None else rung_ok)
+        rconf = float(state.rung_conf if rung_conf is None else rung_conf)
+        hazards = list(state.hazards)
+        now_f = float(now or 0.0)
+        lane_vel_f = float(getattr(state, 'lane_vel', 0.0) or 0.0)
+        threatened = rung_lane_threatened(lane, hazards, y_rate, CAR_Y, rok, rconf)
+        cur_clear = lane_rung_clearance(lane, hazards, y_rate, CAR_Y, rok, rconf)
+        safe_adj = rung_adjacent_safe_lanes(lane, state.lane_count, hazards, y_rate, CAR_Y,
+                                            rok, rconf, lane_vel=lane_vel_f)
+        target: float | None = None
+        reason = 'rung_keep'
+        if threatened:
+            if safe_adj:
+                target = float(safe_adj[0])
+                reason = 'rung_dodge'
+            else:
+                # M83：两侧都无安全车道（≤7 格）→ 不再交旧 plan_lane 乱选目标；
+                # 在相邻车道里挑横格余量最大的“最不坏”车道；若跟当前道余量相同则保持当前道中心。
+                target, reason = self._rung_least_bad_target(
+                    lane, state.lane_count, hazards, y_rate, CAR_Y, rok, rconf,
+                    cur_clear, lane_vel_f)
+        elif cur_clear <= M76_SAFE_RUNG:
+            if safe_adj:
+                target = float(safe_adj[0])
+                reason = 'rung_preempt'
+            else:
+                target, reason = self._rung_least_bad_target(
+                    lane, state.lane_count, hazards, y_rate, CAR_Y, rok, rconf,
+                    cur_clear, lane_vel_f)
+        else:
+            item_target = rung_best_item_target(lane, state.lane_count, hazards, state.items,
+                                                y_rate, CAR_Y, rok, rconf)
+            if item_target is not None:
+                target = float(item_target)
+                reason = 'rung_item'
+            else:
+                target = float(cur_int)
+                reason = 'rung_keep'
+        tgt = float(target)
+        old = self._rung_target
+        if (old is not None and now_f > 0.0 and now_f < self._rung_target_until
+                and abs(float(old) - tgt) > 0.15):
+            old_clear = lane_rung_clearance(float(old), hazards, y_rate, CAR_Y, rok, rconf)
+            new_clear = lane_rung_clearance(tgt, hazards, y_rate, CAR_Y, rok, rconf)
+            # M87：目标道被逼近锥占用的未来路径/余量过小 → 立即解除目标锁（含反向锁例外），提前制动
+            old_sweep = predicted_sweep_blocked(lane, lane_vel_f, float(old), hazards,
+                                                y_rate, CAR_Y, rok, rconf)
+            old_forced = bool(old_sweep or old_clear <= M87_OLD_ABORT_RUNG)
+            allow_flip = (old_forced or old_clear <= M76_ABORT_RUNG
+                          or (new_clear - old_clear) >= M76_FLIP_ADVANTAGE_RUNG
+                          or (old_clear <= M76_SAFE_RUNG and new_clear > M76_SAFE_RUNG))
+            # M84：反向解锁收紧——从「向右目标」改成「向左目标」（相对当前车道反向）时，
+            # 只有旧目标余量≤3.5 格危险区才允许；避免 58.55→58.61 的 +2.0 → -1.91 剧烈翻转。
+            reverse_flip = (float(old) - lane) * (tgt - lane) < -0.01
+            if reverse_flip and old_clear > M76_ABORT_RUNG and not old_forced:
+                allow_flip = False
+            if not allow_flip:
+                tgt = float(old)
+                reason = reason + '_lock'
+        # 0.3.27 M90：密集多锥、无严格安全车道时，按扫掠选一侧后至少提交 0.35s；
+        # 仅新侧被 M87 扫掠判死且该侧有 TTC<0.30s 锥时才允许立刻翻边（保留 M83/M84 语义）。
+        dense_case = bool(not safe_adj and (threatened or cur_clear <= M76_SAFE_RUNG))
+        if now_f > 0.0:
+            if dense_case:
+                side = 1 if tgt > lane + 0.12 else (-1 if tgt < lane - 0.12 else 0)
+                if side != 0:
+                    if (self._rung_dense_until > now_f and self._rung_dense_side != 0
+                            and side != self._rung_dense_side):
+                        emergency = self._dense_flip_emergency(
+                            lane, lane_vel_f, tgt, hazards, y_rate, CAR_Y, rok, rconf)
+                        if not emergency:
+                            if old is not None and (float(old) - lane) * self._rung_dense_side > 0.01:
+                                tgt = float(old)
+                            else:
+                                tgt = float(max(lo, min(hi, int(round(lane)) + self._rung_dense_side)))
+                            reason = reason + '_dense_commit'
+                        else:
+                            self._rung_dense_side = side
+                            self._rung_dense_until = now_f + M90_DENSE_COMMIT_S
+                    elif self._rung_dense_until <= now_f or self._rung_dense_side == 0:
+                        self._rung_dense_side = side
+                        self._rung_dense_until = now_f + M90_DENSE_COMMIT_S
+            else:
+                self._rung_dense_side = 0
+                self._rung_dense_until = 0.0
+        if (old is None or abs(float(old) - tgt) > 0.15 or now_f <= 0.0
+                or now_f >= self._rung_target_until):
+            self._rung_target = tgt
+            self._rung_target_until = (now_f + M76_TARGET_LOCK_S) if now_f > 0.0 else 0.0
+        steer = 0 if abs(tgt - lane) <= 0.12 else (1 if tgt > lane else -1)
+        return Mach25Action(steer, reason, tgt)
+
+    @staticmethod
+    def _dense_flip_emergency(lane: float, lane_vel: float, target: float,
+                              hazards: list[Hazard], y_rate: float, car_y: float,
+                              rok: bool, rconf: float) -> bool:
+        """M90：新侧被 M87 扫掠判死且该侧撞击带内存在 TTC<0.30s 锥 → 允许密集提交提前翻边。"""
+        if not predicted_sweep_blocked(lane, lane_vel, target, hazards, y_rate, car_y, rok, rconf):
+            return False
+        for h in hazards:
+            if abs(float(h.lane) - float(target)) > M76_COLLISION_HALF:
+                continue
+            ttc = hazard_ttc(h, y_rate, car_y)
+            if 0.0 < ttc < M90_DENSE_EMERGENCY_TTC_S:
+                return True
+        return False
+
+    def _rung_least_bad_target(self, lane: float, lane_count: int, hazards: list[Hazard],
+                               y_rate: float, car_y: float, rok: bool, rconf: float,
+                               cur_clear: float, lane_vel: float) -> tuple[float, str]:
+        """M83：当前道与相邻道都不安全时，选横格余量最大的相邻道；没有明显更好就保持当前道。"""
+        lo, hi = self.lane_bounds(lane_count)
+        cur_int = max(lo, min(hi, int(round(float(lane)))))
+        pred = float(lane) + max(-0.5, min(0.5, float(lane_vel or 0.0) * 0.12))
+        cands = [c for c in (cur_int - 1, cur_int + 1) if lo <= c <= hi]
+        scored: list[tuple[float, float, int]] = []
+        for c in cands:
+            # M87：当前横向惯性会滑入逼近锥带的候选道直接排除，不选“最不坏”送死
+            if predicted_sweep_blocked(lane, lane_vel, c, hazards, y_rate, car_y, rok, rconf):
+                continue
+            clr = lane_rung_clearance(c, hazards, y_rate, car_y, rok, rconf)
+            # 先比余量（大者优），余量相同再按惯性预测位置近、不贴边
+            scored.append((-clr, abs(float(c) - pred) + 0.25 * abs(float(c)), c))
+        if not scored:
+            return float(cur_int), 'rung_no_safe_keep'
+        scored.sort()
+        best_clear = -scored[0][0]
+        best_c = int(scored[0][2])
+        if best_clear <= float(cur_clear) + 0.05:
+            return float(cur_int), 'rung_no_safe_keep'
+        return float(best_c), 'rung_no_safe_least_bad'
 
     # ------------------------------------------------------------ 主决策
     def decide(self, state: Mach25State) -> Mach25Action:
@@ -1411,3 +2317,5 @@ class Mach25Brain:
         if cur_threat >= DODGE_Y:
             return Mach25Action(1 if target > cur else -1, 'dodge', target)
         return Mach25Action(1 if target > cur else -1, 'switch', target)
+
+

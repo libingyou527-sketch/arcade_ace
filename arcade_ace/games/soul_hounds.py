@@ -17,7 +17,8 @@ from ..vision.hounds_vision import HoundsRawFrame, HoundsVision, parse_hounds_hu
 from .base import BaseArcadeGameOp, RoiOcr, parse_score_text, rel_roi
 from .hounds_brain import (Facing, HOUNDS_MOVE_ESCAPE_RETRY_TAP_S, HOUNDS_MOVE_ESCAPE_TAP_S,
                            HOUNDS_MOVE_ESCAPE_THROTTLE_S, HoundCell, HoundsAction, HoundsBrain,
-                           HoundsState, board_looks_invalid, grid_hard_ratio)
+                           HoundsState, board_looks_invalid, executor_ignores_wait, grid_hard_ratio,
+                           is_walkable, sent_no_move_dig_excluded, sent_no_move_escalation_action)
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -56,6 +57,7 @@ _BOARD_INVALID_END_S = 4.5     # 疑似结算持续这么久（OCR 也没命中�
 # 0.3.11 H15：向下挖必须 Down 与 J 同时按住（旧版 FIFO 先 Down 40ms 松开再 J，
 # 实测 dog 在 (4,3) 连续 dig_down 8s 没打碎正下方 R 块，最后能量耗尽；横向 turn+J 恰好能生效）。
 HOUNDS_DIG_HOLD_S = 0.075
+HOUNDS_DIG_HOLD_LONG_S = 0.14   # 0.3.28 H60：同一非斯巴达目标 3 次无进展后的加长挖掘探针
 HOUNDS_TAP_TIME_S = 0.04
 HOUNDS_MOVE_TAP_S = 0.09
 HOUNDS_DIG_RETRY_S = 0.11
@@ -63,6 +65,12 @@ HOUNDS_DROP_TAP_S = 0.12
 HOUNDS_MOVE_THROTTLE_S = 0.22
 HOUNDS_OTHER_THROTTLE_S = 0.35
 HOUNDS_MIN_CMD_GAP_S = 0.11    # 任意两次出招最小间隔：覆盖 90ms 横移按住后再留 20ms 空档
+# 0.3.27 H57：头顶 gap=0 紧迫威胁下第一次横移没让狗动 → 允许一次约 0.30s 长按重试（不计入 H53 拉黑）
+HOUNDS_H57_ESCAPE_LONG_TAP_S = 0.30
+# 0.3.31 H69：H67 只统计横移/横挖；阈值放宽到 0.70s / ≥2 次，升级后冷却 0.90s（覆盖 jump_commit）
+H67_MIN_ELAPSED_S = 0.70
+H67_ESCALATE_COOLDOWN_S = 0.90
+H67_TRACKED_KINDS = ('move_left', 'move_right', 'dig_left', 'dig_right')
 # 0.3.8 H1：非紧急动作（dig / drop / switch_col / flash 类）必须等「网格 + 狗位连续 2 帧完全一致」才出招；
 # 闪避/打断类（dodge_drop / hit_spartan / break_spartan / spike_escape* / breakout* / laser）保留即时，不能被压。
 HOUNDS_STRICT_HOLD_MAX_S = 0.35  # 0.3.10 H14：逃生阀 0.9→0.35s，动画久不停时不再把狗按死等待
@@ -71,9 +79,14 @@ _HOUNDS_URGENT_REASONS = ('dodge_drop', 'overhead_break_up', 'hit_spartan', 'bre
                           'breakout_side', 'breakout_up', 'breakout_jump', 'laser',
                           'white_escape', 'white_escape_jump', 'falling_block_escape', 'falling_white_escape',
                           # 0.3.21 H30/H33/H34：未知格最后逃生 / 低能量向下挖 / 振荡强制产出，不受 H1 稳定门控压制
-                          'dodge_drop_unknown', 'energy_dig', 'anti_oscillation_dig', 'anti_oscillation_drop',
+                          'dodge_drop_unknown', 'dodge_drop_secondary', 'energy_dig', 'anti_oscillation_dig', 'anti_oscillation_drop',
                           # 0.3.22 H36：封路口袋唯一出口横移/挖出，属紧急逃生，用长按并跳过稳定门控
-                          'pocket_escape')
+                          'pocket_escape',
+                          # 0.3.23 H41/H43：踩入双蓝火刺砖邻格后的立即逃逸（含挖/落/跳），不受稳定门控压制
+                          'trap_escape', 'trap_escape_dig', 'trap_escape_drop',
+                          'trap_escape_up', 'trap_escape_jump',
+                          # 0.3.25 H48：跳上 1 格高方块脱困（HARD 围堵/最低格无路可走）
+                          'climb_jump_left', 'climb_jump_right', 'pit_jump_left', 'pit_jump_right')
 _HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up')  # H14：drop 立即发（下落加速/下落攻击安全且提速）
 # 0.3.8 H2：生命减少时把最近 1.5s 诊断环形缓冲落盘（限条数/大小，每局最多 3 次；不是每帧写盘）
 HOUNDS_RING_SECONDS = 1.5
@@ -128,6 +141,23 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._move_from_col: int | None = None
         self._col_change_streak: int = 0
         self._move_busy_until: float = 0.0   # H31：横移键按住期间不重复入队，避免 0.15s 长按叠加成长按连走
+        # 0.3.27 H57：gap=0 紧迫横移逃生的长按重试上下文与执行层 telemetry
+        self._h57_ctx: tuple[tuple[int, int], str, int] | None = None
+        self._h57_retry_used: bool = False
+        # 0.3.29 H62：H57 长按延迟/限频、掉命恢复窗口（无响应帧不记账）
+        self._h57_first_at: float = 0.0
+        self._h57_first_hold_s: float = 0.0
+        self._h57_last_long_at: float = -1e9
+        self._h57_last_long_kind: str = ''
+        self._exec_last_lives: int | None = None
+        self._exec_recovery_until: float = 0.0
+        self._exec_diag: dict[str, Any] = {}
+        # 0.3.30 H67 / 0.3.31 H69：跨动作的「已发键无进展」跟踪（进度=狗位置+深度+挖掘目标是否已可走）
+        self._no_move_prog: tuple[int, int, int, Any] | None = None
+        self._no_move_pos: tuple[int, int] | None = None
+        self._no_move_since: float = 0.0
+        self._no_move_sends: int = 0
+        self._no_move_escalated_until: float = 0.0
         self._board_lost_since: float = 0.0
         self._debug_saved: bool = False
         # 诊断：狗丢失/动作切换/等待原因日志（旧版全程静默，无法区分未识别还是未发键）
@@ -138,6 +168,12 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_logged_hold: bool = False
         self._last_wait_reason: str = ''
         self._next_state_log_at: float = 0.0
+        # 0.3.26 H53：动作不变也打心跳；同格同动作长卡告警并限频落盘 ring
+        self._next_heartbeat_at: float = 0.0
+        self._stuck_log_key: tuple[str, str, Any, int] | None = None
+        self._stuck_log_since: float = 0.0
+        self._stuck_warned_key: tuple[str, str, Any, int] | None = None
+        self._last_warn_ring_at: float = -1e9
         # OCR 节流：HUD / 结算面板 ROI 优先 + 画面指纹缓存；整屏只做低频兜底
         self._ocr_hud: RoiOcr = RoiOcr('hounds_hud', change_tol=1.5, ttl=1.0)
         self._ocr_panel: RoiOcr = RoiOcr('hounds_panel', change_tol=1.5, ttl=2.0)
@@ -154,6 +190,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
         # 0.3.8 H2：诊断环形缓冲（生命减少时落盘）
         self._ring: list[dict[str, Any]] = []
         self._ring_dumps: int = 0
+        # 0.3.23 H44：第三命掉光/结算前保证最后一次 ring 落盘（不受 MAX_DUMPS 限额吞掉）
+        self._final_dump_done: bool = False
         # 0.3.8 H3：百层诊断
         self._layer_diag_at: float = -1e9
         self._layer_diag_done: bool = False
@@ -232,6 +270,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 log.info('噬魂犬3：盘面持续 %.1fs 失效（硬格占比 %.0f%%），判定本局已结束；%s',
                          now - self._invalid_since, hard_ratio * 100.0, self._ocr_panel.stat())
                 save_debug_frame(self.ctx, screen, 'hounds_end')
+                self._dump_ring(now, 'end_final', force=True)
                 return self.finish(True, 'ended', score=self._score)
             return self.tick_wait()   # 疑似结算画面：不再发动作去干扰画面
 
@@ -289,16 +328,31 @@ class SoulHoundsOp(BaseArcadeGameOp):
             ts=float(now),
             idle_seconds=idle_seconds,
             shake_obs=raw.shake_x,
+            spike_traps=list(getattr(raw, 'spike_traps', ()) or ()),
+            dog_sheltered=bool(getattr(raw, 'dog_sheltered', False)),
         )
         t_dec0 = time.monotonic()
         action = self.brain.decide(state)
         self._last_dec_ms = (time.monotonic() - t_dec0) * 1000.0
         hold = self._should_hold(action, now, strict)
         self._last_loop_ms = (time.monotonic() - t_loop0) * 1000.0
-        self._record_ring(now, raw, state, action, strict, hold, idle_seconds)
-        self._log_state_if_needed(screen, raw, dog, stable, action, now, hold)
+        # H57：保留执行前的 last/gap 语义，同时把本帧执行层诊断写进同一条 ring 记录
+        prev_last_action = self._last_action_key
+        prev_cmd_gap = now - self._last_cmd_at
+        if action.kind == 'wait':
+            self._exec_diag = {'status': 'wait'}
+        elif hold:
+            self._exec_diag = {'status': 'hold'}
+            if action.kind != 'wait':
+                # 0.3.29 H62：H1 压住的 H60 长探针/H58 探针不记账（不置 long_sent/不拉黑）
+                self.brain.note_action_suppressed(action)
+        else:
+            self._exec_diag = {'status': 'pending'}
         if action.kind != 'wait' and not hold:
             self._maybe_execute(action, state, grid, now)
+        self._record_ring(now, raw, state, action, strict, hold, idle_seconds,
+                          prev_last_action=prev_last_action, prev_cmd_gap=prev_cmd_gap)
+        self._log_state_if_needed(screen, raw, dog, stable, action, now, hold)
 
         if self.timed_out():
             return self.finish(True, 'timeout', score=self._score)
@@ -323,17 +377,38 @@ class SoulHoundsOp(BaseArcadeGameOp):
             self._no_dog_diag_saved = False
 
         if action.kind != 'wait':
+            stuck_key = (action.kind, action.reason, dog, int(self._depth))
+            if stuck_key != self._stuck_log_key:
+                self._stuck_log_key = stuck_key
+                self._stuck_log_since = now
+                self._stuck_warned_key = None
             if action.kind != self._last_logged_action or action.reason != self._last_logged_reason \
                     or hold != self._last_logged_hold:
                 log.info('噬魂犬3：动作 %s（%s）狗=%s 稳定=%s 深度=%s%s',
                          action.kind, action.reason, dog, stable, self._depth,
                          ' [H1 非紧急：等 2 帧严格稳定，先压住]' if hold else '')
+            # H53：动作/原因不变也每 2s 打心跳，避免 drop/原地连打十几秒完全静默无法复盘
+            if now >= self._next_heartbeat_at:
+                self._next_heartbeat_at = now + 2.0
+                log.info('噬魂犬3：心跳 动作 %s（%s）狗=%s 稳定=%s 深度=%s 能量=%s 网格=%s',
+                         action.kind, action.reason, dog, stable, self._depth,
+                         self._effective_energy(now), _grid_brief(raw.grid))
+            stuck_for = now - self._stuck_log_since
+            if stuck_for >= 1.2 and self._stuck_warned_key != stuck_key:
+                self._stuck_warned_key = stuck_key
+                log.warning('噬魂犬3：长卡 %.1fs 未推进 动作=%s（%s）狗=%s 深度=%s 网格=%s',
+                            stuck_for, action.kind, action.reason, dog, self._depth, _grid_brief(raw.grid))
+                if now - self._last_warn_ring_at >= 4.0:
+                    self._last_warn_ring_at = now
+                    self._dump_ring(now, 'stuck')
             self._last_logged_action = action.kind
             self._last_logged_reason = action.reason
             self._last_logged_hold = bool(hold)
             self._last_wait_reason = ''
             return
 
+        self._stuck_log_key = None
+        self._stuck_warned_key = None
         if action.reason != self._last_wait_reason:
             log.info('噬魂犬3：等待（%s）狗=%s 稳定=%s', action.reason, dog, stable)
             self._last_wait_reason = action.reason
@@ -356,7 +431,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
     @staticmethod
     def _is_deferrable(action: HoundsAction) -> bool:
         """0.3.8 H1：dig / drop / switch_col / flash 类属于「非紧急」；闪避/打断类永远即时。"""
-        if action.reason in _HOUNDS_URGENT_REASONS or action.reason.startswith('spike_escape'):
+        if action.reason in _HOUNDS_URGENT_REASONS or action.reason.startswith(('spike_escape', 'trap_escape')):
             return False
         if action.kind in _HOUNDS_DEFER_KINDS:
             return True
@@ -379,7 +454,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
 
     # ------------------------------------------------------------ H2：诊断环形缓冲
     def _record_ring(self, now: float, raw: HoundsRawFrame, state: HoundsState,
-                     action: HoundsAction, strict: bool, hold: bool, idle_seconds: float) -> None:
+                     action: HoundsAction, strict: bool, hold: bool, idle_seconds: float,
+                     prev_last_action: str | None = None,
+                     prev_cmd_gap: float | None = None) -> None:
         """每帧记一条轻量诊断（不写盘）；窗口 HOUNDS_RING_SECONDS、条数 HOUNDS_RING_MAX_RECORDS。"""
         try:
             base = self.round_started_at if self.round_started_at > 0 else now
@@ -398,8 +475,10 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 'act': action.kind,
                 'why': action.reason,
                 'hold': bool(hold),
-                'last': self._last_action_key,
-                'gap': round(now - self._last_cmd_at, 3),
+                'last': self._last_action_key if prev_last_action is None else prev_last_action,
+                'gap': round(now - self._last_cmd_at if prev_cmd_gap is None else prev_cmd_gap, 3),
+                # 0.3.27 H57：本帧执行层结果（sent / skip_busy / skip_throttle / skip_cmd_gap / hold / wait 等）
+                'exec': dict(self._exec_diag or {}),
                 # H27/H29：抖动观测/预警列 + 主循环耗时（标定阈值与验证 20fps+）
                 'shake': [[int(r), int(c), round(float(x), 3)] for (r, c), x in sorted(raw.shake_x.items())],
                 'shaking': list(self.brain.last_shaking_cols),
@@ -414,7 +493,12 @@ class SoulHoundsOp(BaseArcadeGameOp):
                             if getattr(self.brain, '_spartan_pos', None) is not None else None),
                     'hits': int(getattr(self.brain, '_spartan_hits', 0)),
                     'need': int(getattr(self.brain, '_spartan_need', 0)),
+                    'fails': int(getattr(self.brain, '_spartan_fail_cycles', 0)),
                 },
+                # 0.3.25 H49：透明保护格（金羊毛护盾化方块）状态
+                'shelter': bool(getattr(state, 'dog_sheltered', False)),
+                # 0.3.23 H40–H44：刺砖机关/危险格/自触发保持状态（死亡复盘定位）
+                'traps': self.brain._trap_diag(),
             }
             self._ring.append(rec)
             cutoff = now - base - HOUNDS_RING_SECONDS
@@ -430,11 +514,18 @@ class SoulHoundsOp(BaseArcadeGameOp):
         except Exception:
             pass   # 诊断绝不能影响主循环
 
-    def _dump_ring(self, now: float, tag: str) -> None:
-        """生命减少时把最近 1.5s 诊断落盘一次（`debug/hounds_ring_*.json`）；每局限 HOUNDS_RING_MAX_DUMPS 次。"""
-        if not self._ring or self._ring_dumps >= HOUNDS_RING_MAX_DUMPS:
+    def _dump_ring(self, now: float, tag: str, force: bool = False) -> None:
+        """生命减少时落盘最近 1.5s 诊断；H44 `force=True` 为终局兜底（保证最后一次落盘，不被 3 次限额吞掉）。"""
+        if not self._ring:
             return
-        self._ring_dumps += 1
+        if force:
+            if self._final_dump_done:
+                return
+            self._final_dump_done = True
+        elif self._ring_dumps >= HOUNDS_RING_MAX_DUMPS:
+            return
+        else:
+            self._ring_dumps += 1
         try:
             data_dir = self.ctx.get_plugin_data_dir(const.APP_ID) / const.DEBUG_DIR_NAME
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -452,9 +543,9 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 payload['trimmed'] = True
                 text = json.dumps(payload, ensure_ascii=False)
             file_path.write_text(text, encoding='utf-8')
-            log.info('噬魂犬3：诊断环形缓冲已落盘 %s（%d 帧 / 最近 %.1fs，第 %d/%d 次）',
+            log.info('噬魂犬3：诊断环形缓冲已落盘 %s（%d 帧 / 最近 %.1fs，%s，常规 %d/%d 次）',
                      str(file_path), len(payload['records']), HOUNDS_RING_SECONDS,
-                     self._ring_dumps, HOUNDS_RING_MAX_DUMPS)
+                     '终局兜底' if force else f'标签={tag}', self._ring_dumps, HOUNDS_RING_MAX_DUMPS)
         except Exception:
             log.error('噬魂犬3：诊断环形缓冲落盘失败', exc_info=True)
 
@@ -491,8 +582,14 @@ class SoulHoundsOp(BaseArcadeGameOp):
             new_lives = hud.lives
             if self._lives is not None and new_lives < self._lives:
                 log.info('噬魂犬3：生命减少 %d -> %d', self._lives, new_lives)
-                # 0.3.8 H2：生命减少时落盘最近 1.5s 诊断（单文件限大小、每局最多 3 次）
+                # 0.3.8 H2 / 0.3.23 H44：生命减少时落盘；第三命归零若常规配额已满则强制终局落盘，绝不漏掉死亡帧
+                before_dumps = self._ring_dumps
                 self._dump_ring(now, f'lives{self._lives}to{new_lives}')
+                if new_lives == 0:
+                    if self._ring_dumps == before_dumps:
+                        self._dump_ring(now, 'lives0_final', force=True)
+                    else:
+                        self._final_dump_done = True
             self._lives = new_lives
         if hud.depth is not None:
             self._depth = max(self._depth, hud.depth)
@@ -631,7 +728,8 @@ class SoulHoundsOp(BaseArcadeGameOp):
         return None
 
     def finish(self, success: bool, stop_reason: str, score: int = 0, status: str | None = None) -> Any:
-        """0.3.20 H29：收口后台 OCR 线程，再走基类结束流程。"""
+        """0.3.20 H29：收口后台 OCR 线程，再走基类结束流程；H53：任何结束路径都保证落盘终局 ring。"""
+        self._dump_ring(time.time(), 'ended_final', force=True)
         self._stop_ocr_worker()
         return super().finish(success, stop_reason, score=score, status=status)
 
@@ -665,14 +763,187 @@ class SoulHoundsOp(BaseArcadeGameOp):
     @staticmethod
     def _is_escape_move(action: HoundsAction) -> bool:
         return action.reason.startswith('dodge') or action.reason.startswith('falling') \
-            or action.reason in _HOUNDS_URGENT_REASONS
+            or action.reason.startswith('trap_escape') or action.reason in _HOUNDS_URGENT_REASONS
+
+    def _set_exec_diag(self, status: str, **kwargs: Any) -> None:
+        d: dict[str, Any] = {'status': str(status)}
+        d.update(kwargs)
+        self._exec_diag = d
+
+    def _h67_reset(self) -> None:
+        self._no_move_prog = None
+        self._no_move_pos = None
+        self._no_move_since = 0.0
+        self._no_move_sends = 0
+        self._no_move_escalated_until = 0.0
+
+    def _h67_progress_key(self, state: HoundsState, kind: str) -> tuple[int, int, int, Any] | None:
+        """0.3.31 H69：进度签名=(狗位置, 深度, 挖掘目标是否已变可走)。
+
+        深度/狗位变化、挖掘目标从实体变可走任一成立即视为有进展并清零重计时；
+        只记录目标「是否可走」而不记具体块型，避免 OCR 在 R/W/B 间闪烁反复清零。
+        """
+        dog = getattr(state, 'dog_pos', None)
+        if dog is None:
+            return None
+        r, c = int(dog[0]), int(dog[1])
+        depth = int(getattr(state, 'depth', 0) or 0)
+        target_open: Any = None
+        if kind in ('dig_left', 'dig_right'):
+            tc = c - 1 if kind == 'dig_left' else c + 1
+            if tc < 0 or tc >= int(state.cols) or not (0 <= r < int(state.rows)):
+                return None
+            try:
+                cell = int(state.grid[r][tc])
+            except Exception:
+                return None
+            target_open = bool(is_walkable(cell))
+        return (r, c, depth, target_open)
+
+    def _record_sent_no_move(self, state: HoundsState, action: HoundsAction, now: float) -> None:
+        """0.3.31 H69：只统计横移/横挖的「确实发了键但无进展」连续发送。
+
+        dig_down 交给 H53 落点看门狗、drop 交给 H60 挖掘探针、jump/其他动作完全不计入；
+        进度签名变化（狗移动/深度前进/横挖目标已变可走）即清零重新计时。
+        """
+        dog = getattr(state, 'dog_pos', None)
+        if dog is None or not bool(getattr(state, 'stable', True)):
+            return
+        kind = action.kind
+        if kind not in H67_TRACKED_KINDS:
+            return
+        if kind.startswith('dig'):
+            r0, c0 = int(dog[0]), int(dog[1])
+            tc = c0 - 1 if kind == 'dig_left' else c0 + 1
+            cell = int(HoundCell.HARD)
+            try:
+                if 0 <= r0 < state.rows and 0 <= tc < state.cols:
+                    cell = int(state.grid[r0][tc])
+            except Exception:
+                pass
+            if sent_no_move_dig_excluded(kind, cell):
+                return   # 斯巴达 5 连击 / 百层石块故意原地连打，不算卡死
+        prog = self._h67_progress_key(state, kind)
+        if prog is None:
+            return
+        if self._no_move_prog != prog:
+            self._no_move_prog = prog
+            self._no_move_pos = (prog[0], prog[1])
+            self._no_move_since = now
+            self._no_move_sends = 1
+        else:
+            self._no_move_pos = (prog[0], prog[1])
+            self._no_move_sends += 1
+
+    def _h67_maybe_escalate(self, action: HoundsAction, state: HoundsState,
+                            grid: list[list[int]], now: float) -> HoundsAction:
+        """0.3.31 H69–H70：横移/横挖 0.70s 内已发 ≥2 次键仍无进展 → 升级到安全侧跳离。
+
+        - 进度=(狗位置, 深度, 挖掘目标可走)；任一前进即清零重新计时；
+        - 只处理 move_left/move_right/dig_left/dig_right 与 wait(stuck_wait)；dig_down/drop/
+          overhead_cornered 不抢（分别由 H53/H60 与策略层处理）；
+        - 升级前查左右落点安全（H70），原方向不安全才换另一侧，两侧都不安全不跳；
+        - 保留 H57 gap=0 紧迫横移优先长按重试；升级后 0.90s 冷却，正常前进自动清零。
+        """
+        dog = getattr(state, 'dog_pos', None)
+        if dog is None or not bool(getattr(state, 'stable', True)):
+            return action
+        if now < float(self._exec_recovery_until):
+            return action
+        pos = (int(dog[0]), int(dog[1]))
+        depth = int(getattr(state, 'depth', 0) or 0)
+        kind = action.kind
+        if kind == 'wait':
+            if action.reason != 'stuck_wait' or self._no_move_prog is None:
+                return action
+            prev = self._no_move_prog
+            if (int(prev[0]), int(prev[1]), int(prev[2])) != (pos[0], pos[1], depth):
+                self._h67_reset()
+                return action
+        elif kind in H67_TRACKED_KINDS:
+            prog = self._h67_progress_key(state, kind)
+            if prog is None:
+                return action
+            if self._no_move_prog != prog:
+                self._no_move_prog = prog
+                self._no_move_pos = pos
+                self._no_move_since = now
+                self._no_move_sends = 0
+                self._no_move_escalated_until = 0.0
+                return action
+        else:
+            return action
+        if self._no_move_sends < 2:
+            return action
+        elapsed = now - self._no_move_since
+        if elapsed < H67_MIN_ELAPSED_S or now < self._no_move_escalated_until:
+            return action
+        # 保留 H57：gap=0 紧迫横移先给一次长按重试机会
+        if (kind in ('move_left', 'move_right') and self.brain.is_gap0_escape_move(action)
+                and self._h57_ctx is not None and not self._h57_retry_used):
+            return action
+        r, c = pos
+        cols = int(state.cols)
+        left_safe = bool(self.brain.h67_jump_side_safe(state, r, c, -1))
+        right_safe = bool(self.brain.h67_jump_side_safe(state, r, c, 1))
+        esc = sent_no_move_escalation_action(kind, r, c, cols,
+                                             left_safe=left_safe, right_safe=right_safe)
+        if esc is None:
+            return action
+        self._no_move_escalated_until = now + H67_ESCALATE_COOLDOWN_S
+        self._no_move_sends = 0
+        self._no_move_since = now
+        log.warning('噬魂犬3：H67 连续发键无进展（狗=%s，%.2fs，深度=%d，安全=L%s/R%s），升级 %s（原 %s/%s）',
+                    pos, elapsed, depth, left_safe, right_safe, esc.kind, kind, action.reason)
+        return esc
 
     def _maybe_execute(self, action: HoundsAction, state: HoundsState,
                        grid: list[list[int]], now: float) -> None:
         same_grid = self._last_action_grid is not None and grid == self._last_action_grid
         same_action = action.kind == self._last_action_key
         kind = action.kind
-        if now - self._last_cmd_at < HOUNDS_MIN_CMD_GAP_S:
+        # 0.3.30 H67：已发键无位移升级优先于 wait(stuck_wait)：先尝试跳离/换侧，不让等待锁死救急动作
+        h67_esc = False
+        esc_action = self._h67_maybe_escalate(action, state, grid, now)
+        if esc_action is not action:
+            action = esc_action
+            kind = action.kind
+            same_action = kind == self._last_action_key
+            h67_esc = True
+        # 0.3.25 H46：wait 是「本帧不出招」而不是一条指令——绝不能刷新 _last_cmd_at/_last_action_key，
+        # 否则斯巴达 5 连击中夹一帧 wait(spartan_confirm_hold) 就会把下一拍 dig 饿死在最小出招间隔外。
+        if executor_ignores_wait(kind):
+            self._set_exec_diag('wait')
+            return
+        # 0.3.29 H62：掉命瞬间清 H57/H58/H60 执行层临时状态并等 0.25s 再发非紧急动作
+        cur_lives = getattr(state, 'lives', None)
+        if cur_lives is not None:
+            if self._exec_last_lives is not None and int(cur_lives) != int(self._exec_last_lives):
+                self._exec_recovery_until = now + 0.25
+                self._h57_ctx = None
+                self._h57_retry_used = False
+                self._h57_last_long_at = -1e9
+                self._move_from_col = None
+                self._col_change_streak = 0
+                self._stuck_count = 0
+                self._last_dig_sig = None
+                self._h67_reset()
+                log.warning('噬魂犬3：H62 掉命恢复窗口（lives %s→%s），清 H57/H58/H60 临时状态 0.25s',
+                            self._exec_last_lives, cur_lives)
+            self._exec_last_lives = int(cur_lives)
+        if now < float(self._exec_recovery_until) and not self._is_escape_move(action):
+            self._set_exec_diag('skip_life_recovery', kind=kind)
+            self.brain.note_action_suppressed(action)
+            return
+        if getattr(state, 'dog_pos', None) is None:
+            # 0.3.29 H62：无狗帧不按键、不记账（旧版 mark_executed 把空动作记成已发 → H57/H58/H60 污染）
+            self._set_exec_diag('skip_no_dog', kind=kind)
+            self.brain.note_action_suppressed(action)
+            return
+        gap = now - self._last_cmd_at
+        if gap < HOUNDS_MIN_CMD_GAP_S:
+            self._set_exec_diag('skip_cmd_gap', gap_ms=round(gap * 1000.0))
+            self.brain.note_action_suppressed(action)
             return
 
         dog = state.dog_pos
@@ -697,70 +968,149 @@ class SoulHoundsOp(BaseArcadeGameOp):
             # 节流，5 连击被拖成 ~1.8s，连击窗口一过清零 → 真机「斯巴达块打两下不打了」。
             dog_pos = state.dog_pos
             dig_sig = (kind, int(dog_pos[0]), int(dog_pos[1])) if dog_pos is not None else None
-            if self._last_dig_sig == dig_sig and now - self._last_dig_at < HOUNDS_DIG_RETRY_S:
+            if action.reason != 'dig_long_probe' and self._last_dig_sig == dig_sig and now - self._last_dig_at < HOUNDS_DIG_RETRY_S:
+                self._set_exec_diag('skip_dig_retry', kind=kind)
+                self.brain.note_action_suppressed(action)
                 return
-            self._execute_action(action, state)
+            dur = self._execute_action(action, state)
             self._mark_executed(action, grid, now)
             self._last_dig_sig = dig_sig
             self._last_dig_at = now
             self._stuck_count = 0
+            self._record_sent_no_move(state, action, now)
+            self._set_exec_diag('sent', kind=kind, dur_ms=round(dur * 1000.0),
+                                long_probe=(action.reason == 'dig_long_probe'),
+                                sent_no_move=h67_esc, dog_pos=list(state.dog_pos) if state.dog_pos else None)
             return
 
         if kind == 'drop':
             # 自然下落：周期点按「下」加速下落（高度足够时触发下落攻击消下方 3 格）
             if same_grid and same_action and now - self._last_action_at < HOUNDS_DROP_TAP_S:
+                self._set_exec_diag('skip_throttle', kind=kind)
                 return
-            self._execute_action(action, state)
+            dur = self._execute_action(action, state)
             self._mark_executed(action, grid, now)
             self._stuck_count = 0
+            self._set_exec_diag('sent', kind=kind, dur_ms=round(dur * 1000.0))
             return
 
         if kind in ('move_left', 'move_right'):
+            dog_pos = tuple(dog) if dog is not None else None
+            dog_col = int(dog[1]) if dog is not None else None
+            from_col = self._move_from_col
+            # 0.3.27 H57：狗换格/换列/换动作后，上一处紧迫逃生的长按重试上下文作废
+            if self._h57_ctx is not None:
+                cpos, ckind, ccol = self._h57_ctx
+                if dog_pos is None or dog_pos != cpos or dog_col != ccol or kind != ckind:
+                    self._h57_ctx = None
+                    self._h57_retry_used = False
+                    self._h57_first_at = 0.0
+                    self._h57_first_hold_s = 0.0
             # H31：上一次横移键还在按住/刚落下的保护间隔内不再叠加，防止长按连走两格
             if now < self._move_busy_until:
+                self._set_exec_diag('skip_busy', kind=kind,
+                                    busy_ms=round(max(0.0, self._move_busy_until - now) * 1000.0),
+                                    from_col=from_col, dog_col=dog_col)
+                self.brain.note_action_suppressed(action)
                 return
             # B6：横移节流/卡住判据都改看「狗列是否真的变了」（连续 2 帧确认），grid 变化只进日志
-            move_throttle = (HOUNDS_MOVE_ESCAPE_THROTTLE_S if self._is_escape_move(action)
+            escape_move = self._is_escape_move(action)
+            move_throttle = (HOUNDS_MOVE_ESCAPE_THROTTLE_S if escape_move
                              else HOUNDS_MOVE_THROTTLE_S)
             if same_action and self._move_from_col is not None and not move_effective \
                     and now - self._last_action_at < move_throttle:
+                self._set_exec_diag('skip_throttle', kind=kind,
+                                    throttle_ms=round(move_throttle * 1000.0),
+                                    from_col=from_col, dog_col=dog_col)
+                self.brain.note_action_suppressed(action)
                 return
+            # 0.3.29 H62：不稳定帧/无狗帧不认定横移失败（旧版动画抖动 0.15s 就补长按 → 振荡）
             move_blocked = (same_action and self._move_from_col is not None and not move_effective
-                            and dog is not None and int(dog[1]) == self._move_from_col)
+                            and dog is not None and int(dog[1]) == self._move_from_col
+                            and bool(getattr(state, 'stable', True)))
+            h57_qual = bool(self.brain.is_gap0_escape_move(action))
+            # 0.3.27 H57：头顶 gap=0 紧迫逃生横移第一次未改变狗列 → 一次 0.30s 长按重试；
+            # 该次不计入 H53 的 3 次拉黑/phantom（不调用 brain.note_action、不递增 _stuck_count）。
+            # 0.3.29 H62：长按必须等「首次按住时长 + 0.12s」仍无位移才触发；同方向 0.8s 最多一次；
+            # 狗到达目标列（上下文已清）即取消。
+            h57_ready = bool(
+                now - float(self._h57_first_at) >= float(self._h57_first_hold_s) + 0.12
+                and not (self._h57_last_long_kind == kind
+                         and now - float(self._h57_last_long_at) < 0.8))
+            if (move_blocked and h57_qual and self._h57_ctx is not None
+                    and not self._h57_retry_used and dog is not None and h57_ready):
+                self._h57_retry_used = True
+                self._h57_last_long_at = now
+                self._h57_last_long_kind = kind
+                dur = self._execute_action(
+                    action, state, move_dur=HOUNDS_H57_ESCAPE_LONG_TAP_S, note_brain=False)
+                self._mark_executed(action, grid, now)
+                self._move_from_col = int(dog[1])
+                self._col_change_streak = 0
+                log.warning('噬魂犬3：H57 头顶紧贴威胁横移未生效，长按重试 %s %.2fs（狗=%s，列=%s）',
+                            kind, HOUNDS_H57_ESCAPE_LONG_TAP_S, dog, dog_col)
+                self._set_exec_diag('sent', kind=kind, long_retry=True,
+                                    dur_ms=round(dur * 1000.0), from_col=from_col,
+                                    dog_col=dog_col, h57=True)
+                return
             if move_blocked:
                 self._stuck_count += 1
+                # 0.3.28 H58：横移失败 2 次（或 H57 长按后仍失败）→ 目标格拉黑 2.0s，并视格类型发一次挖掘探针
+                if self._stuck_count == 2 or (self._h57_retry_used and self._stuck_count == 1):
+                    self.brain.note_move_failure(action)
                 if self._stuck_count >= 3:
                     # M31：不再自动反向（旧逻辑把 (4,5) 的狗直接送进右侧悬块列砸死）。
                     # brain.note_action 会在同格同方向第 3 次时拉黑该方向 0.8s，下一帧由寻路换别的动作。
                     log.warning('噬魂犬3：%s 连续 %d 次未改变狗列（grid变化=%s），交给策略换路（不再自动反向）',
                                 kind, self._stuck_count, not same_grid)
                     self.brain.note_action(action)
+                    self._set_exec_diag('stuck_block', kind=kind, stuck=self._stuck_count,
+                                        from_col=from_col, dog_col=dog_col)
                     self._stuck_count = 0
                     return
             else:
                 self._stuck_count = 0
-            self._execute_action(action, state)
+            dur = self._execute_action(action, state)
             self._mark_executed(action, grid, now)
+            self._record_sent_no_move(state, action, now)
             if dog is not None:
                 self._move_from_col = int(dog[1])
                 self._col_change_streak = 0
+                if h57_qual:
+                    cur_ctx = (tuple(dog), kind, int(dog[1]))
+                    if self._h57_ctx != cur_ctx:
+                        self._h57_ctx = cur_ctx
+                        self._h57_retry_used = False
+                        self._h57_first_at = now
+                        self._h57_first_hold_s = float(dur)
+            self._set_exec_diag('sent', kind=kind, long_retry=False,
+                                dur_ms=round(dur * 1000.0), from_col=from_col,
+                                dog_col=dog_col, escape=escape_move, h57=h57_qual,
+                                sent_no_move=h67_esc,
+                                dog_pos=list(dog) if dog is not None else None)
             return
 
         interval = HOUNDS_OTHER_THROTTLE_S
         if same_grid and same_action and now - self._last_action_at < interval:
+            self._set_exec_diag('skip_throttle', kind=kind)
             return
         if same_grid and same_action:
             self._stuck_count += 1
             if self._stuck_count >= 4:
                 self._stuck_count = 0
-                self._execute_action(action, state)
+                dur = self._execute_action(action, state)
                 self._mark_executed(action, grid, now)
+                self._set_exec_diag('sent', kind=kind, dur_ms=round(dur * 1000.0), escalated=True)
                 return
         else:
             self._stuck_count = 0
 
-        self._execute_action(action, state)
+        dur = self._execute_action(action, state)
         self._mark_executed(action, grid, now)
+        self._record_sent_no_move(state, action, now)
+        self._set_exec_diag('sent', kind=kind, dur_ms=round(dur * 1000.0),
+                            sent_no_move=h67_esc,
+                            dog_pos=list(state.dog_pos) if state.dog_pos else None)
 
     def _mark_executed(self, action: HoundsAction, grid: list[list[int]], now: float) -> None:
         self._last_action_key = action.kind
@@ -768,31 +1118,52 @@ class SoulHoundsOp(BaseArcadeGameOp):
         self._last_cmd_at = now
         self._last_action_grid = [row[:] for row in grid]
 
-    def _execute_action(self, action: HoundsAction, state: HoundsState) -> None:
+    def _execute_action(self, action: HoundsAction, state: HoundsState,
+                        move_dur: float | None = None,
+                        note_brain: bool = True) -> float:
         kind = action.kind
         if state.dog_pos is None:
-            return
-        self.brain.note_action(action)
+            return 0.0
+        if note_brain:
+            self.brain.note_action(action)
         r, c = state.dog_pos
         attack_key = str(getattr(self.config, 'key_attack', 'j') or 'j')
         jump_key = str(getattr(self.config, 'key_jump', 'k') or 'k')
 
         if kind == 'move_left':
-            if self._is_escape_move(action):
-                dur = HOUNDS_MOVE_ESCAPE_RETRY_TAP_S if self._stuck_count >= 1 else HOUNDS_MOVE_ESCAPE_TAP_S
+            if move_dur is not None:
+                dur = float(move_dur)
                 self._tap_dir_async('left', dur, priority=0)
                 self._move_busy_until = time.monotonic() + dur + 0.03
-            else:
-                self._tap_dir_async('left', HOUNDS_MOVE_TAP_S)
-                self._move_busy_until = time.monotonic() + HOUNDS_MOVE_TAP_S + 0.03
-        elif kind == 'move_right':
+                return dur
             if self._is_escape_move(action):
-                dur = HOUNDS_MOVE_ESCAPE_RETRY_TAP_S if self._stuck_count >= 1 else HOUNDS_MOVE_ESCAPE_TAP_S
+                # 0.3.30 H65：护盾内安全横向逃生直接使用 180ms 长按
+                dur = (HOUNDS_MOVE_ESCAPE_RETRY_TAP_S
+                       if (self._stuck_count >= 1 or action.reason == 'dodge_drop_shelter')
+                       else HOUNDS_MOVE_ESCAPE_TAP_S)
+                self._tap_dir_async('left', dur, priority=0)
+                self._move_busy_until = time.monotonic() + dur + 0.03
+                return dur
+            self._tap_dir_async('left', HOUNDS_MOVE_TAP_S)
+            self._move_busy_until = time.monotonic() + HOUNDS_MOVE_TAP_S + 0.03
+            return HOUNDS_MOVE_TAP_S
+        elif kind == 'move_right':
+            if move_dur is not None:
+                dur = float(move_dur)
                 self._tap_dir_async('right', dur, priority=0)
                 self._move_busy_until = time.monotonic() + dur + 0.03
-            else:
-                self._tap_dir_async('right', HOUNDS_MOVE_TAP_S)
-                self._move_busy_until = time.monotonic() + HOUNDS_MOVE_TAP_S + 0.03
+                return dur
+            if self._is_escape_move(action):
+                # 0.3.30 H65：护盾内安全横向逃生直接使用 180ms 长按
+                dur = (HOUNDS_MOVE_ESCAPE_RETRY_TAP_S
+                       if (self._stuck_count >= 1 or action.reason == 'dodge_drop_shelter')
+                       else HOUNDS_MOVE_ESCAPE_TAP_S)
+                self._tap_dir_async('right', dur, priority=0)
+                self._move_busy_until = time.monotonic() + dur + 0.03
+                return dur
+            self._tap_dir_async('right', HOUNDS_MOVE_TAP_S)
+            self._move_busy_until = time.monotonic() + HOUNDS_MOVE_TAP_S + 0.03
+            return HOUNDS_MOVE_TAP_S
         elif kind in ('dig_down', 'dig_left', 'dig_right', 'dig_up'):
             direction, target = {
                 'dig_down': ('down', (r + 1, c)),
@@ -801,10 +1172,13 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 'dig_up': ('up', (r - 1, c)),
             }[kind]
             # 0.3.11 H15：组合键（方向键按住 + 攻击键 J）异步发送，避免 Down 先松开导致 J 作用到旧朝向
+            # 0.3.28 H60：同一非斯巴达目标 3 次无进展后，操作层用一次加长 hold 探针确认是否真不可挖
+            long_probe = bool(action.reason == 'dig_long_probe')
+            hold_s = HOUNDS_DIG_HOLD_LONG_S if long_probe else HOUNDS_DIG_HOLD_S
             dir_key = self.key_map().get(direction)
             combo = getattr(self.driver, 'tap_combo_async', None)
             if callable(combo) and dir_key:
-                combo(dir_key, attack_key, HOUNDS_DIG_HOLD_S)
+                combo(dir_key, attack_key, hold_s)
             else:
                 self._tap_dir_async(direction, HOUNDS_TAP_TIME_S)
                 self.driver.tap_async(attack_key, HOUNDS_TAP_TIME_S)
@@ -812,16 +1186,32 @@ class SoulHoundsOp(BaseArcadeGameOp):
             cell_type = int(HoundCell.HARD)
             if 0 <= tr < state.rows and 0 <= tc < state.cols:
                 cell_type = int(state.grid[tr][tc])
-            self.brain.note_dig_executed(tr, tc, cell_type)
+            self.brain.note_dig_executed(tr, tc, cell_type, long_probe=long_probe)
+            return hold_s
+        elif kind in ('jump_left', 'jump_right'):
+            # 0.3.25 H48：方向 + 跳跃组合键，跳上相邻 1 格高的实体块（含不可挖的 HARD 块）
+            direction = 'left' if kind == 'jump_left' else 'right'
+            dir_key = self.key_map().get(direction)
+            combo = getattr(self.driver, 'tap_combo_async', None)
+            if callable(combo) and dir_key:
+                combo(dir_key, jump_key, HOUNDS_DIG_HOLD_S)
+            else:
+                self._tap_dir_async(direction, HOUNDS_TAP_TIME_S)
+                self.driver.tap_async(jump_key, HOUNDS_TAP_TIME_S)
+            return HOUNDS_DIG_HOLD_S
         elif kind == 'jump':
             self.driver.tap_async(jump_key, HOUNDS_TAP_TIME_S)
+            return HOUNDS_TAP_TIME_S
         elif kind == 'crouch':
             # 激光下蹲：按住方向键下蹲片刻（异步，不阻塞）
             self._tap_dir_async('down', 0.12)
+            return 0.12
         elif kind == 'drop':
             # 下落加速/踏入空格
             self._tap_dir_async('down', 0.03)
+            return 0.03
         # wait：不按键
+        return 0.0
 
     # ------------------------------------------------------------ 终局
     @staticmethod
@@ -868,6 +1258,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
             if val is not None:
                 score = max(score, val)
         save_debug_frame(self.ctx, screen, 'hounds_end')
+        self._dump_ring(now, 'ended_final', force=True)
         log.info('噬魂犬3：识别到结算画面（%s），本局结束；%s', '／'.join(hits)[:60], self._ocr_panel.stat())
         return self.finish(True, 'ended', score=score)
 
@@ -888,6 +1279,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
                         if val is not None:
                             score = max(score, val)
                     save_debug_frame(self.ctx, screen, 'hounds_end')
+                    self._dump_ring(now, 'ended_final', force=True)
                     return self.finish(True, 'ended', score=score)
             except Exception:
                 pass
@@ -898,7 +1290,7 @@ class SoulHoundsOp(BaseArcadeGameOp):
 
 _HOUNDS_CHAR = {
     0: '.', 1: 'R', 2: 'B', 3: 'P', 4: 'W', 5: 'S', 6: 'H', 7: 'O', 8: 'D', 9: '?', 10: 'L', 11: '!',
-    12: 'C', 13: 'I',
+    12: 'C', 13: 'I', 14: 'X',
 }
 
 

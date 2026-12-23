@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import unittest
 
-from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, anchor_lost_expired,
+from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event,
+                                            anchor_lost_expired, anchor_recovery_required,
+                                            brake_reverse_extend_allowed, brake_side_cone_threat,
+                                            m91_reverse_extend_allowed, m92_impact_confirm_reason,
                                             estimate_cone_ttc_from_track, fit_cone_shape, fit_lane_velocity, fit_lane_velocity_adaptive,
                                             fit_rung_approach, fuse_cone_observation, fuse_rung_ttc, hazard_effective_y,
-                                            hazard_ttc, lateral_control_steer, ocr_defer_for_steer, rung_distance,
-                                            rung_ordinal, steer_arrived,
+                                            hazard_lane_rung_distance, hazard_ttc, lane_rung_clearance,
+                                            lateral_control_steer, ocr_defer_for_steer, predicted_sweep_blocked,
+                                            rung_adjacent_safe_lanes, rung_approach_unreliable, rung_ttc_conflict,
+                                            rung_best_item_target, rung_distance,
+                                            rung_lane_threatened, rung_ordinal, simulate_plan_trajectory, steer_arrived,
                                             steer_arrived_predictive, steer_edge_blocked, steer_motion_against,
                                             steer_progress_ready,
                                             steer_release_reason, steer_should_extend, steer_step_target,
@@ -760,6 +766,551 @@ class TestMach25M66ToM70RungRuler(unittest.TestCase):
                                              lane=0.31, target=1.0, steer_dir=1, start_lane=0.0,
                                              extended=False, progress=0.30))
 
+
+class TestMach25M71M75(unittest.TestCase):
+    """0.3.23 M71–M75：目标承诺安全窗、扫掠可达性、制动延长、横格离群稳健、失锚恢复。"""
+
+    def test_m71_old_target_only_kept_when_clear_for_horizon(self) -> None:
+        near = Hazard(-1.0, 0.72, ttc=0.80)
+        far = Hazard(-1.0, 0.55, ttc=1.40)
+        self.assertFalse(Mach25Brain.target_lane_clear_horizon(-1.0, [near], 0.35, horizon=1.0))
+        self.assertTrue(Mach25Brain.target_lane_clear_horizon(-1.0, [far], 0.35, horizon=1.0))
+        self.assertTrue(Mach25Brain.target_lane_clear_horizon(0.0, [near], 0.35, horizon=1.0))
+
+    def test_m71_plan_does_not_keep_prev_target_with_cone_within_horizon(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=-1.0, lane_vel=0.0, lane_count=5, target_lane=-1.0,
+                         hazards=[Hazard(-1.0, 0.72, ttc=0.80)])
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertNotEqual(act.steer, 0)
+        self.assertNotEqual(act.target_lane, -1.0)
+
+    def test_m72_sweep_rejects_lane_that_is_hit_within_ttc_jitter_window(self) -> None:
+        # 车高速右移，锥在 t_hit=0.25s 单点看似擦边，但 +0.08s 扫掠窗内轨迹进入锥走廊
+        b = Mach25Brain('high_score', m3_enabled=True)
+        lane0, vel0 = 0.0, 6.0
+        xs = simulate_plan_trajectory(lane0, vel0, 2.0, 1.4, 0.05)
+        def x_at(t: float) -> float:
+            f = max(0.0, min(1.4, t)) / 0.05
+            i = max(0, min(len(xs) - 2, int(f)))
+            return xs[i] * (1 - (f - i)) + xs[i + 1] * (f - i)
+        x_hit = x_at(0.25)
+        # 让 t_hit 单点余量略大于 0（不被撞），但 t+0.08 时轨迹横移进入锥走廊（锥在右前方）
+        hazard_lane = x_hit + 0.95 + 0.05
+        self.assertGreaterEqual(abs(x_at(0.25) - hazard_lane) - 0.95, 0.0)
+        self.assertLess(abs(x_at(0.33) - hazard_lane) - 0.95, 0.0)
+        hz = Hazard(hazard_lane, 0.70, ttc=0.25)
+        st = Mach25State(lane=lane0, lane_vel=vel0, lane_count=5, target_lane=2.0, hazards=[hz])
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        # 安全候选存在（左/中），扫掠判撞的右目标不应是唯一选择
+        self.assertNotEqual(act.target_lane, 2.0)
+
+    def test_m73_brake_reverse_slide_extends_until_speed_killed(self) -> None:
+        # brake 且反向速度 8.5 道/s：延长
+        self.assertTrue(brake_reverse_extend_allowed(
+            -0.05, -8.5, 0.47, 1, 0.30, 0.24, is_brake=True, near_guard=False))
+        # 到达延长上限（0.24+0.26=0.50s）不再延长
+        self.assertFalse(brake_reverse_extend_allowed(
+            -0.05, -8.5, 0.47, 1, 0.51, 0.24, is_brake=True, near_guard=False))
+        # 非 brake/近锥保护普通转向仍按 M46 不延长
+        self.assertFalse(brake_reverse_extend_allowed(
+            -0.05, -8.5, 0.47, 1, 0.30, 0.24, is_brake=False, near_guard=False))
+
+    def test_m74_fit_rung_approach_tolerates_single_spike_outlier(self) -> None:
+        hist = [(0.00, 10.66), (0.10, 13.57), (0.20, 6.95), (0.30, 5.26), (0.40, 5.51)]
+        ttc, rate = fit_rung_approach(hist)
+        self.assertGreater(ttc, 0.10)
+        self.assertLess(ttc, 0.60)
+        self.assertGreater(rate, 5.0)
+
+    def test_m75_short_anchor_loss_requires_two_frames_long_requires_three(self) -> None:
+        self.assertEqual(anchor_recovery_required(None, 100.0, 0.12, 3, 2), 0)
+        self.assertEqual(anchor_recovery_required(99.95, 100.0, 0.12, 3, 2), 2)
+        self.assertEqual(anchor_recovery_required(99.84, 100.0, 0.12, 3, 2), 3)
+
+
+class TestMach25M76M80(unittest.TestCase):
+    """0.3.24 M76–M80：横格优先避让 + 目标锁 + 失锚保命。"""
+
+    def test_m76_continuous_lane_catches_cone_rounded_lane_would_miss(self) -> None:
+        # 15:25 局实录：车 lane=-1.21，锥 lane=-2.01 (差 0.80 < 0.95)，横格距离 4
+        hz = [Hazard(lane=-2.01, y=0.70, rung_dist=4.0)]
+        self.assertTrue(rung_lane_threatened(-1.21, hz))
+        self.assertFalse(rung_lane_threatened(0.2, hz))
+
+    def test_m76_invalid_rung_falls_back_to_y_and_ttc(self) -> None:
+        h_near = Hazard(lane=0.0, y=0.70, rung_dist=0.0)
+        h_far = Hazard(lane=0.0, y=0.35, rung_dist=0.0)
+        self.assertTrue(rung_lane_threatened(0.0, [h_near], rung_ok=False))
+        self.assertFalse(rung_lane_threatened(0.0, [h_far], rung_ok=False))
+        # TTC 兜底：y 未到 0.68 但 ttc≤0.45 也视为近锥
+        h_ttc = Hazard(lane=0.0, y=0.55, ttc=0.30, rung_dist=0.0)
+        self.assertLessEqual(lane_rung_clearance(0.0, [h_ttc], rung_ok=False), 5.0)
+        # 横格低置信同样回退
+        self.assertTrue(hazard_lane_rung_distance(Hazard(0.0, 0.5, rung_dist=1.0),
+                                                   rung_ok=True, rung_conf=0.20) == 4.0
+                        or hazard_lane_rung_distance(Hazard(0.0, 0.5, rung_dist=1.0),
+                                                     rung_ok=True, rung_conf=0.20) is None)
+
+    def test_m76_ignores_passed_cone_when_falling_back(self) -> None:
+        # y > car_y+0.08 已越过车头，横格无效兜底也不该把身后锥当威胁
+        passed = Hazard(lane=0.0, y=0.98, rung_dist=0.0)
+        self.assertFalse(rung_lane_threatened(0.0, [passed], rung_ok=False))
+
+    def test_m77_dodge_prefers_center_over_edge_and_never_enters_cone_lane(self) -> None:
+        # 车 -1.21，左邻 -2 道 4 横格有锥、右邻 0 道安全 → 必须向右
+        hz = [Hazard(-2.0, 0.72, rung_dist=4.0)]
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=-1.21, hazards=hz, lane_count=5, rung_ok=True, rung_conf=0.9)
+        act = b.rung_priority_action(st, now=10.0)
+        self.assertEqual((act.steer, act.reason, act.target_lane), (1, 'rung_dodge', 0.0))
+        # 两侧都安全时选最近、不贴边（车 -1.21 当前道被 -1.5 的锥威胁：-2 道 vs 0 道，
+        # 距离+贴边罚分后偏好 0 道中心）
+        act2 = Mach25Brain('high_score', m3_enabled=True).rung_priority_action(
+            Mach25State(lane=-1.21, hazards=[Hazard(-1.5, 0.72, rung_dist=4.0)],
+                        lane_count=5), now=10.0)
+        self.assertEqual((act2.reason, act2.target_lane), ('rung_dodge', 0.0))
+
+    def test_m77_both_adjacent_blocked_brakes_in_current_lane_no_hard_steer(self) -> None:
+        hz = [Hazard(0.0, 0.74, rung_dist=4.0),       # 当前道近锥
+              Hazard(-2.0, 0.72, rung_dist=4.0),      # 左邻锥
+              Hazard(2.0, 0.72, rung_dist=4.0)]       # 右邻锥（车 -? 用 -1 道时右邻 0 被当前锥覆盖）
+        # 车 0 道：左邻 -1、右邻 +1 均放锥
+        hz2 = [Hazard(0.0, 0.74, rung_dist=4.0),
+               Hazard(-1.0, 0.72, rung_dist=4.0),
+               Hazard(1.0, 0.72, rung_dist=4.0)]
+        act = Mach25Brain('high_score', m3_enabled=True).rung_priority_action(
+            Mach25State(lane=0.0, hazards=hz2, lane_count=5), now=10.0)
+        self.assertNotEqual(act.reason, 'rung_dodge')
+        self.assertTrue(act.reason.startswith('rung_no_safe'))
+
+    def test_m77_items_only_eaten_when_lane_and_target_safe(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 当前道安全，邻道道具车道 8 横格处有锥（>7? 8>7 安全）→ 可吃；改为 6 横格 → 不吃
+        safe_hz = [Hazard(1.0, 0.70, rung_dist=8.0)]
+        item = TrackItem(kind='clock', lane=1.0, y=0.55, rung_dist=6.0)
+        act = b.rung_priority_action(Mach25State(lane=0.0, hazards=safe_hz, items=[item],
+                                                 lane_count=5), now=20.0)
+        self.assertEqual((act.reason, act.target_lane), ('rung_item', 1.0))
+        blocked_hz = [Hazard(1.0, 0.72, rung_dist=6.0)]
+        b2 = Mach25Brain('high_score', m3_enabled=True)
+        act2 = b2.rung_priority_action(Mach25State(lane=0.0, hazards=blocked_hz, items=[item],
+                                                   lane_count=5), now=20.0)
+        self.assertNotEqual(act2.reason, 'rung_item')
+        # 当前道本身 6 横格有锥（未到 5 触发线）→ 优先提前避让，不吃道具
+        cur_hz = [Hazard(0.0, 0.72, rung_dist=6.0)]
+        b3 = Mach25Brain('high_score', m3_enabled=True)
+        act3 = b3.rung_priority_action(Mach25State(lane=0.0, hazards=cur_hz, items=[item],
+                                                   lane_count=5), now=20.0)
+        self.assertEqual(act3.reason, 'rung_preempt')
+        self.assertNotEqual(act3.target_lane, 1.0)
+
+    def test_m78_target_lock_prevents_low_advantage_flip_but_allows_danger_flip(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 第 1 帧：0 道当前锥 4 格；左 -1 道 4 格有锥（封死）；右 +1 道 10 格安全 → 选 +1
+        st1 = Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.74, rung_dist=4.0),
+                                             Hazard(-1.0, 0.72, rung_dist=4.0),
+                                             Hazard(1.0, 0.6, rung_dist=10.0)], lane_count=5)
+        act1 = b.rung_priority_action(st1, now=1.0)
+        self.assertEqual(act1.target_lane, 1.0)
+        self.assertEqual(act1.reason, 'rung_dodge')
+        # 第 2 帧：左 -1 道也变安全（10 格），与右 +1 道余量相同；评分会偏好 -1，
+        # 但旧目标 +1 仍安全（10>3.5）且新余量优势 0<2.5 → 锁存不翻，继续 +1
+        st2 = Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.74, rung_dist=4.0),
+                                             Hazard(-1.0, 0.6, rung_dist=10.0),
+                                             Hazard(1.0, 0.6, rung_dist=10.0)], lane_count=5)
+        act2 = b.rung_priority_action(st2, now=1.1)
+        self.assertEqual(act2.target_lane, 1.0)
+        self.assertTrue(act2.reason.endswith('_lock'))
+        # 第 3 帧：旧目标 +1 道进入 3.5 横格危险区 → 允许翻到 -1 道
+        st3 = Mach25State(lane=0.0, hazards=[Hazard(0.0, 0.74, rung_dist=4.0),
+                                             Hazard(-1.0, 0.6, rung_dist=10.0),
+                                             Hazard(1.0, 0.75, rung_dist=3.0)], lane_count=5)
+        act3 = b.rung_priority_action(st3, now=1.2)
+        self.assertEqual(act3.target_lane, -1.0)
+        self.assertFalse(act3.reason.endswith('_lock'))
+
+
+class TestMach25M81ToM85(unittest.TestCase):
+    """0.3.25 M81–M85：远锥 clamp 不回落兜底、地平线噪声门槛、最不坏邻道、惯性评分、失锚收紧。"""
+
+    def test_m81_far_rung_clamped_and_never_falls_back_to_y_ttc(self) -> None:
+        # 15:52 局：y=0.534/ttc=0.30 的 13.42 格远锥，旧版清 0 后被兜底误判 4 格近锥
+        h_far = Hazard(0.0, 0.534, h=0.03, ttc=0.30, y_est=0.534,
+                       rung_dist=12.0, rung_valid=True, rung_far=True)
+        self.assertEqual(hazard_lane_rung_distance(h_far, rung_ok=True, rung_conf=0.8), 12.0)
+        self.assertFalse(rung_lane_threatened(0.0, [h_far], rung_ok=True, rung_conf=0.8))
+        # 已由横格尺评估但 dist=0（车已越过）→ None，不回落 y/TTC 兜底
+        h_passed = Hazard(0.0, 0.534, ttc=0.30, y_est=0.534, rung_dist=0.0, rung_valid=True)
+        self.assertIsNone(hazard_lane_rung_distance(h_passed, rung_ok=True, rung_conf=0.8))
+
+    def test_m81_far_adjacent_lane_is_safe_not_blocked(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.0, lane_count=5, rung_ok=True, rung_conf=0.8, hazards=[
+            Hazard(0.0, 0.74, h=0.12, rung_dist=4.0, rung_valid=True),
+            Hazard(-1.0, 0.72, h=0.10, rung_dist=4.0, rung_valid=True),
+            Hazard(1.0, 0.50, h=0.03, ttc=0.30, rung_dist=12.0, rung_valid=True, rung_far=True),
+        ])
+        act = b.rung_priority_action(st, now=1.0)
+        self.assertEqual((act.reason, act.target_lane), ('rung_dodge', 1.0))
+
+    def test_m82_horizon_noise_no_longer_reverses_ttc_to_near(self) -> None:
+        # 横格尺无效才走兜底：地平线小噪点（y低、h小）即使 TTC<=0.45 也按未知远
+        h_noise = Hazard(1.0, 0.50, h=0.03, ttc=0.30, y_est=0.50)
+        self.assertIsNone(hazard_lane_rung_distance(h_noise, rung_ok=False, rung_conf=0.0))
+        h_mid_ok = Hazard(1.0, 0.55, h=0.08, ttc=0.30, y_est=0.55)
+        self.assertEqual(hazard_lane_rung_distance(h_mid_ok, rung_ok=False, rung_conf=0.0), 4.0)
+        h_mid_small = Hazard(1.0, 0.55, h=0.04, ttc=0.30, y_est=0.55)
+        self.assertIsNone(hazard_lane_rung_distance(h_mid_small, rung_ok=False, rung_conf=0.0))
+        h_near_small = Hazard(1.0, 0.62, h=0.02, ttc=0.30, y_est=0.62)
+        self.assertIsNone(hazard_lane_rung_distance(h_near_small, rung_ok=False, rung_conf=0.0))
+        h_near_ok = Hazard(1.0, 0.62, h=0.04, ttc=0.30, y_est=0.62)
+        self.assertEqual(hazard_lane_rung_distance(h_near_ok, rung_ok=False, rung_conf=0.0), 4.0)
+        # 旧调用方 h=0（未提供尺寸）：默认仍按 y≥0.68 判近锥，保持历史兼容
+        h_legacy = Hazard(1.0, 0.72, h=0.0, ttc=2.0)
+        self.assertEqual(hazard_lane_rung_distance(h_legacy, rung_ok=False, rung_conf=0.0), 4.0)
+
+    def test_m83_least_bad_adjacent_lane_and_tie_keeps_current(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        # 当前 0 道 4 格；左 -1 3 格；右 +1 5.5 格（都不安全）→ 选余量最大的 +1
+        st = Mach25State(lane=0.0, lane_count=5, rung_ok=True, rung_conf=0.9, hazards=[
+            Hazard(0.0, 0.74, rung_dist=4.0), Hazard(-1.0, 0.72, rung_dist=3.0),
+            Hazard(1.0, 0.70, rung_dist=5.5)])
+        act = b.rung_priority_action(st, now=1.0)
+        self.assertEqual((act.target_lane, act.reason), (1.0, 'rung_no_safe_least_bad'))
+        # 左右都不比当前好 → 保持当前道
+        b2 = Mach25Brain('high_score', m3_enabled=True)
+        st2 = Mach25State(lane=0.0, lane_count=5, rung_ok=True, rung_conf=0.9, hazards=[
+            Hazard(0.0, 0.74, rung_dist=4.0), Hazard(-1.0, 0.72, rung_dist=4.0),
+            Hazard(1.0, 0.72, rung_dist=4.0)])
+        act2 = b2.rung_priority_action(st2, now=1.0)
+        self.assertEqual((act2.target_lane, act2.reason), (0.0, 'rung_no_safe_keep'))
+        self.assertEqual(act2.steer, 0)
+
+    def test_m84_inertia_predicts_candidate_and_blocks_reverse_flip(self) -> None:
+        # 惯性预测：车在 0 道且向右 3 道/秒，左右都安全时优先顺惯性右侧 +1（静止时并列取 -1）
+        hz = [Hazard(0.0, 0.74, rung_dist=3.0)]
+        st_v = Mach25State(lane=0.0, lane_count=5, lane_vel=3.0, rung_ok=True, rung_conf=0.9, hazards=hz)
+        act_v = Mach25Brain('high_score', m3_enabled=True).rung_priority_action(st_v, now=1.0)
+        self.assertEqual((act_v.reason, act_v.target_lane), ('rung_dodge', 1.0))
+        st0 = Mach25State(lane=0.0, lane_count=5, lane_vel=0.0, rung_ok=True, rung_conf=0.9, hazards=hz)
+        act0 = Mach25Brain('high_score', m3_enabled=True).rung_priority_action(st0, now=1.0)
+        self.assertEqual((act0.reason, act0.target_lane), ('rung_dodge', -1.0))
+        # 反向翻转锁：旧目标 +1 余量 8 格仍安全（>3.5），即使 -1 余量多 4 格也不允许反向翻转
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st1 = Mach25State(lane=0.0, lane_count=5, rung_ok=True, rung_conf=0.9, hazards=[
+            Hazard(0.0, 0.74, rung_dist=3.0), Hazard(-1.0, 0.72, rung_dist=4.0),
+            Hazard(1.0, 0.65, rung_dist=8.0)])
+        first = b.rung_priority_action(st1, now=1.0)
+        self.assertEqual((first.reason, first.target_lane), ('rung_dodge', 1.0))
+        st2 = Mach25State(lane=0.0, lane_count=5, rung_ok=True, rung_conf=0.9, hazards=[
+            Hazard(0.0, 0.74, rung_dist=3.0), Hazard(-1.0, 0.60, rung_dist=12.0),
+            Hazard(1.0, 0.65, rung_dist=8.0)])
+        second = b.rung_priority_action(st2, now=1.1)
+        self.assertEqual(second.target_lane, 1.0)
+        self.assertTrue(second.reason.endswith('_lock'))
+
+    def test_m85_short_blind_dodge_requires_120ms_and_real_rung_only(self) -> None:
+        from arcade_ace.games.mach25_brain import (Mach25State, filter_real_rung_hazards,
+                                                   short_blind_dodge_action, short_blind_dodge_window_ok)
+        # 120~350ms 才允许；M75 重捕获待确认期（streak>0）禁止
+        self.assertFalse(short_blind_dodge_window_ok(50.0, 0))
+        self.assertTrue(short_blind_dodge_window_ok(150.0, 0))
+        self.assertFalse(short_blind_dodge_window_ok(150.0, 1))
+        self.assertFalse(short_blind_dodge_window_ok(400.0, 0))
+        # 只保留真正由横格尺量过的锥；y/TTC 兜底近锥（rung_valid=False、无 rung_dist）剔除
+        h_fb = Hazard(0.0, 0.74, h=0.1, ttc=0.3, y_est=0.74)
+        h_real = Hazard(0.0, 0.74, rung_dist=4.0, rung_valid=True)
+        self.assertEqual(filter_real_rung_hazards([h_fb]), [])
+        self.assertEqual(filter_real_rung_hazards([h_fb, h_real]), [h_real])
+        brain = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.0, lane_count=5, lane_vel=0.0)
+        # 只有兜底假近锥 → 不避让
+        self.assertIsNone(short_blind_dodge_action(brain, st, [h_fb], True, 0.9, now=1.0))
+        # 横格尺无效/低置信 → 不避让
+        self.assertIsNone(short_blind_dodge_action(brain, st, [h_real], False, 0.9, now=1.0))
+        self.assertIsNone(short_blind_dodge_action(brain, st, [h_real], True, 0.30, now=1.0))
+        # 真实横格 4 格近锥 → 按最后有效车道避让（0 道遇锥，两侧安全，静止并列取 -1）
+        act = short_blind_dodge_action(brain, st, [h_real], True, 0.9, now=1.0)
+        self.assertIsNotNone(act)
+        self.assertEqual(act.steer, -1)
+        self.assertTrue(act.reason.startswith('rung_dodge'))
+
+
+class TestMach25M86ToM88(unittest.TestCase):
+    """0.3.26 M86–M88：横格越近越远交叉校验、目标道未来占用、兜底门槛细分。"""
+
+    def test_m86_rung_ttc_conflict_far_rung_to_near_four(self) -> None:
+        # 本轮撞前实证：左锥 lane=-1.16、y=0.577、h=0.052、ttc=0.40、横格 8.68（valid）
+        hz = Hazard(lane=-1.16, y=0.577, h=0.052, ttc=0.40, rung_dist=8.68, rung_valid=True)
+        self.assertTrue(rung_ttc_conflict(hz))
+        self.assertAlmostEqual(hazard_lane_rung_distance(hz, 0.35, 0.86, True, 0.9), 4.0)
+
+    def test_m81_true_far_cone_not_killed(self) -> None:
+        # M81 不回归：真正远锥（y<0.55、小尺寸）横格 far 仍按 12，不被交叉校验误杀
+        hz = Hazard(lane=0.0, y=0.534, h=0.03, ttc=0.30, rung_dist=12.0,
+                    rung_valid=True, rung_far=True)
+        self.assertFalse(rung_ttc_conflict(hz))
+        self.assertAlmostEqual(hazard_lane_rung_distance(hz, 0.35, 0.86, True, 0.9), 12.0)
+
+    def test_m86_rung_non_monotonic_flagged(self) -> None:
+        self.assertTrue(rung_approach_unreliable(10.02, 11.87, 0.601, 0.620))
+        self.assertFalse(rung_approach_unreliable(11.87, 12.0, 0.620, 0.656))
+        self.assertFalse(rung_approach_unreliable(8.68, 10.02, 0.580, 0.601))
+        self.assertFalse(rung_approach_unreliable(8.68, 6.0, 0.55, 0.60))
+
+    def test_m87_sweep_prediction_blocks_sliding_into_cone(self) -> None:
+        hz = Hazard(lane=-1.16, y=0.577, h=0.052, ttc=0.40, rung_dist=8.68, rung_valid=True)
+        self.assertTrue(predicted_sweep_blocked(-0.1, -2.62, -1.0, [hz], 0.35, 0.86, True, 0.9))
+        self.assertFalse(predicted_sweep_blocked(-0.1, 2.62, 1.0, [hz], 0.35, 0.86, True, 0.9))
+        self.assertFalse(predicted_sweep_blocked(-0.1, 0.0, -1.0, [hz], 0.35, 0.86, True, 0.9))
+        safe = rung_adjacent_safe_lanes(-0.1, 5, [hz], 0.35, 0.86, True, 0.9,
+                                        lane_vel=-2.62)
+        self.assertNotIn(-1, safe)
+
+    def test_m88_fallback_gate_accepts_real_near_cone(self) -> None:
+        # 横格尺无效时：0.56~0.60 的真实锥样本 h≈0.052 应判近锥 4 格；0.50~0.56 h=0.04 仍挡噪
+        real = Hazard(lane=0.0, y=0.577, h=0.052, ttc=0.40)
+        self.assertAlmostEqual(hazard_lane_rung_distance(real, 0.35, 0.86, False, 0.0), 4.0)
+        noisy = Hazard(lane=0.0, y=0.55, h=0.04, ttc=0.30)
+        self.assertIsNone(hazard_lane_rung_distance(noisy, 0.35, 0.86, False, 0.0))
+
+
+class TestMach25M89ToM92(unittest.TestCase):
+    """0.3.27 M89–M92：小尺寸同车道近锥、禁朝锥侧刹车+密集提交、近锥反打延长、撞击诊断收紧。"""
+
+    def test_m89_same_lane_small_near_cone_conflict_and_guards(self) -> None:
+        h = Hazard(lane=1.04, y=0.493, h=0.031, ttc=0.59,
+                   rung_dist=12.0, rung_valid=True, rung_far=True)
+        self.assertTrue(rung_ttc_conflict(h, 0.35, 0.86, car_lane=1.04))
+        self.assertAlmostEqual(
+            hazard_lane_rung_distance(h, 0.35, 0.86, True, 0.9, car_lane=1.04), 4.0)
+        # 非同一车道（横向差 >0.95）不触发 M89，仍按远锥 12
+        self.assertFalse(rung_ttc_conflict(h, 0.35, 0.86, car_lane=2.5))
+        # M81 历史远锥 ttc≈0.30 位于下限保护内，不误杀
+        h_m81 = Hazard(lane=0.0, y=0.534, h=0.03, ttc=0.30,
+                       rung_dist=12.0, rung_valid=True, rung_far=True)
+        self.assertFalse(rung_ttc_conflict(h_m81, 0.35, 0.86, car_lane=0.0))
+
+    def test_m90_brake_side_cone_threat_side_and_same_lane(self) -> None:
+        left_cone = Hazard(lane=0.35, y=0.559, h=0.049, ttc=0.48)
+        self.assertTrue(brake_side_cone_threat(0.74, -1, [left_cone], 0.35, 0.86))
+        self.assertFalse(brake_side_cone_threat(0.74, 1, [left_cone], 0.35, 0.86))
+        # 同车道锥左右刹车都算
+        same = Hazard(lane=0.74, y=0.56, h=0.05, ttc=0.5)
+        self.assertTrue(brake_side_cone_threat(0.74, -1, [same], 0.35, 0.86))
+        self.assertTrue(brake_side_cone_threat(0.74, 1, [same], 0.35, 0.86))
+        # 已越过车头的锥不算
+        passed = Hazard(lane=0.74, y=0.97, h=0.12, ttc=0.2)
+        self.assertFalse(brake_side_cone_threat(0.74, -1, [passed], 0.35, 0.86))
+
+    def test_m90_dense_commit_holds_side_and_releases_on_emergency(self) -> None:
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.0, lane_count=5, rung_ok=True, rung_conf=0.9, hazards=[
+            Hazard(0.0, 0.74, rung_dist=4.0),
+            Hazard(-1.0, 0.72, rung_dist=5.5),
+            Hazard(1.0, 0.70, rung_dist=3.0),
+        ])
+        # 已向右密集提交 0.35s；目标锁过期后，新候选翻到左 -1 → M90 应守住原侧 +1
+        b._rung_target = 1.0
+        b._rung_target_until = 100.05
+        b._rung_dense_side = 1
+        b._rung_dense_until = 100.40
+        act = b.rung_priority_action(st, now=100.1)
+        self.assertEqual(act.target_lane, 1.0)
+        self.assertTrue(act.reason.endswith('_dense_commit'))
+        # 新侧被 M87 扫掠判死且该侧有 TTC<0.30 秒锥 → 允许提前翻边
+        st_em = Mach25State(lane=0.0, lane_vel=-2.0, lane_count=5, rung_ok=True, rung_conf=0.9, hazards=[
+            Hazard(0.0, 0.74, rung_dist=4.0),
+            Hazard(-1.0, 0.72, rung_dist=5.5, ttc=0.25),
+            Hazard(1.0, 0.70, rung_dist=3.0),
+        ])
+        self.assertTrue(b._dense_flip_emergency(
+            0.0, -2.0, -1.0, st_em.hazards, 0.35, 0.86, True, 0.9))
+
+    def test_m91_reverse_extend_only_for_near_guard_brake_below_progress(self) -> None:
+        # 实局：右按 0.39s，车道 .81→.75（位移 -0.06 < 0.30），反向残留速度 -0.42 < 0.8 → 延长
+        self.assertTrue(m91_reverse_extend_allowed(
+            0.75, -0.42, 0.81, 1, 0.39, 0.27, is_near_guard=True, is_brake=False))
+        self.assertTrue(m91_reverse_extend_allowed(
+            0.75, -0.42, 0.81, 1, 0.39, 0.27, is_near_guard=False, is_brake=True))
+        # 普通转向不延长（M46 不回退）
+        self.assertFalse(m91_reverse_extend_allowed(
+            0.75, -0.42, 0.81, 1, 0.39, 0.27, is_near_guard=False, is_brake=False))
+        # 已达到 0.30 道位移或超过 max_s+0.26 上限 → 不再延长
+        self.assertFalse(m91_reverse_extend_allowed(
+            1.12, -0.42, 0.81, 1, 0.39, 0.27, is_near_guard=True))
+        self.assertFalse(m91_reverse_extend_allowed(
+            0.75, -0.42, 0.81, 1, 0.54, 0.27, is_near_guard=True))
+        # 已向按方向推进 0.14 道且速度也朝按方向 → 不是反向滑行，不再延长
+        self.assertFalse(m91_reverse_extend_allowed(
+            0.95, 0.60, 0.81, 1, 0.39, 0.27, is_near_guard=True))
+
+    def test_m92_impact_confirm_requires_followup_evidence_within_window(self) -> None:
+        p = {'since': 10.0, 'until': 10.35, 'car_x': 0.50, 'speed': 300,
+             'prev_lane': 0.76, 'new_lane': 1.04}
+        # 仅单帧跳变、后续车锚正常且 x/速度无异常 → 不确认
+        self.assertEqual(m92_impact_confirm_reason(p, True, 0.53, 298, 10.05), '')
+        # 车锚丢失 → 确认
+        self.assertEqual(m92_impact_confirm_reason(p, False, 0.50, 300, 10.10), '车锚丢失')
+        # 车锚 x 冻结 → 确认
+        self.assertEqual(m92_impact_confirm_reason(p, True, 0.501, 300, 10.12), '车锚x冻结')
+        # 速度骤降 ≥40km/h → 确认
+        self.assertIn('速度骤降', m92_impact_confirm_reason(p, True, 0.55, 250, 10.15))
+        # 超出 0.35s 窗口 → 不确认
+        self.assertEqual(m92_impact_confirm_reason(p, False, 0.50, 200, 10.40), '')
+
+
+class TestMach25M93ToM97(unittest.TestCase):
+    """0.3.28 M93–M97：加速段预测/动态边界/最小清锥/压边优先/近锥紧急/压边诊断。"""
+
+    def test_m93_accel_phase_and_tau(self) -> None:
+        from arcade_ace.games.mach25_brain import m93_acceleration_phase, m93_control_coast_tau, m93_accel_hold_cap
+        self.assertTrue(m93_acceleration_phase(398, [398]))
+        self.assertTrue(m93_acceleration_phase(360, [300, 360]))
+        self.assertTrue(m93_acceleration_phase(300, [240, 300]))       # 1s 内抬升 ≥40
+        self.assertFalse(m93_acceleration_phase(300, [295, 300]))
+        self.assertFalse(m93_acceleration_phase(249, [249]))
+        self.assertAlmostEqual(m93_control_coast_tau(True, False), 0.12)
+        self.assertAlmostEqual(m93_control_coast_tau(False, True), 0.04)
+        self.assertAlmostEqual(m93_control_coast_tau(2, 2), 0.12)
+        self.assertAlmostEqual(m93_control_coast_tau(False, False), 0.34)
+        h, m = m93_accel_hold_cap(0.40, 0.70, True)
+        self.assertAlmostEqual(h, 0.22)
+        self.assertAlmostEqual(m, 0.22)
+        h2, m2 = m93_accel_hold_cap(0.10, 0.70, False)
+        self.assertAlmostEqual(h2, 0.10)
+        self.assertAlmostEqual(m2, 0.70)
+
+    def test_m94_dynamic_bounds_and_compact_target(self) -> None:
+        from arcade_ace.games.mach25_brain import (m94_dynamic_safe_bounds, m94_compact_dodge_target,
+                                                    m94_update_edge_bound)
+        self.assertEqual(m94_dynamic_safe_bounds(-2.05, 2.05, None, None), (-2.05, 2.05))
+        lo, hi = m94_dynamic_safe_bounds(-2.05, 2.05, None, 1.56)
+        self.assertAlmostEqual(hi, 1.41)
+        self.assertAlmostEqual(lo, -2.05)
+        lo2, hi2 = m94_dynamic_safe_bounds(-2.05, 2.05, -1.40, 1.56)
+        self.assertAlmostEqual(lo2, -1.25)
+        self.assertAlmostEqual(hi2, 1.41)
+        lo3, hi3 = m94_update_edge_bound(1, 1.56, -2.05, 2.05, None, None)
+        self.assertAlmostEqual(hi3, 1.56)
+        lo4, hi4 = m94_update_edge_bound(-1, -1.40, -2.05, 2.05, None, None)
+        self.assertAlmostEqual(lo4, -1.40)
+        # 12-22 18:02 局：车 0.91、最右锥 +0.60、原目标 2.0 → 收紧到 1.35，而不是冲到右边缘
+        tgt = m94_compact_dodge_target(0.91, 2.0, [Hazard(0.6, 0.48), Hazard(-0.1, 0.51)], -2.05, 2.05)
+        self.assertAlmostEqual(tgt, 1.35)
+        # 动态边界 1.41 夹紧
+        tgt2 = m94_compact_dodge_target(0.91, 2.0, [Hazard(1.2, 0.48)], -2.05, 1.41)
+        self.assertAlmostEqual(tgt2, 1.41)
+        # 无锥保持原目标（仅夹边界）
+        self.assertAlmostEqual(m94_compact_dodge_target(0.91, 1.0, [], -2.05, 2.05), 1.0)
+
+    def test_m96_near_cone_escape_and_min_progress(self) -> None:
+        from arcade_ace.games.mach25_brain import m96_near_cone_escape_target
+        # 18:02 局 28.375：车 -0.94，锥 -0.70 y=.73 → 左让到 -1.45，至少 0.55 道
+        got = m96_near_cone_escape_target(-0.94, [Hazard(-0.7, 0.73)], -2.05, 2.05)
+        self.assertIsNotNone(got)
+        d, tgt, y = got
+        self.assertEqual(d, -1)
+        self.assertAlmostEqual(tgt, -1.45)
+        self.assertAlmostEqual(y, 0.73)
+        # 0.3.29 M99：左边界被压死且车在锥左侧 → 不反穿锥中线，返回 None（交给旧 M76/M83 规划）
+        self.assertIsNone(m96_near_cone_escape_target(-0.94, [Hazard(-0.7, 0.73)], -1.0, 2.05))
+        # 车几乎压在锥中线（差 <0.15）才按左右边界余量选侧：右侧余地大 → 右
+        got2b = m96_near_cone_escape_target(-0.75, [Hazard(-0.7, 0.73)], -1.0, 2.05)
+        self.assertIsNotNone(got2b)
+        self.assertEqual(got2b[0], 1)
+        # 车已在锥右侧（1.58 vs 锥 1.32）→ 只允许往右清锥，绝不被选成左
+        got_r = m96_near_cone_escape_target(1.58, [Hazard(1.32, 0.79)], -2.05, 2.20)
+        self.assertIsNotNone(got_r)
+        self.assertEqual(got_r[0], 1)
+        self.assertAlmostEqual(got_r[1], 2.07)
+        # 右侧被动态边界压死清不开 → None（不再用 x+clear 兜底硬凑）
+        self.assertIsNone(m96_near_cone_escape_target(1.58, [Hazard(1.32, 0.79)], -2.05, 1.41))
+        self.assertIsNone(m96_near_cone_escape_target(1.58, [Hazard(1.32, 0.79)], -2.05, 2.05))
+        # 锥还远（y<0.65）不触发
+        self.assertIsNone(m96_near_cone_escape_target(-0.94, [Hazard(-0.7, 0.50)], -2.05, 2.05))
+        # M96 最小真实位移 0.55：只让出 0.11 道不能按到位松手
+        self.assertFalse(steer_progress_ready(-1.05, -0.94, -2.0, -1, 0.12, min_progress=0.55))
+        self.assertTrue(steer_progress_ready(-1.50, -0.94, -2.0, -1, 0.12, min_progress=0.55))
+
+    def test_m97_impact_kind_distinguishes_edge_freeze(self) -> None:
+        from arcade_ace.games.mach25_brain import m97_impact_kind
+        self.assertEqual(m97_impact_kind('车锚x冻结', 1.56, -2.05, 1.41), 'anchor_freeze_edge')
+        self.assertEqual(m97_impact_kind('车锚x冻结', 1.64, -2.05, 2.05), 'anchor_freeze_edge')
+        self.assertEqual(m97_impact_kind('车锚x冻结', -1.30, -1.25, 2.05), 'anchor_freeze_edge')
+        self.assertEqual(m97_impact_kind('车锚x冻结', 0.10, -2.05, 2.05), 'impact_cone')
+        self.assertEqual(m97_impact_kind('车锚丢失', 1.56, -2.05, 1.41), 'impact_cone')
+        self.assertEqual(m97_impact_kind('速度骤降40', 1.56, -2.05, 1.41), 'impact_cone')
+        self.assertEqual(m97_impact_kind('', 1.56, -2.05, 1.41), '')
+
+    def test_m99_progress_ready_requires_real_min_move_at_tolerance(self) -> None:
+        # 起始不在容差内，仅靠容差提前放行不算数：0.22s/+0.22 道 < min_progress 0.55 必须继续按住
+        self.assertFalse(steer_progress_ready(-0.72, -0.94, -1.0, -1, 0.22, min_progress=0.55))
+        self.assertTrue(steer_progress_ready(-1.45, -0.94, -1.0, -1, 0.22, min_progress=0.55))
+        # 起始已在容差内（近距离微调）仍允许提前放行
+        self.assertTrue(steer_progress_ready(-0.95, -0.94, -1.0, -1, 0.22, min_progress=0.55))
+        # 默认 min_progress 的旧行为保持
+        self.assertTrue(steer_progress_ready(-0.80, -0.94, -1.0, -1, 0.22))
+
+    def test_m100_brake_side_cone_threat_wide_covers_adjacent_lane(self) -> None:
+        # 左刹车时相邻右侧锥道：窄口径不算，wide（rung dodge 专用）必须算作朝锥侧反打
+        hz = [Hazard(0.9, 0.70, ttc=0.50)]
+        self.assertFalse(brake_side_cone_threat(0.0, -1, hz))
+        self.assertTrue(brake_side_cone_threat(0.0, -1, hz, wide=True))
+        # wide 也不会把已越过车头/太远的锥算进来
+        self.assertFalse(brake_side_cone_threat(0.0, -1, [Hazard(0.9, 0.95, ttc=0.50)], wide=True))
+        self.assertFalse(brake_side_cone_threat(0.0, -1, [Hazard(1.35, 0.70, ttc=0.50)], wide=True))
+
+
+class TestMach25M101ToM104(unittest.TestCase):
+    """0.3.30 M101–M104：禁刹重定向 / 轨迹禁刹 / 提交迟滞 / 加速段提前触发。"""
+
+    def test_m101_redirect_never_zero_and_respects_edge(self) -> None:
+        from arcade_ace.games.mach25_brain import m101_redirect_side
+        # 目标在右且有空间 → 立即右转
+        self.assertEqual(m101_redirect_side(0.0, 0.75, -2.0, 2.0, -1), 1)
+        # 目标在右但右侧已到动态边界 → 换左侧净空
+        self.assertEqual(m101_redirect_side(1.40, 1.75, -2.0, 1.41, 1), -1)
+        # 目标在左但左侧已压边界 → 右
+        self.assertEqual(m101_redirect_side(-1.24, -1.6, -1.25, 2.0, -1), 1)
+        # 目标几乎等于当前车道用提交方向兜底
+        self.assertEqual(m101_redirect_side(0.0, 0.0, -2.0, 2.0, -1), -1)
+
+    def test_m102_trajectory_cone_threat_narrow_replacement(self) -> None:
+        from arcade_ace.games.mach25_brain import brake_trajectory_cone_threat
+        # 21:45 实局：车速右移 +2.87、想按左刹车，同车道锥 lane 0 ttc .30 → 刹车会让车留在锥线 → 禁刹
+        self.assertTrue(brake_trajectory_cone_threat(
+            0.0, 2.87, -1, [Hazard(0.0, 0.68, ttc=0.30)]))
+        # 已快擦过车头（ttc .09）或横向 1.1 道的锥不参与禁刹（旧 M100 wide 会误禁）
+        self.assertFalse(brake_trajectory_cone_threat(
+            0.0, 2.87, -1, [Hazard(-1.1, 0.78, ttc=0.09)]))
+        self.assertFalse(brake_trajectory_cone_threat(
+            0.0, 0.5, -1, [Hazard(0.9, 0.70, ttc=0.50)]))   # ttc>0.45 / 横距>1.0
+        # 朝锥侧打（右打 + 右锥 0.9、ttc .30）→ 预测落点压锥 → 禁刹
+        self.assertTrue(brake_trajectory_cone_threat(
+            0.0, 2.4, 1, [Hazard(0.9, 0.70, ttc=0.30)]))
+        # 横向速度已指向锥反方向 → 预测不会压锥 → 允许刹车
+        self.assertFalse(brake_trajectory_cone_threat(
+            0.0, -1.5, 1, [Hazard(0.8, 0.70, ttc=0.30)]))
+
+    def test_m103_commit_target_clear_and_m104_early_trigger(self) -> None:
+        from arcade_ace.games.mach25_brain import m103_commit_target_clear, m104_early_trigger_hazards
+        self.assertTrue(m103_commit_target_clear(1.35, [Hazard(0.2, 0.70, ttc=0.30)]))
+        self.assertFalse(m103_commit_target_clear(1.35, [Hazard(1.0, 0.70, ttc=0.30)]))
+        self.assertTrue(m103_commit_target_clear(1.35, [Hazard(1.0, 0.30, ttc=0.30)]))  # 远锥不算
+        # M104：y .55、车右移 2.0、ttc .20 → 预测 +0.40 与锥 .70 重叠 ≤.45 → 提前纳入
+        hz = [Hazard(0.70, 0.55, ttc=0.20)]
+        self.assertEqual(len(m104_early_trigger_hazards(0.0, 2.0, hz)), 1)
+        # 车左移远离锥 → 不纳入
+        self.assertEqual(len(m104_early_trigger_hazards(0.0, -2.0, hz)), 0)
+        # 横速正朝锥侧且间距<0.65（即使预测重叠不足）→ 纳入
+        hz2 = [Hazard(0.55, 0.53, ttc=0.02)]
+        self.assertEqual(len(m104_early_trigger_hazards(0.0, 0.5, hz2)), 1)
+        # y<0.52 不提前（250 普通段也不走此过滤）
+        self.assertEqual(len(m104_early_trigger_hazards(0.0, 2.0, [Hazard(0.3, 0.50, ttc=0.20)])), 0)
 
 if __name__ == '__main__':
     unittest.main()

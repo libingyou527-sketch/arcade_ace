@@ -204,6 +204,32 @@ HOUNDS_ITEM_MAX_WHITE = 0.30
 # 地刺/陷阱：格子里「不是背景、又不是任何方块/道具」的中间地带（真机地刺很细，底色占比落在两档之间）。
 # 低于 EMPTY 阈值但高于这个下限 → 判 SPIKE（不可落入、不可挖），避免狗踩上去掉血。
 HOUNDS_TRAP_BG_MIN = 0.18
+# 0.3.23 H40：200 层以下双蓝火刺砖机关（1×1 不可破坏暗体 + 左右对称亮青火心；伸出态四侧白/亮蓝长刺）。
+# 依据攻略实机截图 1×1 裁块实测：机关块中心亮青占比 0.17~0.34、左右半区均 ≥0.16、≥2 个青色火核、
+# 暗体占比 0.36~0.39；普通蓝块青占比 ~0.002，普通紫块有暗体但无青色火核，白块仅单侧且仅 1 个连通域。
+# 必须在普通方块/金币/斯巴达/EMPTY/旧 SPIKE 之前判；方向/伸出暂时保守按「四向全危险 + 自触发延时」处理。
+HOUNDS_TRAP_CYAN_HSV: HSV = ((82, 75, 140), (112, 255, 255))
+HOUNDS_TRAP_DARK_HSV: HSV = ((100, 50, 40), (155, 255, 150))
+HOUNDS_TRAP_CYAN_MIN = 0.055
+HOUNDS_TRAP_CYAN_HALF_MIN = 0.020
+HOUNDS_TRAP_DARK_MIN = 0.15
+HOUNDS_TRAP_COMP_MIN_AREA = 0.008
+HOUNDS_TRAP_COMP_MIN_COUNT = 2
+HOUNDS_TRAP_WHITE_MAX = 0.50
+HOUNDS_TRAP_RED_MAX = 0.08
+HOUNDS_TRAP_PURPLE_MAX = 0.15
+HOUNDS_TRAP_GOLD_MAX = 0.08
+HOUNDS_TRAP_SILVER_MAX = 0.15
+HOUNDS_TRAP_HARD_MAX = 0.25
+HOUNDS_TRAP_INNER_MARGIN = 0.14
+# 0.3.25 H49：透明保护格（金羊毛护盾受掉落方块伤害后化成可站立方块）
+# 无真机 raw crop 样本前按几何特征保守判：四条边都有亮白/浅青描边（取四边最低值防普通狗/白块误中），
+# 内部白色占比低于白块、背景占比仍较高；必须排在普通方块/EMPTY/SPIKE/HARD 之前。
+HOUNDS_SHELTER_EDGE_MIN = 0.06       # 四条边各自白占比下限（取最小边）
+HOUNDS_SHELTER_EDGE_AVG_MIN = 0.16   # 四边平均白占比下限
+HOUNDS_SHELTER_CENTER_WHITE_MAX = 0.34  # 内部白占比上限（高于此值更像普通白块）
+HOUNDS_SHELTER_CENTER_BG_MIN = 0.20  # 内部背景占比下限（透明感）
+HOUNDS_SHELTER_CENTER_MARGIN = 0.22  # 内部采样区距边比例
 
 # 兼容旧校准字段（当前视觉使用上面的颜色占比分类）
 HOUNDS_OLD_BLOB_MIN_AREA_RATIO = 0.0015
@@ -372,6 +398,14 @@ MACH25_ANCHOR_RECOVER_STREAK = 3   # M62：失锚后重新捕获需连续 3 帧�
 MACH25_ANCHOR_RECOVER_TOL = 0.30   # M62：重捕获自洽容差（车道）
 MACH25_LONG_GRAB_MS = 250.0        # M65：单次抓屏超过此耗时为长抓屏（游戏整体卡顿），该帧不做控制并清速度样本
 MACH25_EARLY_REVERSE_HAZARD_Y = 0.55  # M64：当前车道锥 y≥此值允许提前松手反打（低于 M47 的 0.78 安全阈值）
+# 0.3.23 M73：制动反打延长——刹车时仍带反向高速惯性，旧 M46 直接拒绝延长导致 0.20s 就松手；
+# 仅在 brake 或近锥保护场景，且反向速度仍 >0.8 道/s 时延长，最多再按 BRAKE_EXTEND_S。
+MACH25_BRAKE_EXTEND_S = 0.26
+MACH25_BRAKE_AGAINST_SPEED = 0.8
+# 0.3.23 M74：横格距离异常上限（可见跑道约 10~12 格；超过视为峰链异常，不喂给逼近回归）
+MACH25_RUNG_MAX_DIST = 12.0
+# 0.3.23 M75：短失锚恢复也至少需要连续 2 帧自洽，禁止单帧假锚立即发键
+MACH25_ANCHOR_RECOVER_SHORT_STREAK = 2
 # 0.3.22 M66–M70：跑道横向格线作为纵向透视尺（直接数格 + 格内插值，不依赖固定 u 等距假设）
 MACH25_RUNG_ENABLED = True
 MACH25_RUNG_STRIPS = ((0.40, 0.44), (0.56, 0.60))  # 车两侧竖带，避开中央车体/尾焰
@@ -385,6 +419,16 @@ MACH25_RUNG_TTC_MIN_SAMPLES = 4
 MACH25_RUNG_TTC_REL_TOL = 0.35
 MACH25_RUNG_TTC_JUMP_MAX_S = 0.15
 MACH25_RUNG_DODGE_PROGRESS = 0.30       # M70：近锥横格 TTC 危急时要求至少让出 0.30 道才按到位处理
+# 0.3.24 M76–M80：横格优先避让（主控制器）+ 短失锚保命
+MACH25_RUNG_TRIGGER = 5.0               # M76：当前车道锥 ≤5 横格 → 立即避让
+MACH25_RUNG_SAFE = 7.0                  # M76：目标/道具车道 ≤7 横格有锥不算安全
+MACH25_RUNG_FALLBACK_Y = 0.68           # M76：横格尺无效时 y≥0.68 视为近锥
+MACH25_RUNG_FALLBACK_TTC = 0.45         # M76：横格尺无效时 TTC≤0.45s 视为近锥
+MACH25_RUNG_LOCK_S = 0.35               # M78：横格目标锁存防抖
+MACH25_RUNG_FLIP_ADVANTAGE = 2.5        # M78：新候选安全余量需多 ≥2.5 横格才翻转
+MACH25_RUNG_ABORT = 3.5                 # M78：旧目标进入 ≤3.5 横格危险区允许翻转
+MACH25_BLIND_DODGE_MAX_S = 0.35         # M79：短失锚 ≤0.35s 仍按最后有效车道做一次保命避让
+MACH25_BLIND_DODGE_MIN_MS = 120.0       # 0.3.25 M85：短失锚 ≥120ms 才允许保命避让（与 ANCHOR_LOST_RELEASE 对齐）
 # 0.3.19 M54：双参数锥尺寸标定 h=K*(y-Y0)（21:09 局 76 样本拟合 K=0.3288,Y0=0.3605）
 MACH25_CONE_MODEL_K = 0.3288
 MACH25_CONE_MODEL_Y0 = 0.3605

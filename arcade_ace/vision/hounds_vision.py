@@ -239,6 +239,11 @@ class HoundsRawFrame:
     # 0.3.20 H27：狗头上方 4 行、左右 ±2 列的可落块前景横向质心（归一化到本格宽 0..1），
     # 供 ShakeTracker 判定“下落前抖动”；只作观测/预警，不直接改视觉阈值。
     shake_x: dict[tuple[int, int], float] = field(default_factory=dict)
+    # 0.3.23 H40：双蓝火刺砖机关 [(row, col, dir_mask, ext_mask)]；dir_mask=0/15 表示方向未知/四向全危险。
+    spike_traps: list[tuple[int, int, int, int]] = field(default_factory=list)
+    # 0.3.25 H49：透明保护格（金羊毛护盾化方块）状态及本帧坐标
+    dog_sheltered: bool = False
+    shelter_cells: tuple[tuple[int, int], ...] = field(default_factory=tuple)
 
     @property
     def ok(self) -> bool:
@@ -265,6 +270,7 @@ class HoundsVision:
         # 狗位跳格确认（防动画帧假狗抢位）：候选新格 + 连续帧计数
         self._jump_cand: tuple[int, int] | None = None
         self._jump_cand_n: int = 0
+        self._last_dog_sheltered: bool = False
 
     # ------------------------------------------------------------ 网格
     def _geom_for(self, frame_w: int, frame_h: int) -> _HoundsGeom | None:
@@ -321,6 +327,8 @@ class HoundsVision:
         # 0.3.18 H23：紫格底上的灰/金问号币（此前被判 EMPTY/SPIKE，策略层永远看不到道具）
         item_gold = in_hsv_range(hsv, palette.HOUNDS_ITEM_GOLD_HSV)
         item_silver = in_hsv_range(hsv, palette.HOUNDS_ITEM_SILVER_HSV)
+        trap_cyan = in_hsv_range(hsv, palette.HOUNDS_TRAP_CYAN_HSV)
+        trap_dark = in_hsv_range(hsv, palette.HOUNDS_TRAP_DARK_HSV)
 
         ii_white = cv2.integral(white)
         ii_red = cv2.integral(red)
@@ -331,10 +339,16 @@ class HoundsVision:
         ii_bg = cv2.integral(bg)
         ii_gold = cv2.integral(item_gold)
         ii_silver = cv2.integral(item_silver)
+        ii_cyan = cv2.integral(trap_cyan)
+        ii_tdark = cv2.integral(trap_dark)
 
         flat = [int(HoundCell.EMPTY)] * (self.rows * self.cols)
         metrics: list[tuple[float, float]] = [(0.0, 0.0)] * (self.rows * self.cols)
         dog_cands: list[tuple[float, int]] = []
+        spike_traps: list[tuple[int, int, int, int]] = []
+        shelter_border: list[bool] = [False] * (self.rows * self.cols)
+        shelter_full: list[bool] = [False] * (self.rows * self.cols)
+        shelter_debug: list[tuple[int, float, float, float, float]] = []
         for idx, (x1, y1, x2, y2) in enumerate(geom.boxes):
             if x2 <= x1 or y2 <= y1:
                 continue
@@ -349,6 +363,45 @@ class HoundsVision:
             gf = _integral_frac(ii_gold, x1, y1, x2, y2, area)
             sfv = _integral_frac(ii_silver, x1, y1, x2, y2, area)
             metrics[idx] = (wf, rf)
+
+            # 0.3.25 H49：透明保护格几何采样（四条边亮白描边 + 内部低白/可见背景）
+            cw_box = (x2 - x1)
+            ch_box = (y2 - y1)
+            sw_x = max(2, int(round(cw_box * 0.12)))
+            sw_y = max(2, int(round(ch_box * 0.12)))
+            e_top = _integral_frac(ii_white, x1, y1, x2, min(y2, y1 + sw_y), float(cw_box * max(1, min(sw_y, ch_box))))
+            e_bot = _integral_frac(ii_white, x1, max(y1, y2 - sw_y), x2, y2, float(cw_box * max(1, min(sw_y, ch_box))))
+            e_left = _integral_frac(ii_white, x1, y1, min(x2, x1 + sw_x), y2, float(max(1, min(sw_x, cw_box)) * ch_box))
+            e_right = _integral_frac(ii_white, max(x1, x2 - sw_x), y1, x2, y2, float(max(1, min(sw_x, cw_box)) * ch_box))
+            e_min = min(e_top, e_bot, e_left, e_right)
+            e_avg = 0.25 * (e_top + e_bot + e_left + e_right)
+            border_ok = (e_min >= float(palette.HOUNDS_SHELTER_EDGE_MIN)
+                         and e_avg >= float(palette.HOUNDS_SHELTER_EDGE_AVG_MIN))
+            shelter_border[idx] = bool(border_ok)
+            mx_s = max(2, int(round(cw_box * float(palette.HOUNDS_SHELTER_CENTER_MARGIN))))
+            my_s = max(2, int(round(ch_box * float(palette.HOUNDS_SHELTER_CENTER_MARGIN))))
+            cx1s, cy1s, cx2s, cy2s = x1 + mx_s, y1 + my_s, x2 - mx_s, y2 - my_s
+            if cx2s - cx1s >= 4 and cy2s - cy1s >= 4:
+                carea = float((cx2s - cx1s) * (cy2s - cy1s))
+                c_wf = _integral_frac(ii_white, cx1s, cy1s, cx2s, cy2s, carea)
+                c_bg = _integral_frac(ii_bg, cx1s, cy1s, cx2s, cy2s, carea)
+                c_hp = _integral_frac(ii_hardp, cx1s, cy1s, cx2s, cy2s, carea)
+                c_pf = _integral_frac(ii_purple, cx1s, cy1s, cx2s, cy2s, carea)
+                c_gf = _integral_frac(ii_gold, cx1s, cy1s, cx2s, cy2s, carea)
+                c_sf = _integral_frac(ii_silver, cx1s, cy1s, cx2s, cy2s, carea)
+            else:
+                c_wf, c_bg = wf, bgf
+                c_hp, c_pf, c_gf, c_sf = hpf, pf, gf, sfv
+            # 注意：银币掩码与亮白几乎重叠（V≥120 vs 185），亮白描边必然触发 sfv；
+            # 所以杂质上限必须只看内芯，不能看整格，否则任何透明格描边都会被 sfv 一票否决。
+            is_shelter_shape = bool(
+                border_ok
+                and c_wf <= float(palette.HOUNDS_SHELTER_CENTER_WHITE_MAX)
+                and c_bg >= float(palette.HOUNDS_SHELTER_CENTER_BG_MIN)
+                and c_hp < 0.12 and c_pf < 0.15 and c_gf < 0.06 and c_sf < 0.06)
+            shelter_full[idx] = is_shelter_shape
+            if border_ok or is_shelter_shape:
+                shelter_debug.append((idx, e_min, e_avg, c_wf, c_bg))
 
             # 噬魂犬：白色主体 + 红色耳/角，白色明显多于红色（区别于白块/红块/石榴/斯巴达）
             strict = (wf >= palette.HOUNDS_DOG_WHITE_MIN
@@ -370,8 +423,50 @@ class HoundsVision:
                               and wf < palette.HOUNDS_ITEM_MAX_WHITE
                               and rf < 0.05 and bf < 0.15 and gf < 0.08
                               and pf < 0.25 and hpf < palette.HOUNDS_HARD_PATTERN_MIN_FRACTION)
-            if is_gold_item or is_silver_item:
+            # 0.3.23 H40：双蓝火刺砖机关必须先于金/银币、普通方块、斯巴达与旧 SPIKE 判定。
+            # 只看格内中央区域（避开伸到邻格的长刺），要求亮青占比 + 左右双半区 + ≥2 个青色连通火核 + 暗体占比，
+            # 并设红/紫/金/银/硬纹上限；任何一项不满足都回落原分类，避免误吃普通蓝/白/紫块。
+            is_trap = False
+            if (bf >= 0.08 and wf < palette.HOUNDS_TRAP_WHITE_MAX
+                    and rf < palette.HOUNDS_TRAP_RED_MAX
+                    and pf < palette.HOUNDS_TRAP_PURPLE_MAX
+                    and gf < palette.HOUNDS_TRAP_GOLD_MAX
+                    and sfv < palette.HOUNDS_TRAP_SILVER_MAX
+                    and hpf < palette.HOUNDS_TRAP_HARD_MAX):
+                margin = float(palette.HOUNDS_TRAP_INNER_MARGIN)
+                mx = int(round((x2 - x1) * margin))
+                my = int(round((y2 - y1) * margin))
+                sx1, sy1 = x1 + mx, y1 + my
+                sx2, sy2 = x2 - mx, y2 - my
+                if sx2 - sx1 >= 6 and sy2 - sy1 >= 6:
+                    sarea = float((sx2 - sx1) * (sy2 - sy1))
+                    cf = _integral_frac(ii_cyan, sx1, sy1, sx2, sy2, sarea)
+                    df = _integral_frac(ii_tdark, sx1, sy1, sx2, sy2, sarea)
+                    if (cf >= palette.HOUNDS_TRAP_CYAN_MIN
+                            and df >= palette.HOUNDS_TRAP_DARK_MIN):
+                        sub = trap_cyan[sy1:sy2, sx1:sx2]
+                        half = (sx2 - sx1) // 2
+                        if half >= 3:
+                            lf = float(np.count_nonzero(sub[:, :half])) / float(sub[:, :half].size)
+                            rf2 = float(np.count_nonzero(sub[:, half:])) / float(sub[:, half:].size)
+                            if (lf >= palette.HOUNDS_TRAP_CYAN_HALF_MIN
+                                    and rf2 >= palette.HOUNDS_TRAP_CYAN_HALF_MIN):
+                                n_lab, _labels, stats, _cent = cv2.connectedComponentsWithStats(
+                                    (sub > 0).astype(np.uint8), connectivity=8)
+                                min_area = max(2.0, float(palette.HOUNDS_TRAP_COMP_MIN_AREA) * float(sub.size))
+                                n_cores = sum(1 for k in range(1, n_lab)
+                                              if float(stats[k, cv2.CC_STAT_AREA]) >= min_area)
+                                if n_cores >= int(palette.HOUNDS_TRAP_COMP_MIN_COUNT):
+                                    is_trap = True
+            if is_trap:
+                flat[idx] = int(HoundCell.SPIKE_TRAP)
+                # 方向/伸出态暂不冒险猜：mask=0 → 策略层按四向全危险；ext=0（延时由策略层自触发状态机兜底）
+                spike_traps.append((idx // self.cols, idx % self.cols, 0, 0))
+            elif is_gold_item or is_silver_item:
                 flat[idx] = int(HoundCell.COIN)
+            elif is_shelter_shape:
+                # H49：透明保护格优先于白块/EMPTY/SPIKE/HARD（内部低白 + 背景可见 + 四边描边）
+                flat[idx] = int(HoundCell.SHELTER)
             elif wf >= palette.HOUNDS_BLOCK_COLOR_MIN:
                 flat[idx] = int(HoundCell.BLOCK_WHITE)
             elif rf >= palette.HOUNDS_BLOCK_COLOR_MIN:
@@ -473,6 +568,10 @@ class HoundsVision:
                         and wf >= rf * 0.8):
                     dog_idx = lidx
                     self._dog_miss_frames = 0
+                elif self._last_dog_sheltered and shelter_border[lidx]:
+                    # H49：狗在透明保护格内被描边/护盾动画遮住时，保留上一帧狗位不判 no_dog
+                    dog_idx = lidx
+                    self._dog_miss_frames = 0
                 else:
                     self._dog_miss_frames += 1
         if dog_idx >= 0:
@@ -482,9 +581,28 @@ class HoundsVision:
             self._last_dog_pos = None
 
         dog_pos: tuple[int, int] | None = None
+        dog_sheltered = False
         if dog_idx >= 0:
+            # H49：狗格写 DOG；若该格四条边满足透明保护格描边（内部被狗身体占据也算）则标 dog_sheltered
+            dog_sheltered = bool(shelter_border[dog_idx] or shelter_full[dog_idx])
             flat[dog_idx] = int(HoundCell.DOG)
             dog_pos = (dog_idx // self.cols, dog_idx % self.cols)
+            self._last_dog_sheltered = dog_sheltered
+        else:
+            self._last_dog_sheltered = False
+        shelter_cells = tuple((idx // self.cols, idx % self.cols)
+                              for idx, ok in enumerate(shelter_full) if ok)
+        if shelter_debug:
+            # 首帧/变化时记录原始几何指标，供后续真机样本校准阈值（纯诊断，不影响判定）
+            try:
+                self.last_shelter_metrics = shelter_debug[:8]
+            except Exception:
+                pass
+        else:
+            try:
+                self.last_shelter_metrics = []
+            except Exception:
+                pass
 
         grid = [flat[r * self.cols:(r + 1) * self.cols] for r in range(self.rows)]
         laser_cols = self._detect_laser_cols(board, laser)
@@ -515,7 +633,9 @@ class HoundsVision:
                     if frac < 0.02:
                         continue
                     shake_x[(rr, cc)] = float(m['m10'] / m['m00']) / float(x2 - x1)
-        return HoundsRawFrame(board, grid, dog_pos, laser_cols, self._frame_counter, shake_x)
+        return HoundsRawFrame(board, grid, dog_pos, laser_cols, self._frame_counter, shake_x,
+                              spike_traps=spike_traps, dog_sheltered=dog_sheltered,
+                              shelter_cells=shelter_cells)
 
     def sample_layer_stone(self, rgb: MatLike, grid: list[list[int]] | None = None) -> dict:
         """0.3.8 H3：只读诊断——用 `HOUNDS_LAYER_STONE_HSV` 复算每格灰蓝「百层石板」占格率并汇总。
