@@ -8,11 +8,12 @@ from unittest import mock
 import numpy as np
 
 from arcade_ace.data import palette
-from arcade_ace.games.mach25_brain import Hazard, TrackItem
+from arcade_ace.games.mach25_brain import Hazard, TrackItem, rung_distance
 from arcade_ace.vision.mach25_vision import (
     Mach25RawFrame,
     Mach25Vision,
     car_anchor_px_bounds,
+    detect_rung_peaks,
     lane_from_car_x,
     lane_offset_to_x_ratio,
     lane_pitch,
@@ -353,6 +354,40 @@ class TestMach25M38ItemHazardFilter(unittest.TestCase):
     def test_no_items_keeps_all_hazards(self) -> None:
         hazards = [Hazard(lane=0.0, y=0.45)]
         self.assertEqual(Mach25Vision._reject_hazards_on_items(hazards, []), hazards)
+
+
+class TestMach25M66RungVision(unittest.TestCase):
+
+    def test_detect_rung_peaks_on_synthetic_perspective_lines(self) -> None:
+        h, w = 360, 640
+        rgb = np.full((h, w, 3), 150, dtype=np.uint8)
+        ys = [0.52, 0.55, 0.585, 0.625, 0.675, 0.74, 0.825]
+        for y in ys:
+            yy = int(y * h)
+            rgb[yy:yy + 2, :] = (55, 55, 55)
+        peaks, conf = detect_rung_peaks(rgb)
+        self.assertGreaterEqual(len(peaks), 4)
+        self.assertGreater(conf, 0.45)
+        self.assertEqual(peaks, sorted(peaks))
+        # 合成线间隔递增，检测峰值应接近真实横格 y（允许 1 像素误差）
+        for pk in peaks:
+            self.assertLess(min(abs(pk - y) for y in ys), 0.01)
+        d_far = rung_distance(peaks, 0.56, 0.84)
+        d_near = rung_distance(peaks, 0.70, 0.84)
+        self.assertGreater(d_far, d_near)
+        self.assertGreater(d_near, 0.0)
+
+    def test_detect_rung_peaks_flat_image_returns_empty(self) -> None:
+        rgb = np.full((360, 640, 3), 120, dtype=np.uint8)
+        peaks, conf = detect_rung_peaks(rgb)
+        self.assertEqual(peaks, [])
+        self.assertEqual(conf, 0.0)
+
+    def test_raw_frame_rung_fields_default(self) -> None:
+        fr = Mach25RawFrame()
+        self.assertFalse(fr.rung_ok)
+        self.assertEqual(fr.rung_peaks, [])
+        self.assertEqual(fr.rung_conf, 0.0)
 
 
 if __name__ == '__main__':

@@ -2,6 +2,39 @@
 
 本文件保留面向真机迭代的详细修复记录；更早的机制与版本记录见 [`docs/设计方案.md`](docs/设计方案.md) 与 [`docs/校准指南.md`](docs/校准指南.md)。
 
+## v0.3.22（测试版 / beta）
+
+> 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。
+
+### 噬魂犬 H35–H39（裂纹斯巴达 need=1 / 确认帧硬等待 / 封路口袋出口 / 吃道具不偏离出口 / 动作防打断）
+
+- 证据（12-23 12:46 两局）：
+  - `hounds_ring_1798001196552_lives3to2.json`：狗在 (4,4)，盘面 `PPHHH.S|.H....S|S.....P|S......|P..CD..|OHHHHHH|BPBBPBP|BBPPPPP|BBBBWSB`；下方第 5 行 H 整行封路，仅 col0 的 O（石榴）是缺口，row4 col3 为裂纹 C；旧逻辑把 C 按 5 下记账，打满 5 次画面仍显示 C 时 `_dig_cost` 临时返回 0 → fallback 触发 `_forced_breakout` 按 `_prev_dir` 选右侧死路，下一帧 `_sync_tracking` 拉回打斯巴达，每 60~130ms 交替 `dig_left/break_spartan ↔ move_right/breakout_side` 直到掉命。
+  - `hounds_ring_1798001205555_lives2to1.json`：狗在 (4,0)，盘面 `.HHHHHH|.......|.....B.|H.BBWSB|D..PBPP|SH.HBHP|PSPSPSP|BBBBBBP|HPHPHBH`；5 连击/下落威胁期间动作被 fallback 抢拍，横移失败后仍反复尝试。
+- 修复：
+  - H35 裂纹斯巴达：`note_dig_executed` 首次记录若 `cell_type==SPARTAN_CRACKED` 则 `_spartan_need=1`（完整 S 为 5）；`_dig_cost/_spartan_need_for/_action_for_step/_spartan_combo_action` 全按 need 记账，未开打但盘面为 C 时寻路成本也直接按 1 计。打满 need 且画面仍非可走时 `_spartan_combo_action` 返回 `wait/spartan_confirm_hold`，排在 unstable/吃道具/fallback 之前；`_sync_tracking` 确认 2 帧后把 hits 重置到 `max(0, need-1)`（C→0、S→4）并保留 H22 永不拉黑。
+  - H36 封路口袋：`_pocket_barrier` 向下 3 行找整行 HARD/SPIKE/无敌/blocked_layer 仅一列缺口的封路墙；`_probe_exit_options` 用 `_reach_map(relaxed=True, start=目标落点)` 评估每个相邻动作后的最深可达行（跳过已拉黑横移），排序选出最深出口；`_pocket_active/_pocket_exit_col/_pocket_barrier_row/_pocket_best/_pocket_options/_pocket_diag` 接入诊断。`_moves_into_forbidden` 与 `_cell_penalty` 对口袋出口路径列绕过 H34 禁列；`_forced_breakout` 先按可达最深行候选返回（`pocket_escape/dig_*`、`breakout_dig`），旧 H28 优先级保留作无更深候选兜底。
+  - H37 吃道具门控：`_pocket_blocks_collectible` 在 `pocket_active` 或能量危急时阻止会远离 `exit_col` 的相邻吃道具/`_plan_to_collectible` 首步（石榴在出口方向允许；能量危急仅拦 `adjacent_item`/`item_path` 类金币/道具）。
+  - H38 防打断：`_spartan_recently_hit` 在最近 `SPARTAN_LOCK_S=0.65s` 内目标仍为邻格非可走时阻止 `_forced_breakout`/fallback 抢拍（返回 `wait/spartan_confirm_hold`）；`note_action` 同格同方向横移连续 ≥2 次且方向远离 `_pocket_exit_col` 时短时拉黑该方向 `H38_OPPOSITE_BLOCK_S=1.0s`（仅 `pocket_active` 时生效，避免把非口袋启发式当出口）。
+  - `soul_hounds.py`：`pocket_escape` 加入 `_HOUNDS_URGENT_REASONS`；ring 每条记录新增 `pocket`（`active/exit_col/barrier_row/gap_col/best/options`）与 `spartan`（`pos/hits/need`）。
+
+### 25 马赫 M66–M70（跑道横格透视尺 / 横格距离与 TTC 融合 / 道具横格 / 近锥按住保护）
+
+- 证据（12-23 12:47 第二局 `mach25_ring_1798001254100.json`、得分 4359）：13.31–14.85s 目标锁在 +2.0，当前车道锥 y .505→.622 逼近；14.91s 目标才翻到 -0.97，15.01s 发 left 后 15.16s 车锚丢失（`anchor_ok=False`），随后 `anchor_blind_keep` 到结束。旧锥距/TTC 依赖锥在画面上的大小与纵速拟合，远锥刚出现时变化小、决策偏晚，横移按住又可能因进度未到阈值提前松手。
+- 实现说明：原方案拟用 `y_h/du` 拟合横格透视；用真机绿/橙帧自检发现横格在 `u=1/(y-y_h)` 空间并非严格等距（绿色开局帧峰间距 .010→.085），因此 M66 改为**横格峰序数直接计数 + 格内线性插值**（不依赖固定透视参数），并保留峰列表/置信度/回退诊断。
+- 修复：
+  - M66 横格识别：`palette.py` 新增 `MACH25_RUNG_ENABLED/STRIPS=((.40,.44),(.56,.60))/Y_MIN=.42/Y_MAX=.86/MIN_PEAKS=4/MIN_CONF=.45/MIN_PROMINENCE=.010` 等常量；`mach25_vision.detect_rung_peaks(rgb)` 取车两侧竖带平均灰度 → 高通暗线成峰 → `_chain_rung_candidates` 按向车方向间距单调变宽串链；`Mach25RawFrame` 新增 `rung_peaks/rung_conf/rung_ok`；`analyze` 非紫屏帧计算横格，并把每个 hazard/item 写入 `rung_dist`（用 `hazard_effective_y` 与当前 `_car_y`）；低置信帧保留峰进诊断。
+  - M67 横格 TTC：`mach25_brain.rung_ordinal/rung_distance/fit_rung_approach`（最近 5 点线性拟合，要求总体下降、单次回升≤8%、t 跨度≥.09s、残差≤均值 30%）；新增纯函数 `fuse_rung_ttc`：横格高置信且有效时，与旧 TTC 差≤40% 做 `0.65*rung+0.35*old`，差>40% 仅允许横格在「更早且 `rung_dist<=4.5`」时提前保命，绝不允许横格把 TTC 往后拖；无旧 TTC 直接采用横格；保留向上跳变限幅。
+  - M68 规划接入：`Hazard` 新增 `rung_dist/rung_ttc`，`TrackItem.rung_dist`；`hazard_ttc` 优先采用融合后的 `ttc`，`plan_lane` 的 TTC 采样自然吃到横格提前量。
+  - M69 诊断：`mach25.py` 逐锥维护 `rung_hist`，`_rung_diag` 记录 `ok/n/conf/fallback/car_y/peaks`；ring 每条 `hz_obs` 末尾追加 `[rung_dist, rung_ttc]`，顶层新增 `rung`，道具新增 `rungs`；2s 状态日志补最近锥横格数与横格尺状态。
+  - M70 近锥按住保护：主循环每帧记录当前车道近锥最小 TTC `_near_cone_ttc` 与侧向偏移 `_near_cone_offset`；`_apply_steer` 在 urgent 且非刹车且 `near_ttc<=PLAN_HARD_VETO_S`、目标在远离锥一侧时置 `_steer_near_cone_guard=True`；`_steer_should_extend` 在该保护下把 progress 阈值从 `STEER_STALL_PROGRESS` 提到 `MACH25_RUNG_DODGE_PROGRESS=0.30`，松手/新局复位；保留 M47 反向滑行抑制、M64 急反打、贴边过冲护栏。
+- 单测：新增 16 项（`test_mach25_brain` M66–M70 5 项、`test_mach25_vision` 横格检测 3 项、`test_hounds_brain` H35–H38 8 项）。
+
+### 验证
+
+- 全量单测 418 项 OK、AST 61 文件 0 错、strict 通过；版本 v0.3.22 / versionCode 43（测试版）。改动后需彻底退出并重启 ZZZ-OD。
+- 真机关注：噬魂犬裂纹 C 是否 1 下击碎后不再被右侧死路抢拍、封路口袋是否沿缺口/最优深路离开、金币是否不再把狗拉向死路；25 马赫 ring 新增 `rung/hz_obs[...,rung_dist,rung_ttc]/rungs` 是否稳定给出横格数，近锥横移是否不再中途松手、失锚率是否下降。
+
 ## v0.3.21（测试版 / beta）
 
 > 测试版声明：本版本为测试版，25 马赫功能仍属测试性质，请勿作为稳定版使用。

@@ -372,6 +372,19 @@ MACH25_ANCHOR_RECOVER_STREAK = 3   # M62：失锚后重新捕获需连续 3 帧�
 MACH25_ANCHOR_RECOVER_TOL = 0.30   # M62：重捕获自洽容差（车道）
 MACH25_LONG_GRAB_MS = 250.0        # M65：单次抓屏超过此耗时为长抓屏（游戏整体卡顿），该帧不做控制并清速度样本
 MACH25_EARLY_REVERSE_HAZARD_Y = 0.55  # M64：当前车道锥 y≥此值允许提前松手反打（低于 M47 的 0.78 安全阈值）
+# 0.3.22 M66–M70：跑道横向格线作为纵向透视尺（直接数格 + 格内插值，不依赖固定 u 等距假设）
+MACH25_RUNG_ENABLED = True
+MACH25_RUNG_STRIPS = ((0.40, 0.44), (0.56, 0.60))  # 车两侧竖带，避开中央车体/尾焰
+MACH25_RUNG_Y_MIN = 0.42
+MACH25_RUNG_Y_MAX = 0.86
+MACH25_RUNG_MIN_PEAKS = 4
+MACH25_RUNG_MIN_CONF = 0.45
+MACH25_RUNG_MIN_PROMINENCE = 0.010      # 归一化灰度高通峰显著度下限（8bit≈2.5级）
+MACH25_RUNG_TRACK_N = 5
+MACH25_RUNG_TTC_MIN_SAMPLES = 4
+MACH25_RUNG_TTC_REL_TOL = 0.35
+MACH25_RUNG_TTC_JUMP_MAX_S = 0.15
+MACH25_RUNG_DODGE_PROGRESS = 0.30       # M70：近锥横格 TTC 危急时要求至少让出 0.30 道才按到位处理
 # 0.3.19 M54：双参数锥尺寸标定 h=K*(y-Y0)（21:09 局 76 样本拟合 K=0.3288,Y0=0.3605）
 MACH25_CONE_MODEL_K = 0.3288
 MACH25_CONE_MODEL_Y0 = 0.3605

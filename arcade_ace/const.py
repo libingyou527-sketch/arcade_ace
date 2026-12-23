@@ -9,7 +9,7 @@ DEFAULT_GROUP = False
 NEED_NOTIFY = False
 INTERNAL_APP = False
 
-PLUGIN_VERSION = '0.3.21'
+PLUGIN_VERSION = '0.3.22'
 PLUGIN_AUTHOR = 'libingyou527-sketch'
 PLUGIN_HOMEPAGE = 'https://github.com/libingyou527-sketch/arcade_ace'
 

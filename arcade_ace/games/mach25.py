@@ -108,8 +108,8 @@ from .mach25_brain import (PLAN_LANE_HALF, PLAN_HARD_VETO_S, ROAD_CENTER_MAX, RO
                            ROAD_LANE_MIN, Hazard, Mach25Action,
                            Mach25Brain, Mach25State,
                            anchor_lost_expired, estimate_cone_ttc_from_track, fit_cone_shape,
-                           fuse_cone_observation, fit_lane_velocity, fit_lane_velocity_adaptive,
-                           hazard_effective_y, hazard_ttc, lateral_control_steer,
+                           fit_rung_approach, fuse_rung_ttc, fuse_cone_observation, fit_lane_velocity, fit_lane_velocity_adaptive,
+                           hazard_effective_y, hazard_ttc, lateral_control_steer, rung_distance,
                            ocr_defer_for_steer, steer_arrived_predictive, steer_progress_ready,
                            steer_edge_blocked, steer_motion_against, steer_release_reason, steer_should_extend,
                            steer_step_target, steer_wall_overshoot, tap_hold_bounds)
@@ -193,6 +193,11 @@ class Mach25Op(BaseArcadeGameOp):
         self._hazard_y_rate: float = 0.35
         self._haz_rate_prev: list[tuple[float, float]] = []
         self._haz_rate_prev_mono: float = 0.0
+        # 0.3.22 M66–M70：近锥横格保护状态（当前车道最近锥最小 TTC；按住时是否处于近锥换道）
+        self._near_cone_ttc: float = 99.0
+        self._near_cone_offset: float = 0.0
+        self._steer_near_cone_guard: bool = False
+        self._rung_diag: dict = {}
         # 0.3.19 M54：逐锥轨迹（dict: lane,y,h,w,t,hist,ttc）与双参数锥尺寸模型 h=K*(y-Y0)
         self._haz_tracks: list[dict] = []
         self._cone_size_k: float = float(palette.MACH25_CONE_MODEL_K)
@@ -355,6 +360,21 @@ class Mach25Op(BaseArcadeGameOp):
         self._observe_pickups(raw, now)
         self._update_motion_estimates(raw, loop_mono)
         self._enrich_hazard_distances(raw, loop_mono)
+        # 0.3.22 M70：记录当前车道近锥最小 TTC（有效 y≥0.50 且在车走廊半宽内），供转向按住保护使用
+        try:
+            near = [z for z in raw.hazards
+                    if abs(float(z.lane) - float(self._lane)) <= float(palette.MACH25_SAFETY_LANE_HALF)
+                    and max(float(z.y), float(getattr(z, 'y_est', 0.0) or 0.0)) >= 0.50]
+            if near:
+                nearest = min(near, key=lambda z: hazard_ttc(z, self._hazard_y_rate))
+                self._near_cone_ttc = hazard_ttc(nearest, self._hazard_y_rate)
+                self._near_cone_offset = float(nearest.lane) - float(self._lane)
+            else:
+                self._near_cone_ttc = 99.0
+                self._near_cone_offset = 0.0
+        except Exception:
+            self._near_cone_ttc = 99.0
+            self._near_cone_offset = 0.0
 
         # M2：无敌 = 紫屏（中心主色紫）+ 速度 OCR≈598 双条件；速度没读到（None）/ 读数已过期一律不判无敌
         speed_fresh = (self._speed_kmh is not None
@@ -646,6 +666,11 @@ class Mach25Op(BaseArcadeGameOp):
             self._last_anchor_ok = False
             self._ring = []
             self._ring_dumped = False
+            self._near_cone_ttc = 99.0
+            self._near_cone_offset = 0.0
+            self._steer_near_cone_guard = False
+            self._rung_diag = {}
+            self._haz_tracks = []
             log.info('25马赫：确认进入比赛（剩余时间 %s，速度 %s KM/H），车道重置为 %d；M3 换道决策=%s；代码戳=%s',
                      self._time_left, self._speed_kmh, round(self._lane),
                      '开' if self._m3_enabled else '关（配置关闭：本局只做门禁+结算）', SOURCE_STAMP)
@@ -670,6 +695,11 @@ class Mach25Op(BaseArcadeGameOp):
                 self._last_anchor_ok = False
                 self._ring = []
                 self._ring_dumped = False
+                self._near_cone_ttc = 99.0
+                self._near_cone_offset = 0.0
+                self._steer_near_cone_guard = False
+                self._rung_diag = {}
+                self._haz_tracks = []
                 log.info('25马赫：未读到 HUD，但画面滚动且识别到 %d 个尖锥 → 判定已进入比赛（M3=%s）',
                          len(probe.hazards), '开' if self._m3_enabled else '关')
                 if bool(getattr(self.config, 'debug_save_frames', False)):
@@ -805,7 +835,10 @@ class Mach25Op(BaseArcadeGameOp):
             near = max(raw.hazards, key=lambda h: h.y) if raw.hazards else None
             extra = ''
             if near is not None:
-                extra = f' 最近锥=(车道{near.lane:.1f} y={near.y:.2f})'
+                extra = (f' 最近锥=(车道{near.lane:.1f} y={near.y:.2f} '
+                         f'横格{getattr(near, "rung_dist", 0.0):.1f} ttc={hazard_ttc(near, self._hazard_y_rate):.2f})')
+            extra += (f' 横格尺={"ok" if self._rung_diag.get("ok") else "回退"}'
+                      f'({self._rung_diag.get("n", 0)}/{self._rung_diag.get("conf", 0.0):.2f})')
             slow_signs = sum(1 for it in raw.items if getattr(it, 'kind', '') == 'slow_sign')
             log.info('25马赫：状态 车道=%.2f(实测) 尖锥=%d 道具=%d%s 动作=%s%s 车速×%.2f KM/H=%s 车锚=%.3f%s%s M3=%s 帧率=%.1ffps 抓屏=%.0fms 视觉=%.0fms 锥速=%.2f/s',
                      self._lane, len(raw.hazards), len(raw.items), extra,
@@ -841,8 +874,13 @@ class Mach25Op(BaseArcadeGameOp):
                 'speed': self._speed_kmh,
                 'hazards': [[round(float(z.lane), 2), round(float(z.y), 3)] for z in raw.hazards],
                 'hz_obs': [[round(float(z.lane), 2), round(float(z.y), 3), round(float(getattr(z, 'h', 0.0)), 3),
-                            round(float(getattr(z, 'ttc', 0.0)), 2), round(float(getattr(z, 'y_est', 0.0)), 3)]
+                            round(float(getattr(z, 'ttc', 0.0)), 2), round(float(getattr(z, 'y_est', 0.0)), 3),
+                            round(float(getattr(z, 'rung_dist', 0.0) or 0.0), 2),
+                            round(float(getattr(z, 'rung_ttc', 0.0) or 0.0), 2)]
                            for z in raw.hazards],
+                'rung': dict(self._rung_diag),
+                'rungs': [[round(float(it.lane), 2), round(float(it.y), 3),
+                           round(float(getattr(it, 'rung_dist', 0.0) or 0.0), 2)] for it in raw.items],
                 'k_size': round(self._cone_size_k, 3),
                 'cone_y0': round(self._cone_y0, 3),
                 'lane_n': len(self._lane_samples),
@@ -981,10 +1019,23 @@ class Mach25Op(BaseArcadeGameOp):
         track_n = int(getattr(palette, 'MACH25_CONE_TTC_TRACK_N', 5)) + 1
         rel_tol = float(getattr(palette, 'MACH25_CONE_TTC_REL_TOL', 0.30))
         jump_max = float(getattr(palette, 'MACH25_CONE_TTC_JUMP_MAX_S', 0.15))
+        hazard_y_rate = max(0.14, min(1.2, float(self._hazard_y_rate or 0.35)))
+        rung_ok = bool(getattr(raw, 'rung_ok', False))
+        rung_peaks = list(getattr(raw, 'rung_peaks', []) or [])
+        rung_conf = float(getattr(raw, 'rung_conf', 0.0) or 0.0)
+        car_y = float(getattr(raw, 'car_y', 0.0) or palette.MACH25_CAR_ROW_Y)
+        rung_min_conf = float(getattr(palette, 'MACH25_RUNG_MIN_CONF', 0.45))
+        min_ttc = float(getattr(palette, 'MACH25_CONE_TTC_MIN_S', 0.05))
         for hz in hazards:
             lane, y = float(hz.lane), float(hz.y)
             hh = float(getattr(hz, 'h', 0.0) or 0.0)
             ww = float(getattr(hz, 'w', 0.0) or 0.0)
+            rung_dist = float(getattr(hz, 'rung_dist', 0.0) or 0.0)
+            if rung_ok and rung_dist <= 0.0 and len(rung_peaks) >= 2:
+                try:
+                    rung_dist = rung_distance(rung_peaks, hazard_effective_y(hz), car_y)
+                except Exception:
+                    rung_dist = 0.0
             # 在线双参数标定样本（只用中景、未裁切的锥；近车头/远景噪点剔除）
             if hh >= min_h_shape and 0.40 <= y <= 0.84:
                 self._cone_shape_samples.append((y, hh))
@@ -1010,17 +1061,25 @@ class Mach25Op(BaseArcadeGameOp):
                         best_d = d
                         prev = tr
             hist: list[tuple[float, float, float, float]] = []
+            rung_hist: list[tuple[float, float]] = []
             if prev is not None:
                 hist = list(prev.get('hist', []))
+                rung_hist = list(prev.get('rung_hist', []))
             hist.append((now, lane, y, hh))
             hist = hist[-track_n:]
+            if rung_ok and rung_dist > 0.02:
+                rung_hist.append((now, float(rung_dist)))
+                rung_hist = rung_hist[-int(getattr(palette, 'MACH25_RUNG_TRACK_N', 5)):]
+            else:
+                rung_hist = []
+            ttc_rung, rung_rate = fit_rung_approach(rung_hist)
             y_est = 0.0
             ttc = 0.0
+            prev_ttc = float(prev.get('ttc', 0.0) or 0.0) if prev is not None else 0.0
             if prev is not None and hh > 0.0:
                 py = float(prev['y'])
                 ph = float(prev['h'])
                 pt = float(prev['t'])
-                prev_ttc = float(prev.get('ttc', 0.0) or 0.0)
                 dt = max(0.015, now - pt)
                 # M54：TTC 用平滑后的全局纵向逼近速度（单帧 dy 噪声大，局部 rate 会把 0.3s 误估成 0.6s）
                 rate_ttc = max(0.14, min(1.2, float(self._hazard_y_rate or 0.35)))
@@ -1043,10 +1102,26 @@ class Mach25Op(BaseArcadeGameOp):
                         ttc = prev_ttc + jump_max
                     ttc = max(float(palette.MACH25_CONE_TTC_MIN_S),
                               min(float(palette.MACH25_CONE_TTC_MAX_S), ttc))
-            out.append(Hazard(lane=hz.lane, y=hz.y, kind=hz.kind, h=hh, w=ww, y_est=y_est, ttc=ttc))
+            # 0.3.22 M67：横格 TTC 融合——横格尺置信足够且横格序列拟合成功时，以横格几何为主；
+            # 与尺寸/旧 TTC 偏差 ≤40% 做 0.65/0.35 加权，偏差大只保留横格结果（旧模型在弯道/近车会偏晚）。
+            ttc_final = ttc
+            if ttc_rung > 0.0 and rung_ok and rung_conf >= rung_min_conf:
+                ttc_final = fuse_rung_ttc(ttc, ttc_rung, rung_dist, rung_ok, rung_conf, rung_min_conf)
+                if prev_ttc > 0.0 and ttc_final > prev_ttc + jump_max:
+                    ttc_final = prev_ttc + jump_max
+                ttc_final = max(min_ttc, min(float(palette.MACH25_CONE_TTC_MAX_S), ttc_final))
+            out.append(Hazard(lane=hz.lane, y=hz.y, kind=hz.kind, h=hh, w=ww, y_est=y_est,
+                              ttc=ttc_final, rung_dist=rung_dist, rung_ttc=ttc_rung))
             new_tracks.append({'lane': lane, 'y': y, 'h': hh, 'w': ww, 't': now,
-                               'hist': hist, 'ttc': ttc})
+                               'hist': hist, 'ttc': ttc_final, 'rung_hist': rung_hist,
+                               'rung_dist': rung_dist, 'rung_ttc': ttc_rung})
         self._haz_tracks = new_tracks
+        self._rung_diag = {
+            'ok': rung_ok, 'n': len(rung_peaks), 'conf': round(rung_conf, 2),
+            'fallback': '' if rung_ok else ('no_peaks' if not rung_peaks else 'low_conf'),
+            'car_y': round(car_y, 3),
+            'peaks': [round(float(p), 3) for p in rung_peaks],
+        }
         try:
             raw.hazards = out
         except Exception:
@@ -1208,6 +1283,9 @@ class Mach25Op(BaseArcadeGameOp):
         """
         ext = float(palette.MACH25_STEER_STALL_EXTEND_S)
         vel = self._lane_vel if lane_vel is None else float(lane_vel)
+        progress = float(palette.MACH25_STEER_STALL_PROGRESS)
+        if getattr(self, '_steer_near_cone_guard', False):
+            progress = float(getattr(palette, 'MACH25_RUNG_DODGE_PROGRESS', 0.30))
         if steer_motion_against(lane, vel, self._steer_start_lane, steer_dir):
             if not self._steer_against_logged:
                 self._steer_against_logged = True
@@ -1218,7 +1296,7 @@ class Mach25Op(BaseArcadeGameOp):
         ok = steer_should_extend(
             anchor_ok, arrived, held, max_s, lane, target, steer_dir,
             self._steer_start_lane, self._steer_extended,
-            extend_s=ext, progress=float(palette.MACH25_STEER_STALL_PROGRESS),
+            extend_s=ext, progress=progress,
             lane_vel=vel)
         if ok and not self._steer_extended:
             self._steer_extended = True
@@ -1246,6 +1324,7 @@ class Mach25Op(BaseArcadeGameOp):
             self._steer_dir = 0
             self._last_released_dir = steer_dir
             self._last_release_against = bool(against)
+            self._steer_near_cone_guard = False
             self._steer_released_mono = time.monotonic()
             held = self._steer_released_mono - self._steer_started_mono
         self._log_steer_release(direction, held, steer_dir, raw, why=why)
@@ -1304,6 +1383,7 @@ class Mach25Op(BaseArcadeGameOp):
                     self._steer_dir = 0
                     self._last_released_dir = sdir
                     self._last_release_against = bool(against)
+                    self._steer_near_cone_guard = False
                     self._steer_released_mono = now_mono
                     self._timer_released = (direction, now_mono - self._steer_started_mono, sdir, why)
                 return
@@ -1456,6 +1536,12 @@ class Mach25Op(BaseArcadeGameOp):
             self._steer_warned = False
             self._steer_extended = False
             self._steer_against_logged = False
+            # 0.3.22 M70：近锥（TTC≤0.55）且本次确实朝远离锥的一侧打 → 到位判定需至少让出 0.30 道才允许松
+            self._steer_near_cone_guard = bool(
+                urgent and not brake
+                and self._near_cone_ttc <= float(PLAN_HARD_VETO_S)
+                and (self._near_cone_offset * float(steer)) <= 0.05
+            )
             self._steer_token += 1
             token = self._steer_token
             timer = threading.Timer(0.0, self._timer_release, args=(token,))

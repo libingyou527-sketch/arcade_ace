@@ -20,11 +20,112 @@ import time
 from cv2.typing import MatLike
 
 from ..data import palette
-from ..games.mach25_brain import Hazard, TrackItem
+from ..games.mach25_brain import Hazard, TrackItem, hazard_effective_y, rung_distance
 from .color_utils import Blob, find_blobs, in_hsv_range, make_mask, morph_close, morph_open, to_hsv
 
 # 基准分辨率（用于按画面面积缩放最小斑块阈值）
 _REF_AREA = 1920.0 * 1080.0
+
+
+# ------------------------------------------------------------ M66 横格透视尺
+def _chain_rung_candidates(cands: list[tuple[float, float]]) -> list[float]:
+    """从候选峰里选一条间距向车方向单调变宽的横格链（远→近升序）。
+
+    12-23 真机帧验证：绿色/橙色赛道从 y≈.52 到 .84 有 8~11 条横格，间距从 .010 递增到 .085；
+    理想 u=1/(y-yh) 等距假设在近车段偏差较大，所以直接按序数计数，但用「间距不能逆序」剔除外墙/尾焰假峰。
+    从每个候选当最近端向上回溯，取最长链；平局取显著度和更大的。
+    """
+    if not cands:
+        return []
+    ys = [float(y) for y, _p in cands]
+    proms = [float(p) for _y, p in cands]
+    order = sorted(range(len(ys)), key=lambda i: ys[i])
+    ys = [ys[i] for i in order]
+    proms = [proms[i] for i in order]
+    best: tuple[float, list[int]] | None = None
+    for si in range(len(ys)):
+        cur = si
+        chain_idx = [si]
+        gap: float | None = None
+        while True:
+            lo = ys[cur] - 0.16
+            hi = ys[cur] - 0.004
+            if gap is not None:
+                hi = ys[cur] - 0.35 * gap
+                lo = ys[cur] - 1.18 * gap
+            cand = [j for j in range(len(ys)) if lo <= ys[j] <= hi and j not in chain_idx]
+            if not cand:
+                break
+            j = max(cand, key=lambda j: ys[j])
+            gap = ys[cur] - ys[j]
+            chain_idx.append(j)
+            cur = j
+        chain_idx.sort(key=lambda i: ys[i])
+        score = len(chain_idx) + 0.02 * sum(proms[i] for i in chain_idx)
+        if best is None or score > best[0]:
+            best = (score, chain_idx)
+    return [ys[i] for i in best[1]] if best else []
+
+
+def detect_rung_peaks(rgb: MatLike) -> tuple[list[float], float]:
+    """M66：检测跑道横格 → (远到近升序归一化 y 列表, 置信度 0~1)。
+
+    取车两侧竖带（避开中央车体/尾焰）平均灰度，对纵向剖面做高通（原剖面 - 平滑基线，暗线成峰），
+    找局部峰后串成单调格距链。无 numpy 依赖之外的库；异常返回空。
+    """
+    try:
+        if not getattr(palette, 'MACH25_RUNG_ENABLED', True):
+            return [], 0.0
+        h, w = rgb.shape[:2]
+        if h < 100 or w < 100:
+            return [], 0.0
+        gray = rgb if rgb.ndim == 2 else cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        g = gray.astype(np.float32) / 255.0
+        profs = []
+        for a, b in palette.MACH25_RUNG_STRIPS:
+            x1 = max(0, min(w - 1, int(w * float(a))))
+            x2 = max(x1 + 1, min(w, int(w * float(b))))
+            profs.append(g[:, x1:x2].mean(axis=1))
+        prof = np.mean(profs, axis=0)
+        y0 = max(1, int(h * float(palette.MACH25_RUNG_Y_MIN)))
+        y1 = min(h - 1, int(h * float(palette.MACH25_RUNG_Y_MAX)))
+        if y1 - y0 < 24:
+            return [], 0.0
+        p = prof[y0:y1]
+        k = max(5, int(h * 0.030) | 1)
+        kernel = np.ones(k, dtype=np.float32) / float(k)
+        pad = k // 2
+        padded = np.pad(p, (pad, pad), mode='edge')
+        base = np.convolve(padded, kernel, mode='valid')
+        hp = base - p  # 暗线 → 正峰
+        min_prom = float(getattr(palette, 'MACH25_RUNG_MIN_PROMINENCE', 0.010))
+        min_dist = max(3, int(h * 0.004))
+        raw: list[tuple[int, float]] = []
+        for i in range(1, len(hp) - 1):
+            v = float(hp[i])
+            if v < min_prom or v < float(hp[i - 1]) or v < float(hp[i + 1]):
+                continue
+            left = float(np.min(hp[max(0, i - pad):i + 1]))
+            right = float(np.min(hp[i:min(len(hp), i + pad + 1)]))
+            prom = v - max(left, right)
+            if prom >= min_prom:
+                raw.append((i, prom))
+        # 近邻去重：同一格线宽峰保留最高
+        raw.sort(key=lambda t: -t[1])
+        kept: list[tuple[int, float]] = []
+        for i, prom in raw:
+            if any(abs(i - j) < min_dist for j, _ in kept):
+                continue
+            kept.append((i, prom))
+        kept.sort(key=lambda t: t[0])
+        cands = [((y0 + i) / float(h), prom) for i, prom in kept]
+        peaks = _chain_rung_candidates(cands)
+        n = len(peaks)
+        min_peaks = int(getattr(palette, 'MACH25_RUNG_MIN_PEAKS', 4))
+        conf = min(1.0, n / 8.0) if n >= min_peaks else 0.0
+        return peaks, conf
+    except Exception:
+        return [], 0.0
 
 
 # ------------------------------------------------------------ 车锚透视投影工具
@@ -71,6 +172,9 @@ class Mach25RawFrame:
     car_y: float = float(palette.MACH25_CAR_ROW_Y)               # M33 本帧车锚 y（蓝焰质心；缺省用标定兜底）
     purple_screen: bool = False                                  # 整屏紫（无敌态）
     anchor_ok: bool = False                                      # 0.3.9 M7：本帧蓝焰是否实测到（False=沿用旧锚/fallback）
+    rung_peaks: list[float] = field(default_factory=list)        # 0.3.22 M66：本帧横格峰 y（远→近升序）
+    rung_conf: float = 0.0                                       # 0.3.22 M66：横格尺置信度 0~1
+    rung_ok: bool = False                                        # 0.3.22 M66：峰数≥4 且 conf≥0.45
 
 
 class Mach25Vision:
@@ -150,8 +254,25 @@ class Mach25Vision:
         hazards = self._reject_hazards_on_items(hazards, items)
         hazards = self._carry_missed_hazards(hazards)
         hazards = self._reject_hazards_on_items(hazards, items)
+        # 0.3.22 M66：横格透视尺——把每个锥/道具的屏幕 y 换算为离车横格距离（保留原始 y/h/w 不变）
+        rung_peaks, rung_conf = detect_rung_peaks(rgb)
+        rung_ok = (len(rung_peaks) >= int(getattr(palette, 'MACH25_RUNG_MIN_PEAKS', 4))
+                   and rung_conf >= float(getattr(palette, 'MACH25_RUNG_MIN_CONF', 0.45)))
+        if rung_ok:
+            for hz in hazards:
+                try:
+                    hz.rung_dist = rung_distance(rung_peaks, hazard_effective_y(hz), self._car_y)
+                except Exception:
+                    hz.rung_dist = 0.0
+            for it in items:
+                try:
+                    it.rung_dist = rung_distance(rung_peaks, it.y, self._car_y)
+                except Exception:
+                    it.rung_dist = 0.0
+        # rung_ok=False 但仍有峰/低置信度时保留原值进 raw/rung 诊断，供区分「无横格」与「识别置信不足」
         return Mach25RawFrame(hazards, items, self._frame_counter, True,
-                              car_x=self._car_x, car_y=self._car_y, purple_screen=False, anchor_ok=anchor_ok)
+                              car_x=self._car_x, car_y=self._car_y, purple_screen=False, anchor_ok=anchor_ok,
+                              rung_peaks=rung_peaks, rung_conf=rung_conf, rung_ok=rung_ok)
 
     # ------------------------------------------------------------ 紫屏 / 车锚
     @staticmethod

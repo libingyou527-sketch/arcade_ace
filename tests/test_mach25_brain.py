@@ -10,8 +10,9 @@ import unittest
 
 from arcade_ace.games.mach25_brain import (Hazard, Mach25Brain, Mach25State, TrackItem, _Event, anchor_lost_expired,
                                             estimate_cone_ttc_from_track, fit_cone_shape, fit_lane_velocity, fit_lane_velocity_adaptive,
-                                            fuse_cone_observation, hazard_effective_y, hazard_ttc,
-                                            lateral_control_steer, ocr_defer_for_steer, steer_arrived,
+                                            fit_rung_approach, fuse_cone_observation, fuse_rung_ttc, hazard_effective_y,
+                                            hazard_ttc, lateral_control_steer, ocr_defer_for_steer, rung_distance,
+                                            rung_ordinal, steer_arrived,
                                             steer_arrived_predictive, steer_edge_blocked, steer_motion_against,
                                             steer_progress_ready,
                                             steer_release_reason, steer_should_extend, steer_step_target,
@@ -693,6 +694,71 @@ class TestMach25M55M59FiveLaneAndProgressGate(unittest.TestCase):
         self.assertLess(abs(v_slow), abs(v_used))
         # 空样本保持上一帧速度
         self.assertEqual(fit_lane_velocity_adaptive([], 1.2), (1.2, 1.2, 1.2))
+
+
+class TestMach25M66ToM70RungRuler(unittest.TestCase):
+    """0.3.22 M66–M70：横格序数尺/横格TTC融合/远近选道/近锥延长保护。"""
+
+    def test_m66_rung_ordinal_and_distance_count_grid_cells(self) -> None:
+        peaks = [0.50, 0.52, 0.55, 0.60, 0.70]
+        self.assertAlmostEqual(rung_ordinal(peaks, 0.60), 3.0, places=6)
+        self.assertAlmostEqual(rung_ordinal(peaks, 0.80), 5.0, places=6)
+        self.assertAlmostEqual(rung_distance(peaks, 0.60, 0.80), 2.0, places=6)
+        # 越靠近车（y 越大）横格距离越小且严格单调
+        d = [rung_distance(peaks, y, 0.80) for y in (0.55, 0.60, 0.70, 0.78)]
+        self.assertEqual(d, sorted(d, reverse=True))
+        self.assertEqual(rung_distance([], 0.60, 0.80), 0.0)
+
+    def test_m67_fit_rung_approach_rejects_nonmonotonic_and_estimates_ttc(self) -> None:
+        hist = [(0.00, 5.0), (0.10, 4.3), (0.20, 3.5), (0.30, 2.7), (0.40, 1.9)]
+        ttc, rate = fit_rung_approach(hist)
+        self.assertGreater(ttc, 0.15)
+        self.assertLess(ttc, 0.45)
+        self.assertGreater(rate, 5.0)
+        # 回升/不单调 → 不输出 TTC
+        self.assertEqual(fit_rung_approach([(0, 3.0), (0.1, 3.4), (0.2, 2.9), (0.3, 2.5)]), (0.0, 0.0))
+        # 样本不足/时间跨度不足 → 不输出
+        self.assertEqual(fit_rung_approach([(0, 3.0), (0.1, 2.0), (0.2, 1.0)]), (0.0, 0.0))
+
+    def test_m67_fuse_rung_ttc_policy(self) -> None:
+        # 接近时按 0.65/0.35 融合
+        v = fuse_rung_ttc(0.50, 0.45, rung_dist=3.0)
+        self.assertAlmostEqual(v, 0.65 * 0.45 + 0.35 * 0.50, places=6)
+        # 不一致：更早且近（≤4.5格）→ 允许拉早保命
+        self.assertAlmostEqual(fuse_rung_ttc(0.80, 0.30, rung_dist=2.0), 0.30, places=6)
+        # 不一致：横格想往后拖 → 保留旧模型，不硬切
+        self.assertAlmostEqual(fuse_rung_ttc(0.30, 0.80, rung_dist=2.0), 0.30, places=6)
+        # 不一致：远距离（>4.5格）→ 只记录不覆盖
+        self.assertAlmostEqual(fuse_rung_ttc(0.80, 0.30, rung_dist=6.0), 0.80, places=6)
+        # 置信度不足/无旧值
+        self.assertAlmostEqual(fuse_rung_ttc(0.80, 0.30, 2.0, True, 0.2), 0.80, places=6)
+        self.assertAlmostEqual(fuse_rung_ttc(0.0, 0.35, 2.0), 0.35, places=6)
+
+    def test_m68_rung_ttc_on_far_cone_triggers_lane_plan_dodge(self) -> None:
+        # y 只有 0.60（旧纵速口径看似还早），但横格 TTC=0.25 → 必须立即选邻道
+        b = Mach25Brain('high_score', m3_enabled=True)
+        st = Mach25State(lane=0.0, lane_vel=0.0, lane_count=5,
+                         hazards=[Hazard(0.0, 0.60, h=0.05, ttc=0.25, rung_dist=1.8, rung_ttc=0.25)])
+        self.assertAlmostEqual(hazard_ttc(st.hazards[0], 0.35), 0.25, places=6)
+        act = b.plan_lane(st, y_rate=0.35)
+        self.assertIsNotNone(act)
+        self.assertNotEqual(act.steer, 0)
+        self.assertTrue(act.reason.startswith('lane_plan'))
+
+    def test_m70_near_cone_dodge_progress_extends_until_real_clearance(self) -> None:
+        # 已按满 max_s，但只挪了 0.15 道：默认 0.05→不延长；M70 近锥要求 0.30→延长
+        base = dict(anchor_ok=True, arrived=False, held=0.30, max_s=0.24, lane=0.15, target=1.0,
+                    steer_dir=1, start_lane=0.0, extended=False)
+        self.assertFalse(steer_should_extend(**base, progress=0.05))
+        self.assertTrue(steer_should_extend(**base, progress=0.30))
+        # 反向滑行仍按 M46 绝不延长
+        self.assertFalse(steer_should_extend(anchor_ok=True, arrived=False, held=0.30, max_s=0.24,
+                                             lane=-0.05, target=1.0, steer_dir=1, start_lane=0.0,
+                                             extended=False, progress=0.30))
+        # 已挪够 0.30 道则不延长
+        self.assertFalse(steer_should_extend(anchor_ok=True, arrived=False, held=0.30, max_s=0.24,
+                                             lane=0.31, target=1.0, steer_dir=1, start_lane=0.0,
+                                             extended=False, progress=0.30))
 
 
 if __name__ == '__main__':

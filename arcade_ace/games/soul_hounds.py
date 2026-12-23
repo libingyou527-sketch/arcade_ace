@@ -71,7 +71,9 @@ _HOUNDS_URGENT_REASONS = ('dodge_drop', 'overhead_break_up', 'hit_spartan', 'bre
                           'breakout_side', 'breakout_up', 'breakout_jump', 'laser',
                           'white_escape', 'white_escape_jump', 'falling_block_escape', 'falling_white_escape',
                           # 0.3.21 H30/H33/H34：未知格最后逃生 / 低能量向下挖 / 振荡强制产出，不受 H1 稳定门控压制
-                          'dodge_drop_unknown', 'energy_dig', 'anti_oscillation_dig', 'anti_oscillation_drop')
+                          'dodge_drop_unknown', 'energy_dig', 'anti_oscillation_dig', 'anti_oscillation_drop',
+                          # 0.3.22 H36：封路口袋唯一出口横移/挖出，属紧急逃生，用长按并跳过稳定门控
+                          'pocket_escape')
 _HOUNDS_DEFER_KINDS = ('dig_down', 'dig_left', 'dig_right', 'dig_up')  # H14：drop 立即发（下落加速/下落攻击安全且提速）
 # 0.3.8 H2：生命减少时把最近 1.5s 诊断环形缓冲落盘（限条数/大小，每局最多 3 次；不是每帧写盘）
 HOUNDS_RING_SECONDS = 1.5
@@ -405,6 +407,14 @@ class SoulHoundsOp(BaseArcadeGameOp):
                 'vision_ms': round(self._last_vision_ms, 1),
                 'dec_ms': round(self._last_dec_ms, 2),
                 'loop_ms': round(self._last_loop_ms, 1),
+                # 0.3.22 H36/H38：封路口袋出口评估 + 斯巴达 need/确认状态
+                'pocket': dict(getattr(self.brain, '_pocket_diag', {}) or {}),
+                'spartan': {
+                    'pos': (list(self.brain._spartan_pos)
+                            if getattr(self.brain, '_spartan_pos', None) is not None else None),
+                    'hits': int(getattr(self.brain, '_spartan_hits', 0)),
+                    'need': int(getattr(self.brain, '_spartan_need', 0)),
+                },
             }
             self._ring.append(rec)
             cutoff = now - base - HOUNDS_RING_SECONDS

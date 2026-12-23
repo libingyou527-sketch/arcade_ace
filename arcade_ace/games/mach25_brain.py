@@ -490,6 +490,8 @@ class Hazard:
     w: float = 0.0
     y_est: float = 0.0
     ttc: float = 0.0
+    rung_dist: float = 0.0   # 0.3.22 M66：本帧离车横格距离（正=在前方；0=无效）
+    rung_ttc: float = 0.0    # 0.3.22 M67：横格距离序列拟合出的 TTC（秒；0=未估计）
 
 
 def hazard_effective_y(h: Hazard) -> float:
@@ -504,6 +506,110 @@ def hazard_ttc(h: Hazard, y_rate: float = 0.35, car_y: float = 0.84) -> float:
         return max(0.0, min(_CONE_TTC_MAX_S, ttc))
     rate = max(0.14, min(1.2, float(y_rate or 0.35)))
     return max(0.0, (float(car_y) - hazard_effective_y(h)) / rate)
+
+
+def rung_ordinal(peaks: list[float], y: float) -> float:
+    """M66：把屏幕 y 映射到「横格序数」——peaks 为从远到近升序的横格 y（归一化）。
+
+    直接数可见横格：最远峰=0，下一格=1……；峰间/两端用相邻格距线性插值/外推。
+    这样不要求跑道在 u=1/(y-yh) 空间严格等距（真机弯道/坡道格距比理想透视更大），
+    仍能给出连续的「离车几格」刻度。
+    """
+    ys = [float(v) for v in peaks if 0.0 < float(v) < 1.0]
+    ys.sort()
+    if not ys:
+        return 0.0
+    y = float(y)
+    if len(ys) == 1:
+        return (y - ys[0]) / max(0.02, ys[0] * 0.25)
+    if y <= ys[0]:
+        gap = max(1e-4, ys[1] - ys[0])
+        return (y - ys[0]) / gap
+    if y >= ys[-1]:
+        gap = max(1e-4, ys[-1] - ys[-2])
+        return float(len(ys) - 1) + (y - ys[-1]) / gap
+    for i in range(len(ys) - 1):
+        if ys[i] <= y <= ys[i + 1]:
+            span = max(1e-6, ys[i + 1] - ys[i])
+            return float(i) + (y - ys[i]) / span
+    return float(len(ys) - 1)
+
+
+def rung_distance(peaks: list[float], y_obj: float, y_car: float) -> float:
+    """M66：物体到车的横格距离（正=在前方；车已压过则返回 0）。"""
+    if not peaks or len(peaks) < 2:
+        return 0.0
+    try:
+        d = rung_ordinal(peaks, float(y_car)) - rung_ordinal(peaks, float(y_obj))
+    except Exception:
+        return 0.0
+    return max(0.0, float(d))
+
+
+def fuse_rung_ttc(ttc_old: float, ttc_rung: float, rung_dist: float = 0.0,
+                  rung_ok: bool = True, conf: float = 1.0, min_conf: float = 0.45) -> float:
+    """M67：把横格 TTC 与旧尺寸/纵速 TTC 融合。
+
+    - 横格低置信/无有效拟合 → 完全回退旧模型；
+    - 两者接近（差 ≤40%）→ 0.65 横格 + 0.35 旧值；
+    - 差 >40%：只允许横格在「更早且离车 ≤4.5 格」时把 TTC 提前（保命），
+      其余情况沿用旧值并交由 ring 记录偏差，避免横格噪声把 TTC 往后拖或硬切抖动。
+    """
+    try:
+        old = float(ttc_old or 0.0)
+        rung = float(ttc_rung or 0.0)
+        if (not rung_ok) or float(conf or 0.0) < float(min_conf) or rung <= 0.0:
+            return max(0.0, old)
+        if old <= 0.0:
+            return rung
+        if abs(rung - old) <= 0.40 * max(old, 0.10):
+            return 0.65 * rung + 0.35 * old
+        if rung < old and float(rung_dist or 0.0) <= 4.5:
+            return rung
+        return old
+    except Exception:
+        return max(0.0, float(ttc_old or 0.0))
+
+
+def fit_rung_approach(history: list[tuple[float, float]]) -> tuple[float, float]:
+    """M67：用逐锥横格距离序列 (t, R) 拟合逼近速度与 TTC。
+
+    R 随物体接近车而减小；要求最近 4~5 帧 R 总体下降、单次不回升 >8%，线性拟合斜率 <0，
+    返回 (ttc, rung_rate_per_s)；样本不足/不单调/残差大返回 (0, 0)。
+    """
+    if not history:
+        return 0.0, 0.0
+    tail = list(history)[-_CONE_TTC_TRACK_N:]
+    pts = [(float(t), float(r)) for (t, r) in tail if float(r) > 0.03]
+    if len(pts) < 4:
+        return 0.0, 0.0
+    if pts[-1][0] - pts[0][0] < 0.09:
+        return 0.0, 0.0
+    rs = [p[1] for p in pts]
+    if rs[-1] >= rs[0] * 0.94 or any(rs[i + 1] > rs[i] * 1.08 for i in range(len(rs) - 1)):
+        return 0.0, 0.0
+    t_last = pts[-1][0]
+    xs = [t - t_last for (t, _r) in pts]
+    n = float(len(pts))
+    sx = sum(xs)
+    sy = sum(rs)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * r for x, r in zip(xs, rs))
+    den = n * sxx - sx * sx
+    if abs(den) < 1e-9:
+        return 0.0, 0.0
+    slope = (n * sxy - sx * sy) / den
+    intercept = (sy - slope * sx) / n
+    if slope >= -0.05 or intercept <= 0.0:
+        return 0.0, 0.0
+    ttc = -intercept / slope
+    if not (_CONE_TTC_MIN_S <= ttc <= _CONE_TTC_MAX_S - 0.05):
+        return 0.0, 0.0
+    mean_r = sum(rs) / n
+    rms = math.sqrt(sum((r - (intercept + slope * x)) ** 2 for x, r in zip(xs, rs)) / n)
+    if rms > 0.30 * max(mean_r, 1e-6):
+        return 0.0, 0.0
+    return float(ttc), float(-slope)
 
 
 def fuse_cone_observation(y: float, h: float, y_prev: float | None, h_prev: float | None,
@@ -625,6 +731,7 @@ class TrackItem:
     kind: str
     lane: float
     y: float
+    rung_dist: float = 0.0   # 0.3.22 M66：道具离车横格距离（诊断/测试用）
 
 
 @dataclass

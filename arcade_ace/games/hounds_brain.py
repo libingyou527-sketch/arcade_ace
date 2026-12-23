@@ -109,6 +109,11 @@ HOUNDS_MOVE_ESCAPE_THROTTLE_S = 0.14
 OSC_WINDOW_S = 1.2
 OSC_MIN_COL_CHANGES = 4
 ESCAPE_UNKNOWN_COST = 50.0     # H30：邻格 OTHER 只作最后逃生备选（成本远高于普通格/软块）
+# 0.3.22 H35–H39：裂纹斯巴达只差 1 下、确认帧硬等待、封路口袋按可达深度选出口、动作防打断
+SPARTAN_LOCK_S = 0.65                 # H38：刚打斯巴达后同目标动作保护窗口（防 breakout/switch 抢拍）
+POCKET_BARRIER_LOOKAHEAD = 3          # H36：向下检查几行寻找「整行 HARD/不可挖、仅一列缺口」的封路墙
+H38_MOVE_FAIL_BLACKLIST = 2           # H38：横移连续失败次数阈值（远离出口方向短时拉黑）
+H38_OPPOSITE_BLOCK_S = 1.0
 
 
 def is_soft(cell: int) -> bool:
@@ -393,8 +398,10 @@ class HoundsBrain:
         # 斯巴达 5 连击记账
         self._spartan_pos: tuple[int, int] | None = None
         self._spartan_hits: int = 0
+        self._spartan_need: int = SPARTAN_HITS_TO_BREAK   # H35：S 需 5 下，初始即为 C 时只需 1 下
         self._spartan_clear_frames: int = 0
         self._spartan_over_frames: int = 0
+        self._spartan_last_dig_at: float = 0.0            # H38：最近一次确认命中斯巴达的时刻（单调钟）
         self._exhausted: set[tuple[int, int]] = set()
         # 百层石块 / 通用无敌块拉黑
         self._layer_pos: tuple[int, int] | None = None
@@ -430,6 +437,13 @@ class HoundsBrain:
         self._osc_hist: list[tuple[float, int, int]] = []
         self._osc_last_pos: tuple[int, int] | None = None
         self._osc_forbid_cols: set[int] = set()
+        # 0.3.22 H36/H37：封路口袋出口评估（每帧 decide 开头刷新）
+        self._pocket_active: bool = False
+        self._pocket_exit_col: int | None = None
+        self._pocket_barrier_row: int | None = None
+        self._pocket_best: HoundsAction | None = None
+        self._pocket_options: list[dict] = []
+        self._pocket_diag: dict = {}
 
     # ------------------------------------------------------------ 公共入口
     def decide(self, state: HoundsState) -> HoundsAction:
@@ -469,6 +483,7 @@ class HoundsBrain:
         self._sync_tracking(state, r, c)
         self._expire_move_blocks()
         self._update_oscillation(r, c)
+        self._update_pocket(state, r, c)
 
         # 1) 当前格头顶紧贴/隔 1 格有可落块：先逃（横移到安全列 → 向下闪 → 跳）。
         # H13：gap≥2 的悬块不触发 immediate escape（只由 _cell_penalty 计 55 分 → 与 _walk_in_safe 对齐，
@@ -644,8 +659,12 @@ class HoundsBrain:
                 continue   # H27：目标列正在抖动（可能下落）不贪吃
             if allow_unsafe or self._walk_in_safe(state, r, nc):
                 if cell == int(HoundCell.POMEGRANATE):
-                    return HoundsAction(kind, f'adjacent_pomegranate_{side}')
-                return HoundsAction(kind, f'adjacent_item_{side}')
+                    act = HoundsAction(kind, f'adjacent_pomegranate_{side}')
+                else:
+                    act = HoundsAction(kind, f'adjacent_item_{side}')
+                if self._pocket_blocks_collectible(state, r, c, act):
+                    continue   # H37：封路口袋/能量危急时不为侧边道具远离出口
+                return act
         return None
 
     # 兼容旧调用名（H19 单测/外部脚本）
@@ -687,11 +706,168 @@ class HoundsBrain:
                 if other and abs(other[0] - c) == 1:
                     self._osc_forbid_cols = {int(other[0])}
 
+    def _pocket_col_allowed(self, state: HoundsState, c: int) -> bool:
+        """H36：封路口袋中，狗与唯一出口列之间的列（含出口）不受 H34 振荡禁列惩罚/拦截。"""
+        if not self._pocket_active or self._pocket_exit_col is None or state.dog_pos is None:
+            return False
+        dc = int(state.dog_pos[1])
+        lo, hi = min(dc, int(self._pocket_exit_col)), max(dc, int(self._pocket_exit_col))
+        return lo <= int(c) <= hi
+
     def _moves_into_forbidden(self, c: int, action: HoundsAction) -> bool:
         if action.kind == 'move_left':
-            return (c - 1) in self._osc_forbid_cols
-        if action.kind == 'move_right':
-            return (c + 1) in self._osc_forbid_cols
+            nc = c - 1
+        elif action.kind == 'move_right':
+            nc = c + 1
+        else:
+            return False
+        if nc not in self._osc_forbid_cols:
+            return False
+        # H36：封路口袋的唯一出口路径列可临时绕过 H34 振荡禁列（否则唯一活路被禁死）
+        if self._pocket_active and self._pocket_exit_col is not None:
+            lo = min(int(c), int(self._pocket_exit_col))
+            hi = max(int(c), int(self._pocket_exit_col))
+            if lo <= nc <= hi:
+                return False
+        return True
+
+    # ------------------------------------------------------------ H36/H37 封路口袋出口
+    def _pocket_barrier(self, state: HoundsState, r: int) -> tuple[int | None, int | None]:
+        """H36：找狗下方最近的「整行 HARD/不可挖/无敌块，仅剩一列缺口」封路墙。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        for rr in range(r + 1, min(rows, r + 1 + POCKET_BARRIER_LOOKAHEAD)):
+            gaps: list[int] = []
+            for cc in range(cols):
+                cell = int(grid[rr][cc])
+                pos = (rr, cc)
+                blocked = (int(cell) == int(HoundCell.HARD) or is_spike(cell)
+                           or pos in self._blocked_layers or self._is_invincible(pos))
+                if not blocked:
+                    gaps.append(cc)
+            if len(gaps) == 1:
+                return rr, gaps[0]
+        return None, None
+
+    def _probe_exit_options(self, state: HoundsState, r: int, c: int) -> list[dict]:
+        """H36：对每个相邻可执行动作，模拟执行后从落点可达的最深行（relaxed 可达图）。"""
+        rows, cols, grid = state.rows, state.cols, state.grid
+        center = (cols - 1) / 2.0
+        out: list[dict] = []
+        probes: list[tuple[str, str, int, int, float]] = []
+        for step, move_name, dig_name in ((-1, 'move_left', 'dig_left'), (1, 'move_right', 'dig_right')):
+            nc = c + step
+            if not (0 <= nc < cols):
+                continue
+            cell = int(grid[r][nc])
+            if is_spike(cell):
+                continue
+            if is_walkable(cell):
+                if self._edge_blocked((r, c), move_name):
+                    continue
+                probes.append((move_name, move_name, r, nc, 1.0))
+            else:
+                cost = self._dig_cost(state, (r, nc), cell, from_pos=(r, c))
+                if cost > 0.0:
+                    probes.append((dig_name, 'dig_side', r, nc, cost))
+        if r + 1 < rows:
+            cell = int(grid[r + 1][c])
+            if not is_spike(cell):
+                if is_walkable(cell):
+                    probes.append(('drop', 'drop', r + 1, c, 1.0))
+                else:
+                    cost = self._dig_cost(state, (r + 1, c), cell, from_pos=(r, c))
+                    if cost > 0.0:
+                        probes.append(('dig_down', 'dig_down', r + 1, c, cost))
+        if r - 1 >= 0:
+            cell = int(grid[r - 1][c])
+            cost = self._dig_cost(state, (r - 1, c), cell, from_pos=(r, c))
+            if cost > 0.0 and not is_spike(cell):
+                probes.append(('dig_up', 'dig_up', r - 1, c, cost))
+        for kind, probe_kind, tr, tc, cost in probes:
+            reach = self._reach_map(state, relaxed=True, start=(tr, tc))
+            max_r = max((rr for rr, _cc in reach), default=tr)
+            score = (max_r - r) * 100.0 - min(40.0, cost) * 0.5 - 0.05 * abs(tc - center)
+            out.append({'kind': kind, 'probe_kind': probe_kind, 'target': (tr, tc), 'cost': cost,
+                        'max_r': max_r, 'score': score})
+        out.sort(key=lambda z: (-z['score'], abs(z['target'][1] - center)))
+        return out
+
+    def _update_pocket(self, state: HoundsState, r: int, c: int) -> None:
+        """H36：刷新封路口袋状态与出口列（每帧 decide 开头 + _forced_breakout 直接调用时）。"""
+        barrier_row, bar_gap = self._pocket_barrier(state, r)
+        options = self._probe_exit_options(state, r, c)
+        self._pocket_options = list(options)
+        deeper = [o for o in options if o['max_r'] > r]
+        best = deeper[0] if deeper else (options[0] if options else None)
+        dead_side = any(o['probe_kind'] == 'move' and o['max_r'] <= r for o in options)
+        deep_cols = {o['target'][1] for o in deeper}
+        self._pocket_active = bool(
+            barrier_row is not None
+            or (dead_side and best is not None and best['max_r'] > r and len(deep_cols) == 1)
+        )
+        if bar_gap is not None:
+            # H36：HARD 封路墙唯一缺口列才是真正的 exit_col（哪怕眼前第一步是先打墙前一块）
+            self._pocket_exit_col = int(bar_gap)
+        elif best is not None and best['max_r'] > r:
+            self._pocket_exit_col = int(best['target'][1])
+        else:
+            self._pocket_exit_col = None
+        self._pocket_barrier_row = barrier_row
+        self._pocket_best = self._pocket_action_from_option(best) if best is not None else None
+        self._pocket_diag = {
+            'active': bool(self._pocket_active),
+            'exit_col': self._pocket_exit_col,
+            'barrier_row': barrier_row,
+            'gap_col': bar_gap,
+            'best': None if best is None else {'kind': best['kind'], 'max_r': best['max_r'],
+                                               'target': list(best['target'])},
+            'depth_options': [{'kind': o['kind'], 'max_r': o['max_r'], 'target': list(o['target'])}
+                              for o in options[:4]],
+        }
+
+    def _pocket_action_from_option(self, opt: dict | None) -> HoundsAction | None:
+        if opt is None:
+            return None
+        kind = str(opt['kind'])
+        if kind == 'move_left':
+            return HoundsAction('move_left', 'pocket_escape' if self._pocket_active else 'breakout_side')
+        if kind == 'move_right':
+            return HoundsAction('move_right', 'pocket_escape' if self._pocket_active else 'breakout_side')
+        if kind == 'drop':
+            return HoundsAction('drop', 'pocket_escape' if self._pocket_active else 'breakout_side')
+        if kind == 'dig_down':
+            return HoundsAction('dig_down', 'breakout_dig')
+        if kind in ('dig_left', 'dig_right'):
+            return HoundsAction(kind, 'pocket_escape' if self._pocket_active else 'breakout_side')
+        if kind == 'dig_up':
+            return HoundsAction('dig_up', 'breakout_up')
+        return None
+
+    def _pocket_blocks_collectible(self, state: HoundsState, r: int, c: int,
+                                   action: HoundsAction) -> bool:
+        """H37：封路口袋或能量危急时，吃道具动作不得远离唯一出口；石榴在出口方向/本身允许。"""
+        if action.kind == 'move_left':
+            nc = c - 1
+        elif action.kind == 'move_right':
+            nc = c + 1
+        else:
+            return False
+        exit_c = self._pocket_exit_col
+        if self._pocket_active and exit_c is not None:
+            if abs(nc - exit_c) > abs(c - exit_c):
+                return True
+            if exit_c == c:
+                return True   # 已在出口列：任何横向吃道具都是偏离
+            return False
+        # 能量危急但非口袋：只拦「远离出口方向」的问号币/普通道具，石榴本身回能允许
+        if exit_c is not None and getattr(state, 'energy', None) is not None:
+            try:
+                critical = float(state.energy) <= self.energy_warn_seconds * (3.0 if self.profile == 'safe' else 1.0) * 0.5
+            except Exception:
+                critical = False
+            if critical and action.reason.startswith(('adjacent_item', 'item_path')):
+                if abs(nc - exit_c) > abs(c - exit_c):
+                    return True
         return False
 
     def _anti_oscillation_action(self, state: HoundsState, r: int, c: int,
@@ -827,8 +1003,8 @@ class HoundsBrain:
         sh = self._shaking_info.get(c)
         if sh is not None and int(sh[0]) < r:
             pen += SHAKE_COLUMN_PENALTY
-        # H34：振荡保护期内禁止作为寻路落点
-        if c in self._osc_forbid_cols:
+        # H34：振荡保护期内禁止作为寻路落点（H36：封路口袋出口路径列例外）
+        if c in self._osc_forbid_cols and not self._pocket_col_allowed(state, c):
             pen += 120.0
         return pen
 
@@ -972,13 +1148,18 @@ class HoundsBrain:
         if is_spartan(cell):
             if pos in self._exhausted:
                 return 0.0
+            need = SPARTAN_HITS_TO_BREAK
             if self._spartan_pos == pos:
-                if self._spartan_hits >= SPARTAN_HITS_TO_BREAK:
-                    # 已打满 5 下还在画面上：等 2 帧确认（视觉延迟），绝不发第 6 下
+                need = max(1, int(self._spartan_need))
+                if self._spartan_hits >= need:
+                    # 已打满所需次数还在画面上：等确认帧（视觉延迟），绝不发第 6 下（或裂纹第 2 下）
                     return 0.0
                 if self._spartan_hits > 0:
-                    return float(SPARTAN_HITS_TO_BREAK - self._spartan_hits)
-            return float(SPARTAN_HITS_TO_BREAK)
+                    return float(need - self._spartan_hits)
+            elif cell == int(HoundCell.SPARTAN_CRACKED):
+                # H35：尚未开打、初始视觉即裂纹 C → 寻路按只需 1 下计
+                need = 1
+            return float(need)
         if is_layer(cell):
             if pos in self._blocked_layers:
                 return 0.0
@@ -1025,9 +1206,10 @@ class HoundsBrain:
                     out.append((r + 1, c, 'dig_down', cost + self._cell_penalty(state, r + 1, c)))
         return out
 
-    def _reach_map(self, state: HoundsState, relaxed: bool = False) -> dict[tuple[int, int], tuple[float, str]]:
+    def _reach_map(self, state: HoundsState, relaxed: bool = False,
+                   start: tuple[int, int] | None = None) -> dict[tuple[int, int], tuple[float, str]]:
         """Dijkstra（格子 ≤63）：{(r,c): (最小代价, 从起点到这里的第一个动作)}。"""
-        start = state.dog_pos
+        start = state.dog_pos if start is None else start
         if start is None:
             return {}
         best: dict[tuple[int, int], tuple[float, str]] = {start: (0.0, '')}
@@ -1088,8 +1270,11 @@ class HoundsBrain:
             cell = int(self._cell_type(grid, rows, cols, r + 1, c))
             if is_spartan(cell):
                 hits = self._spartan_hits_for((r + 1, c))
+                need = self._spartan_need_for((r + 1, c))
+                if self._spartan_pos != (r + 1, c) and cell == int(HoundCell.SPARTAN_CRACKED):
+                    need = 1
                 return HoundsAction('dig_down',
-                                    'break_spartan' if hits + 1 >= SPARTAN_HITS_TO_BREAK else 'hit_spartan')
+                                    'break_spartan' if hits + 1 >= need else 'hit_spartan')
             if is_layer(cell):
                 return HoundsAction('dig_down', 'unlock_layer')
             return HoundsAction('dig_down', 'dig_soft')
@@ -1101,11 +1286,50 @@ class HoundsBrain:
             return HoundsAction(first, f'dig_col_{nc}')
         return None
 
+    def _spartan_recently_hit(self, state: HoundsState, r: int, c: int) -> bool:
+        """H38：刚打过的斯巴达目标仍在邻格且未清掉 → 禁止换道/breakout 抢拍。"""
+        sp = self._spartan_pos
+        if sp is None or self._spartan_last_dig_at <= 0.0:
+            return False
+        if time.monotonic() - self._spartan_last_dig_at > SPARTAN_LOCK_S:
+            return False
+        if abs(sp[0] - r) + abs(sp[1] - c) != 1:
+            return False
+        cell = int(self._cell_type(state.grid, state.rows, state.cols, sp[0], sp[1]))
+        if is_walkable(cell) or is_spike(cell):
+            return False
+        return bool(self._spartan_hits > 0
+                    or time.monotonic() - self._spartan_last_dig_at <= 0.30)
+
     def _forced_breakout(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
-        """0.3.20 H28：困死超时强制出洞：无头顶威胁邻列 > 挖下方任意软块 > 带头顶风险横移。"""
+        """0.3.20 H28 + 0.3.22 H36/H38：困死超时强制出洞（先选可达最深出口，再走旧优先级）。"""
         rows, cols, grid = state.rows, state.cols, state.grid
-        # 1) 优先横移到无头顶悬块/无抖动威胁的空格邻列（避开已知横移失败方向）
-        for step in (self._prev_dir if self._prev_dir else -1, -(self._prev_dir if self._prev_dir else -1)):
+        self._update_pocket(state, r, c)
+        if self._spartan_recently_hit(state, r, c):
+            return HoundsAction('wait', 'spartan_confirm_hold')
+        # H36：候选动作按可达最深行评分；右侧死路（max_r≤r）不会排在左出口前
+        for opt in sorted(self._pocket_options, key=lambda z: -z['score']):
+            if opt['max_r'] <= r:
+                continue
+            act = self._pocket_action_from_option(opt)
+            if act is None:
+                continue
+            tr, tc = opt['target']
+            if act.kind in ('move_left', 'move_right'):
+                if self._edge_blocked((r, c), act.kind) or not self._walk_in_safe(state, r, tc):
+                    continue
+                if (tc in self._osc_forbid_cols
+                        and not (self._pocket_active and tc == self._pocket_exit_col)):
+                    continue
+            elif act.kind == 'drop':
+                if not self._walk_in_safe(state, tr, tc):
+                    continue
+            return act
+        # 1) 优先横移到无头顶悬块/无抖动威胁的空格邻列（靠近出口的方向优先）
+        steps = [1, -1] if (self._pocket_exit_col is not None and self._pocket_exit_col > c) else [-1, 1]
+        if self._prev_dir in (-1, 1):
+            steps = [self._prev_dir, -self._prev_dir]
+        for step in steps:
             if step not in (-1, 1):
                 step = 1 if step > 0 else -1
             nc = c + step
@@ -1123,7 +1347,7 @@ class HoundsBrain:
                 self._prev_dir = 0
                 return HoundsAction('dig_down', 'breakout_dig')
         # 3) 带头顶风险的可走邻列（仍避开地刺/边墙/已拉黑方向）
-        for step in (-1, 1):
+        for step in steps:
             nc = c + step
             kind = 'move_left' if step < 0 else 'move_right'
             if not (0 <= nc < cols) or nc in self._osc_forbid_cols or self._edge_blocked((r, c), kind):
@@ -1163,6 +1387,9 @@ class HoundsBrain:
                 if self._stuck_wait_since <= 0:
                     self._stuck_wait_since = now
                 return breakout
+        # H35/H38：斯巴达刚命中保护期内（含 2 帧确认）强制等待，不让 explore/jump 插队
+        if self._spartan_recently_hit(state, r, c):
+            return HoundsAction('wait', 'spartan_confirm_hold')
         # 0.3.9 H11：没有更深路径时先挖开身边可挖块继续找路（低能量不再原地 stuck_wait）
         low_energy = state.energy is not None and state.energy <= self.energy_warn_seconds * 2.0
         if low_energy and r + 1 < rows:
@@ -1192,13 +1419,29 @@ class HoundsBrain:
     def _spartan_hits_for(self, pos: tuple[int, int]) -> int:
         return self._spartan_hits if self._spartan_pos == pos else 0
 
+    def _spartan_need_for(self, pos: tuple[int, int]) -> int:
+        """H35：该位置的斯巴达还需要几下；完整 S=5，初次识别即裂纹 C=1。"""
+        if self._spartan_pos == pos:
+            return max(1, int(self._spartan_need))
+        return SPARTAN_HITS_TO_BREAK
+
     def _spartan_combo_action(self, state: HoundsState, r: int, c: int) -> HoundsAction | None:
+        """H35：连击打到 need 下；打满后画面未消失先返回 wait/spartan_confirm_hold（防 fallback 抢拍）。"""
         sp = self._spartan_pos
         if sp is None or sp in self._exhausted:
             return None
-        if not (0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK):
+        need = max(1, int(self._spartan_need))
+        adjacent = abs(sp[0] - r) + abs(sp[1] - c) == 1
+        if not adjacent:
             return None
-        if abs(sp[0] - r) + abs(sp[1] - c) != 1:
+        cell = int(self._cell_type(state.grid, state.rows, state.cols, sp[0], sp[1]))
+        if self._spartan_hits >= need:
+            # H35：第 5 下（或裂纹第 1 下）已发出，等 2 帧视觉清除；期间必须原地等待，
+            # 绝不落入 _fallback_action 的 breakout_side / 吃道具 / 环境箱。
+            if not is_walkable(cell):
+                return HoundsAction('wait', 'spartan_confirm_hold')
+            return None
+        if not (0 < self._spartan_hits < need):
             return None
         dr, dc = sp[0] - r, sp[1] - c
         if dr == 1:
@@ -1209,7 +1452,7 @@ class HoundsBrain:
             kind = 'dig_left'
         else:
             kind = 'dig_right'
-        reason = 'break_spartan' if self._spartan_hits + 1 >= SPARTAN_HITS_TO_BREAK else 'hit_spartan'
+        reason = 'break_spartan' if self._spartan_hits + 1 >= need else 'hit_spartan'
         return HoundsAction(kind, reason)
 
     # ------------------------------------------------------------ 地刺 / 石榴
@@ -1257,6 +1500,9 @@ class HoundsBrain:
                 continue
             cand = ((cost, 0 if cell == int(HoundCell.POMEGRANATE) else 1,
                      abs(r - start[0]) + abs(c - start[1])), first, cell)
+            act_probe = self._action_for_step(state, first)
+            if act_probe is not None and self._pocket_blocks_collectible(state, start[0], start[1], act_probe):
+                continue   # H37：不为道具偏离封路口袋唯一出口
             if best is None or cand[0] < best[0]:
                 best = cand
         # 目标被悬块压住/直走不安全：走到目标四邻的可达安全格，下一帧做相邻吃
@@ -1277,6 +1523,10 @@ class HoundsBrain:
                             continue
                         cand = ((cost + 0.25, 0 if cell == int(HoundCell.POMEGRANATE) else 1,
                                  abs(nr - start[0]) + abs(nc - start[1])), first, cell)
+                        act_probe = self._action_for_step(state, first)
+                        if act_probe is not None and self._pocket_blocks_collectible(
+                                state, start[0], start[1], act_probe):
+                            continue
                         if best is None or cand[0] < best[0]:
                             best = cand
         if best is None:
@@ -1366,6 +1616,14 @@ class HoundsBrain:
             self._last_sent_kind = action.kind
             self._last_sent_pos = pos
             self._same_send_count = 1
+        # H38：横移连续失败 2 次，且已知出口在反方向 → 短时拉黑「远离出口」的那侧
+        if (self._same_send_count >= H38_MOVE_FAIL_BLACKLIST
+                and self._pocket_active and self._pocket_exit_col is not None):
+            exit_dir = (1 if self._pocket_exit_col > pos[1]
+                        else (-1 if self._pocket_exit_col < pos[1] else 0))
+            act_dir = 1 if action.kind == 'move_right' else -1
+            if exit_dir != 0 and act_dir == -exit_dir:
+                self._move_block_until[(pos, action.kind)] = time.monotonic() + H38_OPPOSITE_BLOCK_S
         if self._same_send_count >= MOVE_FAIL_LIMIT:
             self._move_block_until[(pos, action.kind)] = time.monotonic() + MOVE_BLOCK_S
             self._same_send_count = 0
@@ -1377,20 +1635,25 @@ class HoundsBrain:
         cell_type = int(cell_type)
         pos = (r, c)
         if is_spartan(cell_type):
-            if self._spartan_pos == pos:
+            if self._spartan_pos == pos and self._spartan_hits > 0:
                 self._spartan_hits += 1
             else:
                 self._spartan_pos = pos
+                # H35：初始画面已是裂纹 C → 只需 1 下；初始完整紫火心 S → 5 下
+                self._spartan_need = (1 if cell_type == int(HoundCell.SPARTAN_CRACKED)
+                                      else SPARTAN_HITS_TO_BREAK)
                 self._spartan_hits = 1
             self._spartan_clear_frames = 0
             self._spartan_over_frames = 0
+            self._spartan_last_dig_at = time.monotonic()
             return
         # 斯巴达受击后视觉常把它改判成普通块/硬块：仍算续击，否则永远打不满 5 下
-        if (self._spartan_pos == pos and 0 < self._spartan_hits < SPARTAN_HITS_TO_BREAK
+        if (self._spartan_pos == pos and 0 < self._spartan_hits < max(1, self._spartan_need)
                 and not is_walkable(cell_type) and not is_layer(cell_type)):
             self._spartan_hits += 1
             self._spartan_clear_frames = 0
             self._spartan_over_frames = 0
+            self._spartan_last_dig_at = time.monotonic()
             return
         if is_layer(cell_type):
             if self._layer_pos == pos:
@@ -1419,13 +1682,14 @@ class HoundsBrain:
                     self._reset_spartan()
             elif not adjacent:
                 self._reset_spartan()
-            elif self._spartan_hits >= SPARTAN_HITS_TO_BREAK:
+            elif self._spartan_hits >= max(1, int(self._spartan_need)):
                 self._spartan_over_frames += 1
                 if self._spartan_over_frames >= SPARTAN_CONFIRM_FRAMES:
                     # 0.3.16 H22：5 次「发包」不等于 5 次命中！17:06 局连发 5 下后 C 仍在盘面，
                     # 旧逻辑把它加入 _exhausted 永久拉黑 → 68s 无路可走连掉 2 命。
-                    # 只要画面仍是斯巴达（S/C）就绝不拉黑：把连击重置到 4，下一帧继续补最后一下。
-                    self._spartan_hits = SPARTAN_HITS_TO_BREAK - 1
+                    # 只要画面仍是斯巴达（S/C）就绝不拉黑：把连击重置到 need-1，下一帧继续补最后一下。
+                    # H35：裂纹 need=1 时重置到 0，让寻路重新按 1 下成本安排补刀。
+                    self._spartan_hits = max(0, int(self._spartan_need) - 1)
                     self._spartan_clear_frames = 0
                     self._spartan_over_frames = 0
             else:
@@ -1465,8 +1729,10 @@ class HoundsBrain:
     def _reset_spartan(self) -> None:
         self._spartan_pos = None
         self._spartan_hits = 0
+        self._spartan_need = SPARTAN_HITS_TO_BREAK
         self._spartan_clear_frames = 0
         self._spartan_over_frames = 0
+        self._spartan_last_dig_at = 0.0
 
     def _reset_layer(self) -> None:
         self._layer_pos = None

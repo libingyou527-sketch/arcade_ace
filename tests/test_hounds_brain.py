@@ -1180,3 +1180,123 @@ class TestHoundsH30ToH34UnknownOscillation(unittest.TestCase):
         anti = brain._anti_oscillation_action(st, 4, 4, int(HoundCell.BLOCK_RED))
         self.assertIsNotNone(anti)
         self.assertEqual((anti.kind, anti.reason), ('dig_down', 'anti_oscillation_dig'))
+
+
+class TestHoundsH35ToH39PocketSpartan(unittest.TestCase):
+    """0.3.22 H35–H39：12-23 12:46 两局真实 ring 盘面回归（裂纹斯巴达/封路口袋/防打断）。"""
+
+    _CHAR = {'.': 0, 'R': 1, 'B': 2, 'P': 3, 'W': 4, 'S': 5, 'H': 6, 'O': 7,
+             'D': 8, '?': 9, 'L': 10, '!': 11, 'C': 12, 'I': 13}
+    RING1 = 'PPHHH.S|.H....S|S.....P|S......|P..CD..|OHHHHHH|BPBBPBP|BBPPPPP|BBBBWSB'
+    RING2 = '.HHHHHH|.......|.....B.|H.BBWSB|D..PBPP|SH.HBHP|PSPSPSP|BBBBBBP|HPHPHBH'
+
+    def _parse(self, text: str) -> list[list[int]]:
+        return [[self._CHAR[ch] for ch in row] for row in text.split('|')]
+
+    def _state(self, text: str, dog: tuple[int, int], energy: float = 6.0, depth: int = 156) -> HoundsState:
+        return HoundsState(rows=9, cols=7, grid=self._parse(text), dog_pos=dog,
+                           stable=True, energy=energy, lives=3, depth=depth)
+
+    def test_h35_cracked_spartan_starts_at_need_one_then_confirm_hold(self) -> None:
+        st = self._state(self.RING1, (4, 4))
+        brain = HoundsBrain('safe')
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'dig_left')          # 左邻 C 只差 1 下
+        self.assertAlmostEqual(brain._dig_cost(st, (4, 3), int(HoundCell.SPARTAN_CRACKED)), 1.0)
+        brain.note_dig_executed(4, 3, int(HoundCell.SPARTAN_CRACKED))
+        self.assertEqual((brain._spartan_need, brain._spartan_hits), (1, 1))
+        hold = brain.decide(st)
+        self.assertEqual((hold.kind, hold.reason), ('wait', 'spartan_confirm_hold'))
+        # 第二帧确认后仍显示 C：H22 不拉黑、重置到 need-1=0，再由寻路重新补刀（绝不向右 breakout）
+        retry = brain.decide(st)
+        self.assertEqual(retry.kind, 'dig_left')
+        self.assertNotEqual(retry.kind, 'move_right')
+
+    def test_h35_five_hit_spartan_confirm_never_falls_to_breakout(self) -> None:
+        st = self._state(self.RING2, (4, 0), energy=99.0, depth=160)
+        brain = HoundsBrain('safe')
+        act = brain.decide(st)
+        self.assertEqual((act.kind, act.reason), ('dig_down', 'hit_spartan'))
+        for _ in range(SPARTAN_HITS_TO_BREAK):
+            brain.note_dig_executed(5, 0, int(HoundCell.SPARTAN))
+        hold = brain.decide(st)
+        self.assertEqual((hold.kind, hold.reason), ('wait', 'spartan_confirm_hold'))
+        self.assertNotEqual(hold.reason, 'breakout_jump')
+        retry = brain.decide(st)
+        self.assertEqual((retry.kind, retry.reason), ('dig_down', 'break_spartan'))
+
+    def test_h36_ring1_pocket_exit_is_left_barrier_gap_not_dead_right(self) -> None:
+        st = self._state(self.RING1, (4, 4))
+        brain = HoundsBrain('safe')
+        brain._prev_dir = 1
+        act = brain._forced_breakout(st, 4, 4)
+        self.assertIsNotNone(act)
+        self.assertNotEqual(act.kind, 'move_right')
+        self.assertEqual(act.kind, 'dig_left')           # 先打掉挡在出口路径上的 C
+        self.assertEqual(act.reason, 'pocket_escape')
+        self.assertEqual(brain._pocket_exit_col, 0)
+        self.assertEqual(brain._pocket_barrier_row, 5)
+        self.assertTrue(brain._pocket_active)
+
+    def test_h36_exit_approach_bypasses_h34_forbid_only_on_path(self) -> None:
+        g = self._parse(self.RING1)
+        g[4][3] = int(HoundCell.EMPTY)                   # C 已碎，左一格可走
+        st = HoundsState(rows=9, cols=7, grid=g, dog_pos=(4, 4), stable=True,
+                         energy=6.0, lives=3, depth=156)
+        brain = HoundsBrain('safe')
+        first = brain.decide(st)
+        self.assertEqual(first.kind, 'move_left')
+        # H34 禁列若包含 3（出口路径列），仍不得阻断去出口的路
+        brain._osc_forbid_cols = {3}
+        self.assertFalse(brain._moves_into_forbidden(4, HoundsAction('move_left', 'switch_col_3')))
+        # 不在路径上的反向列仍由 H34 正常拦截
+        brain._osc_forbid_cols = {5}
+        self.assertTrue(brain._moves_into_forbidden(4, HoundsAction('move_right', 'switch_col_5')))
+
+    def test_h37_pocket_blocks_coin_on_dead_right_side(self) -> None:
+        g = self._parse(self.RING1)
+        g[4][5] = int(HoundCell.COIN)                    # 狗右侧死路放一个问号币
+        st = HoundsState(rows=9, cols=7, grid=g, dog_pos=(4, 4), stable=True,
+                         energy=6.0, lives=3, depth=156)
+        brain = HoundsBrain('safe')
+        act = brain.decide(st)
+        self.assertTrue(brain._pocket_active)
+        self.assertNotEqual(act.kind, 'move_right')      # 不为右侧死路金币偏离左出口
+        self.assertEqual(act.kind, 'dig_left')
+        self.assertTrue(brain._pocket_blocks_collectible(
+            st, 4, 4, HoundsAction('move_right', 'adjacent_item_right')))
+
+    def test_h37_energy_critical_coin_detour_blocked_but_pomegranate_allowed(self) -> None:
+        rows = [['.'] * 7 for _ in range(9)]
+        rows[4][3] = 'D'; rows[4][4] = 'I'              # 右侧金币
+        st = make_state([''.join(r) for r in rows], dog=(4, 3), energy=5.0, depth=120)
+        brain = HoundsBrain('safe')
+        brain.decide(st)
+        self.assertTrue(brain._pocket_blocks_collectible(
+            st, 4, 3, HoundsAction('move_right', 'adjacent_item_right')))
+        self.assertFalse(brain._pocket_blocks_collectible(
+            st, 4, 3, HoundsAction('move_right', 'adjacent_pomegranate_right')))
+
+    def test_h38_ring2_spartan_hit_lock_blocks_breakout_and_blacklists_right(self) -> None:
+        st = self._state(self.RING2, (4, 0), energy=99.0, depth=160)
+        brain = HoundsBrain('safe')
+        act = brain.decide(st)
+        self.assertEqual(act.kind, 'dig_down')
+        brain.note_dig_executed(5, 0, int(HoundCell.SPARTAN))
+        # 刚命中斯巴达：即使进入困死 breakout 分支也必须原地确认，不许 move_right/breakout_jump
+        forced = brain._forced_breakout(st, 4, 0)
+        self.assertIsNotNone(forced)
+        self.assertEqual((forced.kind, forced.reason), ('wait', 'spartan_confirm_hold'))
+
+    def test_h38_two_failed_away_moves_blacklist_dead_side(self) -> None:
+        st = self._state(self.RING1, (4, 4))
+        brain = HoundsBrain('safe')
+        brain.decide(st)
+        self.assertEqual(brain._pocket_exit_col, 0)      # 出口在左
+        move = HoundsAction('move_right', 'switch_col_5')
+        brain.note_action(move)
+        brain.note_action(move)
+        self.assertTrue(brain._edge_blocked((4, 4), 'move_right'))
+        forced = brain._forced_breakout(st, 4, 4)
+        self.assertIsNotNone(forced)
+        self.assertNotEqual(forced.kind, 'move_right')
